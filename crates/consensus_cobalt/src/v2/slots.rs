@@ -10,10 +10,12 @@ use std::sync::Arc;
 
 use postfiat_crypto_provider::SignatureKeyPair;
 
-use super::binary::CoinDecision;
+use super::binary::{BinaryRun, CoinDecision};
 pub use super::broadcast::Outbound;
-use super::broadcast::{Action, Ballot, BroadcastEngine};
-use super::value::{Recovery, ValueCoinDecision, ValueEngine, ValueRun};
+use super::broadcast::{Action, Ballot, BroadcastEngine, BroadcastUndo, BroadcastUndoOp};
+use super::value::{
+    Recovery, ValueCoinDecision, ValueEngine, ValueEngineUndo, ValueRun, ValueRunUndoOp,
+};
 use super::view::Validators;
 use super::wire::{
     keyring, Amendment, AmendmentBody, CheckCoinKey, CheckedFrame, CoinKey, ContRef, Digest, Error,
@@ -329,7 +331,7 @@ struct Slot<'a> {
 #[derive(Clone)]
 struct State<'a> {
     coin_book: Option<Rc<coin::CoinBook>>,
-    coin_mail: BTreeMap<u64, Rc<coin::CoinMail>>,
+    coin_mail: BTreeMap<u64, coin::CoinMail>,
     views: Vec<Arc<TrustView>>,
     signed_views: Arc<BTreeMap<ValidatorId, SignedTrustView>>,
     retained_texts: BTreeSet<Digest>,
@@ -339,7 +341,7 @@ struct State<'a> {
     used_through: u64,
     // Mail from a former member can count again under a later view.
     archived_through: u64,
-    slots: BTreeMap<u64, Rc<Slot<'a>>>,
+    slots: BTreeMap<u64, Slot<'a>>,
     // Only INIT, fetched AMENDMENT and retained proof texts live here.
     // Operator decisions supply their own text for as long as they survive.
     texts: BTreeMap<Digest, Arc<Amendment>>,
@@ -355,10 +357,31 @@ struct State<'a> {
     listed_amendments: BTreeMap<u64, Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WaitKey {
+    Digest(Digest),
+    Ballot(Ballot),
+    Accept(Value),
+    ValueRound(u32),
+    Value(Value),
+    BinaryRound(u32, u32),
+    BinaryQuestion(u32),
+    CoinTag(Digest),
+}
+
 #[derive(Default)]
 struct Speculation {
     used: BTreeMap<ValidatorId, usize>,
     votes: BTreeMap<u64, Vec<(usize, bool)>>,
+    // Watched-witness index for currently-charged frames in slot `open`.
+    // Each entry holds a position in `votes[&open]`.
+    waiting: BTreeMap<WaitKey, Vec<usize>>,
+    // Currently-exempt Share/Coin positions in `votes[&open]`, keyed by tag.
+    // Needed when BinaryFinish cancels an awaited binary coin without advancing
+    // `open`, turning previously-exempt frames for that tag back into charged.
+    exempt_coins: BTreeMap<Digest, Vec<usize>>,
+    // Positions in `votes[&0]` (CHECKs) that are currently charged.
+    charged_checks: Vec<usize>,
     // After ratification only charged non-proofs need an index. Keep it
     // by signer so an unauthenticated budget check never scans the log.
     reclaimable: BTreeMap<ValidatorId, Reclaimable>,
@@ -377,18 +400,256 @@ impl Speculation {
         (slot, sender, charged): (u64, ValidatorId, bool),
         index: usize,
         bytes: usize,
-    ) {
+    ) -> Option<usize> {
         if slot == 0 || slot >= open {
-            self.votes.entry(slot).or_default().push((index, charged));
-        } else if charged {
-            self.retire(sender, index, bytes);
+            let votes = self.votes.entry(slot).or_default();
+            let pos = votes.len();
+            votes.push((index, charged));
+            if slot == 0 && charged {
+                self.charged_checks.push(pos);
+            }
+            Some(pos)
+        } else {
+            if charged {
+                self.retire(sender, index, bytes);
+            }
+            None
         }
+    }
+
+    fn register_wait(&mut self, key: WaitKey, pos: usize) {
+        self.waiting.entry(key).or_default().push(pos);
+    }
+
+    fn register_exempt_coin(&mut self, tag: Digest, pos: usize) {
+        self.exempt_coins.entry(tag).or_default().push(pos);
+    }
+
+    fn has_coin_waiters(&self) -> bool {
+        self.waiting
+            .range(WaitKey::CoinTag(Digest([0; 48]))..)
+            .next()
+            .is_some()
     }
 
     fn retire(&mut self, sender: ValidatorId, index: usize, bytes: usize) {
         let old = self.reclaimable.entry(sender).or_default();
         old.bytes += bytes;
         old.indices.push(index);
+    }
+}
+
+enum StageOp {
+    CheckInsert {
+        time: u64,
+        sender: ValidatorId,
+        created_time: bool,
+    },
+    TextPrev {
+        digest: Digest,
+        prev: Option<Arc<Amendment>>,
+    },
+    YesPrev {
+        digest: Digest,
+        prev: Option<Arc<Amendment>>,
+    },
+    RequestedInsert {
+        digest: Digest,
+        slot: u64,
+    },
+    RequestedRemove {
+        digest: Digest,
+        prev: BTreeSet<u64>,
+    },
+    MentionerInsert {
+        pair: Pair,
+        sender: ValidatorId,
+    },
+    PendingInsert(Pair),
+    PendingRemove(Pair),
+    RatifiedInsert(u64),
+    SlotCreated(u64),
+    SlotAcceptInsert {
+        slot: u64,
+        value: Value,
+        sender: ValidatorId,
+    },
+    SlotValidInsert {
+        slot: u64,
+        value: Value,
+    },
+    SlotSupportedInsert {
+        slot: u64,
+        digest: Digest,
+    },
+    SlotHasValidValue {
+        slot: u64,
+        prev: bool,
+    },
+    CoinBookAttached(BTreeMap<u64, coin::CoinMail>),
+    CoinMailGroup(coin::CoinMailUndo),
+    Broadcast(u64, BroadcastUndo),
+    Value(u64, ValueEngineUndo),
+}
+
+#[cfg(test)]
+impl StageOp {
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::CheckInsert { .. } => "CheckInsert",
+            Self::TextPrev { .. } => "TextPrev",
+            Self::YesPrev { .. } => "YesPrev",
+            Self::RequestedInsert { .. } => "RequestedInsert",
+            Self::RequestedRemove { .. } => "RequestedRemove",
+            Self::MentionerInsert { .. } => "MentionerInsert",
+            Self::PendingInsert(_) => "PendingInsert",
+            Self::PendingRemove(_) => "PendingRemove",
+            Self::RatifiedInsert(_) => "RatifiedInsert",
+            Self::SlotCreated(_) => "SlotCreated",
+            Self::SlotAcceptInsert { .. } => "SlotAcceptInsert",
+            Self::SlotValidInsert { .. } => "SlotValidInsert",
+            Self::SlotSupportedInsert { .. } => "SlotSupportedInsert",
+            Self::SlotHasValidValue { .. } => "SlotHasValidValue",
+            Self::CoinBookAttached(_) => "CoinBookAttached",
+            Self::CoinMailGroup(_) => "CoinMailGroup",
+            Self::Broadcast(_, _) => "Broadcast",
+            Self::Value(_, _) => "Value",
+        }
+    }
+}
+
+struct StageUndo {
+    used_through: u64,
+    last_check_t: Option<u64>,
+    retry_after: Option<(Digest, u64, ValidatorId)>,
+    projection: Arc<SlotState>,
+    frames_len: usize,
+    ops: Vec<StageOp>,
+}
+
+impl StageUndo {
+    fn rollback(self, engine: &mut SlotsEngine<'_>) {
+        engine.state.used_through = self.used_through;
+        engine.state.last_check_t = self.last_check_t;
+        engine.state.retry_after = self.retry_after;
+        engine.state.projection = self.projection;
+        engine.frames.truncate(self.frames_len);
+        for op in self.ops.into_iter().rev() {
+            match op {
+                StageOp::CheckInsert {
+                    time,
+                    sender,
+                    created_time,
+                } => {
+                    if let Some(checks) = engine.checks.get_mut(&time) {
+                        checks.remove(&sender);
+                        if created_time && checks.is_empty() {
+                            engine.checks.remove(&time);
+                        }
+                    }
+                }
+                StageOp::TextPrev { digest, prev } => match prev {
+                    Some(a) => {
+                        engine.state.texts.insert(digest, a);
+                    }
+                    None => {
+                        engine.state.texts.remove(&digest);
+                    }
+                },
+                StageOp::YesPrev { digest, prev } => match prev {
+                    Some(a) => {
+                        engine.state.yeses.insert(digest, a);
+                    }
+                    None => {
+                        engine.state.yeses.remove(&digest);
+                    }
+                },
+                StageOp::RequestedInsert { digest, slot } => {
+                    if let Some(slots) = engine.state.requested.get_mut(&digest) {
+                        slots.remove(&slot);
+                        if slots.is_empty() {
+                            engine.state.requested.remove(&digest);
+                        }
+                    }
+                }
+                StageOp::RequestedRemove { digest, prev } => {
+                    engine.state.requested.insert(digest, prev);
+                }
+                StageOp::MentionerInsert { pair, sender } => {
+                    if let Some(ids) = engine.state.mentioners.get_mut(&pair) {
+                        ids.remove(&sender);
+                        if ids.is_empty() {
+                            engine.state.mentioners.remove(&pair);
+                        }
+                    }
+                }
+                StageOp::PendingInsert(pair) => {
+                    engine.state.pending.remove(&pair);
+                }
+                StageOp::PendingRemove(pair) => {
+                    engine.state.pending.insert(pair);
+                }
+                StageOp::RatifiedInsert(slot) => {
+                    engine.state.ratified.remove(&slot);
+                }
+                StageOp::SlotCreated(slot) => {
+                    engine.state.slots.remove(&slot);
+                }
+                StageOp::SlotAcceptInsert {
+                    slot,
+                    value,
+                    sender,
+                } => {
+                    if let Some(s) = engine.state.slots.get_mut(&slot) {
+                        if let Some(ids) = s.accepts.get_mut(&value) {
+                            ids.remove(&sender);
+                            if ids.is_empty() {
+                                s.accepts.remove(&value);
+                            }
+                        }
+                    }
+                }
+                StageOp::SlotValidInsert { slot, value } => {
+                    if let Some(s) = engine.state.slots.get_mut(&slot) {
+                        s.valid.remove(&value);
+                    }
+                }
+                StageOp::SlotSupportedInsert { slot, digest } => {
+                    if let Some(s) = engine.state.slots.get_mut(&slot) {
+                        s.supported.remove(&digest);
+                    }
+                }
+                StageOp::SlotHasValidValue { slot, prev } => {
+                    if let Some(s) = engine.state.slots.get_mut(&slot) {
+                        s.has_valid_value = prev;
+                    }
+                }
+                StageOp::CoinBookAttached(prev_mail) => {
+                    engine.state.coin_book = None;
+                    engine.state.coin_mail = prev_mail;
+                }
+                StageOp::CoinMailGroup(undo) => {
+                    let slot = undo.slot;
+                    let created_slot = undo.created_slot;
+                    if let Some(mail) = engine.state.coin_mail.get_mut(&slot) {
+                        mail.rollback_group(undo);
+                    }
+                    if created_slot {
+                        engine.state.coin_mail.remove(&slot);
+                    }
+                }
+                StageOp::Broadcast(slot, undo) => {
+                    if let Some(s) = engine.state.slots.get_mut(&slot) {
+                        undo.rollback(&mut s.broadcast);
+                    }
+                }
+                StageOp::Value(slot, undo) => {
+                    if let Some(s) = engine.state.slots.get_mut(&slot) {
+                        undo.rollback(&mut s.value);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -408,6 +669,264 @@ pub struct SlotsEngine<'a> {
     log_revision: u64,
     checks: BTreeMap<u64, Checks>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
+    stage_undo: Option<StageUndo>,
+    #[cfg(test)]
+    panic_after_stage_ops: Option<usize>,
+    #[cfg(test)]
+    fail_after_stage_ops: Option<usize>,
+    #[cfg(test)]
+    fail_rebuild_from_snapshot: bool,
+    #[cfg(test)]
+    panic_after_speculation_update: bool,
+    #[cfg(test)]
+    recorded_stage_ops: Vec<&'static str>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CanonicalFrame {
+    Own(Box<Message>),
+    Peer(Vec<u8>),
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SlotMemorySnapshot {
+    broadcast: super::broadcast::BroadcastEngineSnapshot,
+    value: super::value::ValueEngineSnapshot,
+    accepts: BTreeMap<Value, Validators>,
+    valid: BTreeSet<Value>,
+    supported: BTreeSet<Digest>,
+    has_valid_value: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FullMemorySnapshot {
+    now_ms: u64,
+    owner: ValidatorId,
+    requested_keys: Validators,
+    coin_book: Option<coin::CoinBookSnapshot>,
+    coin_mail: BTreeMap<u64, BTreeMap<(Digest, CoinKey), coin::CoinMailGroupSnapshot>>,
+    views: Vec<TrustView>,
+    signed_views: BTreeMap<ValidatorId, SignedTrustView>,
+    retained_texts: BTreeSet<Digest>,
+    pruned_slots: BTreeMap<u64, (Value, u32)>,
+    pruned_checks_through: Option<u64>,
+    last_pruned_check: Option<u64>,
+    used_through: u64,
+    archived_through: u64,
+    slots: BTreeMap<u64, SlotMemorySnapshot>,
+    texts: BTreeMap<Digest, Amendment>,
+    yeses: BTreeMap<Digest, Amendment>,
+    requested: BTreeMap<Digest, BTreeSet<u64>>,
+    mentioners: BTreeMap<Pair, Validators>,
+    retry_after: Option<(Digest, u64, ValidatorId)>,
+    pending: BTreeSet<Pair>,
+    last_check_t: Option<u64>,
+    ratified: BTreeMap<u64, Value>,
+    projection: SlotState,
+    final_block_z: Option<u64>,
+    listed_amendments: BTreeMap<u64, Value>,
+    frames: Vec<Vec<u8>>,
+    speculation: SpeculationSnapshot,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CanonicalSlotMemorySnapshot {
+    broadcast_runs: BTreeMap<Ballot, super::broadcast::BroadcastRun<()>>,
+    broadcast_runs_by_digest: BTreeMap<Digest, BTreeSet<Ballot>>,
+    broadcast_accepted_digests: BTreeSet<Digest>,
+    broadcast_amendments: BTreeMap<Digest, Amendment>,
+    broadcast_requested: BTreeMap<Digest, BTreeSet<u64>>,
+    broadcast_supported_amendments: BTreeSet<Digest>,
+    broadcast_messages: Vec<CanonicalFrame>,
+    value_runs: BTreeMap<u64, ValueRun>,
+    value_messages: Vec<CanonicalFrame>,
+    value_binary_coins: Vec<(u64, u32, CoinDecision)>,
+    value_coins: Vec<(u64, ValueCoinDecision)>,
+    value_valid_values: BTreeMap<u64, BTreeSet<Value>>,
+    accepts: BTreeMap<Value, Validators>,
+    valid: BTreeSet<Value>,
+    supported: BTreeSet<Digest>,
+    has_valid_value: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CanonicalMemorySnapshot {
+    now_ms: u64,
+    owner: ValidatorId,
+    requested_keys: Validators,
+    coin_book: Option<coin::CoinBookSnapshot>,
+    coin_mail: BTreeMap<u64, BTreeMap<(Digest, CoinKey), coin::CoinMailGroupSnapshot>>,
+    views: Vec<TrustView>,
+    signed_views: BTreeMap<ValidatorId, SignedTrustView>,
+    retained_texts: BTreeSet<Digest>,
+    pruned_slots: BTreeMap<u64, (Value, u32)>,
+    pruned_checks_through: Option<u64>,
+    last_pruned_check: Option<u64>,
+    used_through: u64,
+    archived_through: u64,
+    slots: BTreeMap<u64, CanonicalSlotMemorySnapshot>,
+    texts: BTreeMap<Digest, Amendment>,
+    yeses: BTreeMap<Digest, Amendment>,
+    requested: BTreeMap<Digest, BTreeSet<u64>>,
+    mentioners: BTreeMap<Pair, Validators>,
+    retry_after: Option<(Digest, u64, ValidatorId)>,
+    pending: BTreeSet<Pair>,
+    last_check_t: Option<u64>,
+    ratified: BTreeMap<u64, Value>,
+    projection: SlotState,
+    final_block_z: Option<u64>,
+    listed_amendments: BTreeMap<u64, Value>,
+    frames: Vec<CanonicalFrame>,
+    speculation: SpeculationSnapshot,
+}
+
+#[cfg(test)]
+impl FullMemorySnapshot {
+    /// Strip only non-deterministic ML-DSA-87 signature bytes from own stored frames
+    /// when comparing two independent clean runs (reference vs post-rollback replay).
+    /// Peer-signed frames stay raw byte-for-byte.
+    pub(super) fn canonical(&self) -> CanonicalMemorySnapshot {
+        let owner = self.owner;
+        let canonicalize = |raw: &[Vec<u8>]| -> Vec<CanonicalFrame> {
+            raw.iter()
+                .map(|f| {
+                    let msg = ParsedFrame::parse_run(f, &|_| true).unwrap().message;
+                    if msg.sender == owner {
+                        CanonicalFrame::Own(Box::new(msg))
+                    } else {
+                        CanonicalFrame::Peer(f.clone())
+                    }
+                })
+                .collect()
+        };
+        CanonicalMemorySnapshot {
+            now_ms: self.now_ms,
+            owner: self.owner,
+            requested_keys: self.requested_keys.clone(),
+            coin_book: self.coin_book.clone(),
+            coin_mail: self.coin_mail.clone(),
+            views: self.views.clone(),
+            signed_views: self.signed_views.clone(),
+            retained_texts: self.retained_texts.clone(),
+            pruned_slots: self.pruned_slots.clone(),
+            pruned_checks_through: self.pruned_checks_through,
+            last_pruned_check: self.last_pruned_check,
+            used_through: self.used_through,
+            archived_through: self.archived_through,
+            slots: self
+                .slots
+                .iter()
+                .map(|(&k, s)| {
+                    (
+                        k,
+                        CanonicalSlotMemorySnapshot {
+                            broadcast_runs: s.broadcast.runs.clone(),
+                            broadcast_runs_by_digest: s.broadcast.runs_by_digest.clone(),
+                            broadcast_accepted_digests: s.broadcast.accepted_digests.clone(),
+                            broadcast_amendments: s.broadcast.amendments.clone(),
+                            broadcast_requested: s.broadcast.requested.clone(),
+                            broadcast_supported_amendments: s
+                                .broadcast
+                                .supported_amendments
+                                .clone(),
+                            broadcast_messages: canonicalize(&s.broadcast.stored_messages),
+                            value_runs: s.value.runs.clone(),
+                            value_messages: canonicalize(&s.value.stored_messages),
+                            value_binary_coins: s.value.stored_binary_coins.clone(),
+                            value_coins: s.value.stored_value_coins.clone(),
+                            value_valid_values: s.value.stored_valid_values.clone(),
+                            accepts: s.accepts.clone(),
+                            valid: s.valid.clone(),
+                            supported: s.supported.clone(),
+                            has_valid_value: s.has_valid_value,
+                        },
+                    )
+                })
+                .collect(),
+            texts: self.texts.clone(),
+            yeses: self.yeses.clone(),
+            requested: self.requested.clone(),
+            mentioners: self.mentioners.clone(),
+            retry_after: self.retry_after,
+            pending: self.pending.clone(),
+            last_check_t: self.last_check_t,
+            ratified: self.ratified.clone(),
+            projection: self.projection.clone(),
+            final_block_z: self.final_block_z,
+            listed_amendments: self.listed_amendments.clone(),
+            frames: canonicalize(&self.frames),
+            speculation: self.speculation.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SpeculationSnapshot {
+    used: BTreeMap<ValidatorId, usize>,
+    votes: BTreeMap<u64, Vec<(usize, bool)>>,
+    waiting: BTreeMap<WaitKey, Vec<usize>>,
+    reclaimable_bytes: BTreeMap<ValidatorId, (usize, Vec<usize>)>,
+    exempt_coins: BTreeMap<Digest, Vec<usize>>,
+    charged_checks: Vec<usize>,
+    checks: BTreeMap<u64, Checks>,
+    proof_senders: BTreeMap<(u64, u8, u32), Validators>,
+    ratified_prefixes: Vec<Digest>,
+    log_revision: u64,
+}
+
+struct StageGuard<'a, 'b> {
+    engine: &'b mut SlotsEngine<'a>,
+    active: bool,
+}
+
+impl<'a> std::ops::Deref for StageGuard<'a, '_> {
+    type Target = SlotsEngine<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.engine
+    }
+}
+
+impl std::ops::DerefMut for StageGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.engine
+    }
+}
+
+impl Drop for StageGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some(undo) = self.engine.stage_undo.take() {
+                undo.rollback(self.engine);
+            }
+        }
+    }
+}
+
+struct StageCommitGuard<'a, 'b> {
+    engine: &'b mut SlotsEngine<'a>,
+    undo: Option<StageUndo>,
+    prev_prefixes_len: usize,
+    speculation_mutated: bool,
+}
+
+impl Drop for StageCommitGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            undo.rollback(self.engine);
+            self.engine
+                .ratified_prefixes
+                .truncate(self.prev_prefixes_len);
+            if self.speculation_mutated {
+                self.engine.rebuild_speculation_from_frames();
+            }
+        }
+    }
 }
 
 // Local comparison index only. Neither the wire digests nor StoredState
@@ -481,61 +1000,350 @@ impl<'a> SlotsEngine<'a> {
             log_revision: 0,
             checks: BTreeMap::new(),
             proof_senders: BTreeMap::new(),
+            stage_undo: None,
+            #[cfg(test)]
+            panic_after_stage_ops: None,
+            #[cfg(test)]
+            fail_after_stage_ops: None,
+            #[cfg(test)]
+            fail_rebuild_from_snapshot: false,
+            #[cfg(test)]
+            panic_after_speculation_update: false,
+            #[cfg(test)]
+            recorded_stage_ops: Vec::new(),
         })
     }
 
-    // Stage changes until all resulting sends have been signed. Signed
-    // history stays outside the copy. Only touched runs need a private copy.
+    fn is_staging(&self) -> bool {
+        self.stage_undo.is_some()
+    }
+
+    fn push_undo(&mut self, op: StageOp) {
+        if let Some(undo) = &mut self.stage_undo {
+            #[cfg(test)]
+            self.recorded_stage_ops.push(op.tag());
+            undo.ops.push(op);
+            #[cfg(test)]
+            if self.panic_after_stage_ops == Some(undo.ops.len()) {
+                self.panic_after_stage_ops = None;
+                panic!("injected stage panic after op {}", undo.ops.len());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_panic_after_stage_ops(&mut self, n: Option<usize>) {
+        self.panic_after_stage_ops = n;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_after_stage_ops(&mut self, n: Option<usize>) {
+        self.fail_after_stage_ops = n;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_rebuild_from_snapshot(&mut self, fail: bool) {
+        self.fail_rebuild_from_snapshot = fail;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_panic_after_speculation_update(&mut self, panic: bool) {
+        self.panic_after_speculation_update = panic;
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_recorded_stage_ops(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.recorded_stage_ops)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_binary_question(&self, slot: u64, round: u32) -> bool {
+        self.state
+            .slots
+            .get(&slot)
+            .is_some_and(|s| s.value.has_binary_question(slot, round))
+    }
+
+    #[cfg(test)]
+    pub(super) fn value_current_round(&self, slot: u64) -> u32 {
+        self.current_round(slot)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retry_after_state(&self) -> Option<(Digest, u64, ValidatorId)> {
+        self.state.retry_after
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_retry_after_state(
+        &mut self,
+        retry_after: Option<(Digest, u64, ValidatorId)>,
+    ) {
+        self.state.retry_after = retry_after;
+    }
+
+    #[cfg(test)]
+    pub(super) fn requested_digests(&self) -> BTreeSet<Digest> {
+        self.state.requested.keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn full_memory_snapshot(&self) -> FullMemorySnapshot {
+        let Self {
+            now_ms,
+            genesis: _,
+            signer: _,
+            keys: _,
+            requested_keys,
+            check: _,
+            state,
+            ratified_prefixes: _,
+            frames,
+            speculation: _,
+            log_revision: _,
+            checks: _,
+            proof_senders: _,
+            stage_undo: _,
+            panic_after_stage_ops: _,
+            fail_after_stage_ops: _,
+            fail_rebuild_from_snapshot: _,
+            panic_after_speculation_update: _,
+            recorded_stage_ops: _,
+        } = self;
+        let State {
+            coin_book,
+            coin_mail,
+            views,
+            signed_views,
+            retained_texts,
+            pruned_slots,
+            pruned_checks_through,
+            last_pruned_check,
+            used_through,
+            archived_through,
+            slots,
+            texts,
+            yeses,
+            requested,
+            mentioners,
+            retry_after,
+            pending,
+            last_check_t,
+            ratified,
+            projection,
+            final_block_z,
+            listed_amendments,
+        } = state;
+        FullMemorySnapshot {
+            now_ms: *now_ms,
+            owner: self.owner(),
+            requested_keys: requested_keys.clone(),
+            coin_book: coin_book.as_ref().map(|b| b.test_snapshot()),
+            coin_mail: coin_mail
+                .iter()
+                .map(|(&slot, mail)| (slot, mail.test_snapshot()))
+                .collect(),
+            views: views.iter().map(|v| v.as_ref().clone()).collect(),
+            signed_views: signed_views.as_ref().clone(),
+            retained_texts: retained_texts.clone(),
+            pruned_slots: pruned_slots.clone(),
+            pruned_checks_through: *pruned_checks_through,
+            last_pruned_check: *last_pruned_check,
+            used_through: *used_through,
+            archived_through: *archived_through,
+            slots: slots
+                .iter()
+                .map(|(&k, s)| {
+                    let Slot {
+                        broadcast,
+                        value,
+                        accepts,
+                        valid,
+                        supported,
+                        has_valid_value,
+                    } = s;
+                    (
+                        k,
+                        SlotMemorySnapshot {
+                            broadcast: broadcast.test_snapshot(),
+                            value: value.test_snapshot(),
+                            accepts: accepts.clone(),
+                            valid: valid.clone(),
+                            supported: supported.clone(),
+                            has_valid_value: *has_valid_value,
+                        },
+                    )
+                })
+                .collect(),
+            texts: texts
+                .iter()
+                .map(|(&d, a)| (d, a.as_ref().clone()))
+                .collect(),
+            yeses: yeses
+                .iter()
+                .map(|(&d, a)| (d, a.as_ref().clone()))
+                .collect(),
+            requested: requested.clone(),
+            mentioners: mentioners.clone(),
+            retry_after: *retry_after,
+            pending: pending.clone(),
+            last_check_t: *last_check_t,
+            ratified: ratified.clone(),
+            projection: projection.as_ref().clone(),
+            final_block_z: *final_block_z,
+            listed_amendments: listed_amendments.clone(),
+            frames: frames.clone(),
+            speculation: self.speculation_snapshot(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn speculation_snapshot(&self) -> SpeculationSnapshot {
+        let Speculation {
+            used,
+            votes,
+            waiting,
+            exempt_coins,
+            charged_checks,
+            reclaimable,
+        } = &self.speculation;
+        SpeculationSnapshot {
+            used: used.clone(),
+            votes: votes.clone(),
+            waiting: waiting.clone(),
+            reclaimable_bytes: reclaimable
+                .iter()
+                .map(|(&id, r)| (id, (r.bytes, r.indices.clone())))
+                .collect(),
+            exempt_coins: exempt_coins.clone(),
+            charged_checks: charged_checks.clone(),
+            checks: self.checks.clone(),
+            proof_senders: self.proof_senders.clone(),
+            ratified_prefixes: self.ratified_prefixes.clone(),
+            log_revision: self.log_revision,
+        }
+    }
+
+    fn attach_coin_book_staged(
+        &mut self,
+        book: Rc<coin::CoinBook>,
+        mail: BTreeMap<u64, coin::CoinMail>,
+    ) {
+        let prev_mail = std::mem::replace(&mut self.state.coin_mail, mail);
+        self.state.coin_book = Some(book);
+        self.push_undo(StageOp::CoinBookAttached(prev_mail));
+    }
+
+    // Mutate in place with a Drop-guarded exact undo journal until all resulting
+    // sends have been signed. Both Err and caught panics roll back completely.
     fn stage(
         &mut self,
-        change: impl FnOnce(&mut Self, &BTreeMap<u64, Checks>) -> Result<Vec<Outbound>, Error>,
+        change: impl FnOnce(&mut Self) -> Result<Vec<Outbound>, Error>,
     ) -> Result<Vec<Outbound>, Error> {
-        let mut next = Self {
-            now_ms: self.now_ms,
-            genesis: self.genesis.clone(),
-            signer: self.signer,
-            keys: self.keys.clone(),
-            requested_keys: Validators::new(),
-            check: self.check,
-            state: self.state.clone(),
-            ratified_prefixes: Vec::new(),
-            frames: Vec::new(),
-            speculation: Speculation::default(),
-            log_revision: 0,
-            checks: BTreeMap::new(),
-            proof_senders: BTreeMap::new(),
+        debug_assert!(self.stage_undo.is_none());
+        let before_open = self.lowest_unratified_slot();
+        let before_applied = self.slot_state().applied_through;
+        let before_frames_len = self.frames.len();
+        self.stage_undo = Some(StageUndo {
+            used_through: self.state.used_through,
+            last_check_t: self.state.last_check_t,
+            retry_after: self.state.retry_after,
+            projection: self.state.projection.clone(),
+            frames_len: before_frames_len,
+            ops: Vec::new(),
+        });
+        let mut guard = StageGuard {
+            engine: self,
+            active: true,
         };
-        // Copy only the times touched by a CHECK or ACCEPT. The history
-        // may contain many more times than active slots.
-        let mut evaluated_open = self.lowest_unratified_slot();
-        let mut out = change(&mut next, &self.checks)?;
+        let mut evaluated_open = before_open;
+        let mut out = change(&mut guard)?;
         loop {
-            if next.lowest_unratified_slot() > evaluated_open {
-                next.evaluate_window_checks(&mut evaluated_open, &self.checks, &mut out)?;
+            if guard.lowest_unratified_slot() > evaluated_open {
+                guard.evaluate_window_checks(&mut evaluated_open, &mut out)?;
             }
-            let before_coins = next.lowest_unratified_slot();
-            next.drive_coins(&mut out)?;
-            if next.lowest_unratified_slot() == before_coins
-                && next.lowest_unratified_slot() <= evaluated_open
+            let before_coins = guard.lowest_unratified_slot();
+            guard.drive_coins(&mut out)?;
+            if guard.lowest_unratified_slot() == before_coins
+                && guard.lowest_unratified_slot() <= evaluated_open
             {
                 break;
             }
         }
-        if let Some(snapshot) = self.update_speculation(&next) {
+        #[cfg(test)]
+        if let Some(limit) = guard.fail_after_stage_ops {
+            if guard
+                .stage_undo
+                .as_ref()
+                .is_some_and(|u| u.ops.len() >= limit)
+            {
+                guard.fail_after_stage_ops = None;
+                return Err(Error::InvalidSignature);
+            }
+        }
+        guard.active = false;
+        drop(guard);
+        let undo = self.stage_undo.take().expect("stage undo active");
+        let prev_prefixes_len = self.ratified_prefixes.len();
+        let mut commit_guard = StageCommitGuard {
+            engine: self,
+            undo: Some(undo),
+            prev_prefixes_len,
+            speculation_mutated: false,
+        };
+        let snapshot = {
+            let undo_ref = commit_guard.undo.as_ref().unwrap();
+            commit_guard.engine.update_speculation(
+                before_open,
+                before_applied,
+                before_frames_len,
+                undo_ref,
+                &mut commit_guard.speculation_mutated,
+            )
+        };
+        if let Some(snapshot) = snapshot {
             // Rebuild without invalidated or excess mail before committing any
             // part of this transition, including its secondary indexes.
-            let (mut restored, due) = next.rebuild_from_snapshot(&snapshot)?;
+            #[cfg(test)]
+            if commit_guard.engine.fail_rebuild_from_snapshot {
+                commit_guard.engine.fail_rebuild_from_snapshot = false;
+                return Err(Error::InvalidSignature);
+            }
+            let (mut restored, due) = commit_guard.engine.rebuild_from_snapshot(&snapshot)?;
             out.extend(due);
-            restored.requested_keys = std::mem::take(&mut self.requested_keys);
-            restored.log_revision = self.log_revision.wrapping_add(1);
-            *self = restored;
+            restored.requested_keys = std::mem::take(&mut commit_guard.engine.requested_keys);
+            restored.log_revision = commit_guard.engine.log_revision.wrapping_add(1);
+            *commit_guard.engine = restored;
+            let _ = commit_guard.undo.take();
             return Ok(out);
         }
-        self.checks.extend(next.checks);
-        self.state = next.state;
-        self.index_ratifications();
-        self.frames.extend(next.frames);
+        commit_guard.engine.index_ratifications();
+        #[cfg(test)]
+        if commit_guard.engine.panic_after_speculation_update {
+            commit_guard.engine.panic_after_speculation_update = false;
+            panic!("injected commit-phase panic after speculation update");
+        }
+        let _ = commit_guard.undo.take();
         Ok(out)
+    }
+
+    // Cold unwind-only repair if a panic happens mid-speculation update.
+    fn rebuild_speculation_from_frames(&mut self) {
+        let open = self.lowest_unratified_slot();
+        self.speculation = Speculation::default();
+        for index in 0..self.frames.len() {
+            let (slot, sender, class) = self.classify_stored(&self.frames[index]);
+            let Some(charged) = class else {
+                continue;
+            };
+            let bytes = self.frames[index].len() - 4;
+            if charged {
+                *self.speculation.used.entry(sender).or_default() += bytes;
+            }
+            self.speculation
+                .index(open, (slot, sender, charged), index, bytes);
+        }
+        self.rebuild_waiting_for_open();
     }
 
     #[cfg(test)]
@@ -561,6 +1369,90 @@ impl<'a> SlotsEngine<'a> {
     #[cfg(test)]
     pub(super) fn seed_valid_values(&mut self, k: u64, values: impl Iterator<Item = Value>) {
         self.slot(k).valid.extend(values);
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_speculation_consistent(&self) {
+        let open = self.lowest_unratified_slot();
+        let mut expected_used: BTreeMap<ValidatorId, usize> = BTreeMap::new();
+        let mut indexed: BTreeMap<usize, (u64, bool)> = BTreeMap::new();
+        for (&k, votes) in &self.speculation.votes {
+            assert!(k == 0 || k >= open, "stale slot {k} in votes (open={open})");
+            for (pos, &(index, charged)) in votes.iter().enumerate() {
+                assert!(indexed.insert(index, (k, charged)).is_none());
+                let (slot, sender, class) = self.classify_stored(&self.frames[index]);
+                assert_eq!(slot, k, "vote slot mismatch at index {index}");
+                assert_eq!(
+                    class,
+                    Some(charged),
+                    "charged bit mismatch for index {index} slot {k}"
+                );
+                if charged {
+                    *expected_used.entry(sender).or_default() += self.frames[index].len() - 4;
+                    if k == open {
+                        let key = self
+                            .wait_key_for_frame(&self.frames[index])
+                            .expect("charged open-slot frame must have WaitKey");
+                        assert!(
+                            self.speculation
+                                .waiting
+                                .get(&key)
+                                .is_some_and(|list| list.contains(&pos)),
+                            "charged open-slot pos {pos} (index {index}) missing from waiting[{key:?}]"
+                        );
+                    }
+                    if k == 0 {
+                        assert!(self.speculation.charged_checks.contains(&pos));
+                    }
+                } else if k == open {
+                    if let Some(tag) = self.coin_tag_of_frame(&self.frames[index]) {
+                        assert!(
+                            self.speculation
+                                .exempt_coins
+                                .get(&tag)
+                                .is_some_and(|list| list.contains(&pos)),
+                            "exempt open-slot coin pos {pos} (index {index}) missing from exempt_coins"
+                        );
+                    }
+                }
+            }
+        }
+        for (&sender, rec) in &self.speculation.reclaimable {
+            let mut sum = 0usize;
+            for &index in &rec.indices {
+                assert!(indexed.insert(index, (0, true)).is_none());
+                let (slot, s, class) = self.classify_stored(&self.frames[index]);
+                assert_eq!(s, sender);
+                assert!(slot > 0 && slot < open);
+                assert_eq!(class, Some(true));
+                let len = self.frames[index].len() - 4;
+                sum += len;
+                *expected_used.entry(sender).or_default() += len;
+            }
+            assert_eq!(sum, rec.bytes);
+        }
+        for (index, frame) in self.frames.iter().enumerate() {
+            let (slot, sender, class) = self.classify_stored(frame);
+            match class {
+                None => assert!(!indexed.contains_key(&index)),
+                Some(charged) => {
+                    if slot == 0 || slot >= open || charged {
+                        assert!(
+                            indexed.contains_key(&index),
+                            "frame {index} (slot {slot}, sender {sender:?}, charged {charged}) missing from speculation"
+                        );
+                    }
+                }
+            }
+        }
+        let actual_used: BTreeMap<_, _> = self
+            .speculation
+            .used
+            .iter()
+            .filter(|&(_, &b)| b > 0)
+            .map(|(&id, &b)| (id, b))
+            .collect();
+        assert_eq!(actual_used, expected_used);
     }
 
     /// Changes when admission rewrites the log instead of appending to it.
@@ -743,22 +1635,57 @@ impl<'a> SlotsEngine<'a> {
 
     fn slot(&mut self, k: u64) -> &mut Slot<'a> {
         debug_assert_ne!(k, 0, "start shares belong only in coin_mail");
-        let view = self.view(k).clone();
-        Rc::make_mut(self.state.slots.entry(k).or_insert_with(|| {
-            Rc::new(Slot {
-                broadcast: BroadcastEngine::with_keys(
-                    view.clone(),
-                    self.signer,
-                    self.keys.clone(),
-                    self.check,
-                ),
-                value: ValueEngine::with_keys(view, self.signer, self.keys.clone()),
-                accepts: BTreeMap::new(),
-                valid: BTreeSet::new(),
-                supported: BTreeSet::new(),
-                has_valid_value: false,
-            })
-        }))
+        if !self.state.slots.contains_key(&k) {
+            let view = self.view(k).clone();
+            self.state.slots.insert(
+                k,
+                Slot {
+                    broadcast: BroadcastEngine::with_keys(
+                        view.clone(),
+                        self.signer,
+                        self.keys.clone(),
+                        self.check,
+                    ),
+                    value: ValueEngine::with_keys(view, self.signer, self.keys.clone()),
+                    accepts: BTreeMap::new(),
+                    valid: BTreeSet::new(),
+                    supported: BTreeSet::new(),
+                    has_valid_value: false,
+                },
+            );
+            self.push_undo(StageOp::SlotCreated(k));
+        }
+        self.state.slots.get_mut(&k).unwrap()
+    }
+
+    fn supply_binary_coin_staged(
+        &mut self,
+        k: u64,
+        q: u32,
+        round: u32,
+        bit: bool,
+    ) -> Result<Vec<Outbound>, Error> {
+        let (out, undo) = self
+            .slot(k)
+            .value
+            .supply_binary_coin_undo(k, q, round, bit)?;
+        if let Some(undo) = undo {
+            self.push_undo(StageOp::Value(k, undo));
+        }
+        Ok(out)
+    }
+
+    fn supply_value_coin_staged(
+        &mut self,
+        k: u64,
+        q: u32,
+        coin: [u8; 48],
+    ) -> Result<Vec<Outbound>, Error> {
+        let (out, undo) = self.slot(k).value.supply_value_coin_undo(k, q, coin)?;
+        if let Some(undo) = undo {
+            self.push_undo(StageOp::Value(k, undo));
+        }
+        Ok(out)
     }
 
     pub fn value_run(&self, k: u64) -> Option<&ValueRun> {
@@ -857,14 +1784,15 @@ impl<'a> SlotsEngine<'a> {
             return Ok(Vec::new());
         }
         let digest = self.check_amendment(&a)?;
-        self.stage(|engine, _| {
+        self.stage(|engine| {
             let k = a.slot;
             let b = Ballot {
                 proposer: engine.owner(),
                 slot: k,
                 amendment_digest: digest,
             };
-            let mut out = engine.slot(k).broadcast.propose(a.clone())?;
+            let (mut out, b_undo) = engine.slot(k).broadcast.propose_undo(a.clone())?;
+            engine.push_undo(StageOp::Broadcast(k, b_undo));
             engine.collect(k, &out);
             engine.note_accepted(b);
             engine.remember(digest, a);
@@ -883,10 +1811,16 @@ impl<'a> SlotsEngine<'a> {
         {
             return Ok(Vec::new());
         }
-        self.stage(|engine, _| {
+        self.stage(|engine| {
             let a = Arc::new(a);
-            engine.state.yeses.insert(digest, a);
-            engine.state.requested.remove(&digest);
+            let prev = engine.state.yeses.insert(digest, a);
+            engine.push_undo(StageOp::YesPrev { digest, prev });
+            if let Some(prev_req) = engine.state.requested.remove(&digest) {
+                engine.push_undo(StageOp::RequestedRemove {
+                    digest,
+                    prev: prev_req,
+                });
+            }
             let mut out = Vec::new();
             engine.activate_yes(digest, &mut out)?;
             Ok(out)
@@ -911,12 +1845,11 @@ impl<'a> SlotsEngine<'a> {
         if self.state.ratified.contains_key(&k) {
             return Err(Error::WrongSlot);
         }
-        self.stage(|next, _| {
+        self.stage(|next| {
             next.remove_yes(k, digest);
             if let Some(slot) = next.state.slots.get_mut(&k) {
-                Rc::make_mut(slot)
-                    .broadcast
-                    .withdraw_support_for_digest(k, digest);
+                let b_undo = slot.broadcast.withdraw_support_for_digest_undo(k, digest);
+                next.push_undo(StageOp::Broadcast(k, b_undo));
             }
             Ok(Vec::new())
         })?;
@@ -924,7 +1857,12 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn remove_yes(&mut self, k: u64, digest: Digest) {
-        self.state.yeses.remove(&digest);
+        if let Some(prev) = self.state.yeses.remove(&digest) {
+            self.push_undo(StageOp::YesPrev {
+                digest,
+                prev: Some(prev),
+            });
+        }
         // The operator may have supplied the only copy while votes arrived.
         // Restore the same fetch eligibility that replay would reconstruct.
         if self.amendment(digest).is_none()
@@ -933,8 +1871,9 @@ impl<'a> SlotsEngine<'a> {
                 .mentioners
                 .get(&(k, digest))
                 .is_some_and(|ids| self.view(k).has_weak_support(ids))
+            && self.state.requested.entry(digest).or_default().insert(k)
         {
-            self.state.requested.entry(digest).or_default().insert(k);
+            self.push_undo(StageOp::RequestedInsert { digest, slot: k });
         }
     }
 
@@ -947,7 +1886,8 @@ impl<'a> SlotsEngine<'a> {
             return Ok(());
         }
         let k = a.slot;
-        let sends = self.slot(k).broadcast.support(a.as_ref().clone())?;
+        let (sends, b_undo) = self.slot(k).broadcast.support_undo(a.as_ref().clone())?;
+        self.push_undo(StageOp::Broadcast(k, b_undo));
         self.collect(k, &sends);
         if self.state.slots[&k].broadcast.accepted_digest(digest) {
             self.note_pair(k, digest);
@@ -957,13 +1897,24 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn remember(&mut self, d: Digest, a: Amendment) {
-        self.state.requested.remove(&d);
-        self.state.texts.insert(d, Arc::new(a));
+        if let Some(prev_req) = self.state.requested.remove(&d) {
+            self.push_undo(StageOp::RequestedRemove {
+                digest: d,
+                prev: prev_req,
+            });
+        }
+        let prev = self.state.texts.insert(d, Arc::new(a));
+        self.push_undo(StageOp::TextPrev { digest: d, prev });
     }
 
     fn note_accepted(&mut self, b: Ballot) {
         if self.accepted(b) {
-            self.slot(b.slot).supported.insert(b.amendment_digest);
+            if self.slot(b.slot).supported.insert(b.amendment_digest) {
+                self.push_undo(StageOp::SlotSupportedInsert {
+                    slot: b.slot,
+                    digest: b.amendment_digest,
+                });
+            }
             self.state.used_through = self.state.used_through.max(b.slot);
             self.note_pair(b.slot, b.amendment_digest);
         }
@@ -979,8 +1930,25 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn note_pair(&mut self, k: u64, digest: Digest) {
-        if !self.slot_has_valid_value(k) && !self.state.ratified.contains_key(&k) {
-            self.state.pending.insert((k, digest));
+        if !self.slot_has_valid_value(k)
+            && !self.state.ratified.contains_key(&k)
+            && self.state.pending.insert((k, digest))
+        {
+            self.push_undo(StageOp::PendingInsert((k, digest)));
+        }
+    }
+
+    fn remove_pending_for_slot(&mut self, k: u64) {
+        let removed: Vec<_> = self
+            .state
+            .pending
+            .iter()
+            .copied()
+            .filter(|&(slot, _)| slot == k)
+            .collect();
+        for pair in removed {
+            self.state.pending.remove(&pair);
+            self.push_undo(StageOp::PendingRemove(pair));
         }
     }
 
@@ -995,7 +1963,8 @@ impl<'a> SlotsEngine<'a> {
                 break;
             };
             self.state.ratified.insert(k, v);
-            self.state.pending.retain(|&(slot, _)| slot != k);
+            self.push_undo(StageOp::RatifiedInsert(k));
+            self.remove_pending_for_slot(k);
             let losing: Vec<_> = self
                 .state
                 .yeses
@@ -1006,9 +1975,11 @@ impl<'a> SlotsEngine<'a> {
                 self.remove_yes(k, digest);
             }
             if !self.state.pruned_slots.contains_key(&k) {
-                self.slot(k)
+                let b_undo = self
+                    .slot(k)
                     .broadcast
-                    .void_losing_support(v.amendment_digest);
+                    .void_losing_support_undo(v.amendment_digest);
+                self.push_undo(StageOp::Broadcast(k, b_undo));
             }
         }
         while let Some(v) = self
@@ -1042,10 +2013,21 @@ impl<'a> SlotsEngine<'a> {
             Arc::make_mut(&mut self.state.projection).apply(d, a);
         }
         let applied_after = self.slot_state().applied_through;
-        for (&rk, &rv) in self.state.ratified.range((applied_after + 1)..) {
-            let d = rv.amendment_digest;
-            if self.amendment(d).is_none() {
-                self.state.requested.entry(d).or_default().insert(rk);
+        let newly_requested: Vec<_> = self
+            .state
+            .ratified
+            .range((applied_after + 1)..)
+            .filter_map(|(&rk, &rv)| {
+                let d = rv.amendment_digest;
+                self.amendment(d).is_none().then_some((d, rk))
+            })
+            .collect();
+        for (d, rk) in newly_requested {
+            if self.state.requested.entry(d).or_default().insert(rk) {
+                self.push_undo(StageOp::RequestedInsert {
+                    digest: d,
+                    slot: rk,
+                });
             }
         }
         let k = self.lowest_unratified_slot();
@@ -1103,7 +2085,7 @@ impl<'a> SlotsEngine<'a> {
         bit: bool,
     ) -> Result<Vec<Outbound>, Error> {
         self.deliver_coin(k, |v| {
-            v.supply_binary_coin(k, value_round, binary_round, bit)
+            v.supply_binary_coin_undo(k, value_round, binary_round, bit)
         })
     }
 
@@ -1113,20 +2095,25 @@ impl<'a> SlotsEngine<'a> {
         round: u32,
         coin: [u8; 48],
     ) -> Result<Vec<Outbound>, Error> {
-        self.deliver_coin(k, |v| v.supply_value_coin(k, round, coin))
+        self.deliver_coin(k, |v| v.supply_value_coin_undo(k, round, coin))
     }
 
     fn deliver_coin(
         &mut self,
         k: u64,
-        apply: impl FnOnce(&mut ValueEngine<'a>) -> Result<Vec<Outbound>, Error>,
+        apply: impl FnOnce(
+            &mut ValueEngine<'a>,
+        ) -> Result<(Vec<Outbound>, Option<ValueEngineUndo>), Error>,
     ) -> Result<Vec<Outbound>, Error> {
         if self.state.coin_book.is_some() || !self.can_take_coin(k) {
             return Err(Error::UnexpectedCoin);
         }
-        self.stage(|engine, _| {
+        self.stage(|engine| {
             let before_open = engine.lowest_unratified_slot();
-            let mut out = apply(&mut engine.slot(k).value)?;
+            let (mut out, v_undo) = apply(&mut engine.slot(k).value)?;
+            if let Some(v_undo) = v_undo {
+                engine.push_undo(StageOp::Value(k, v_undo));
+            }
             engine.collect(k, &out);
             engine.advance_prefix(&mut out)?;
             if before_open != engine.lowest_unratified_slot() {
@@ -1150,13 +2137,21 @@ impl<'a> SlotsEngine<'a> {
         }
         // A fetched AMENDMENT still needs its mentions for accounting, even
         // when unordered recovery has already loaded the text.
-        let peers = self.state.mentioners.entry(pair).or_default();
-        if peers.insert(sender)
-            && !self.state.texts.contains_key(&d)
-            && !self.state.yeses.contains_key(&d)
-            && view.has_weak_support(peers)
-        {
-            self.state.requested.entry(d).or_default().insert(k);
+        let inserted = self
+            .state
+            .mentioners
+            .entry(pair)
+            .or_default()
+            .insert(sender);
+        if inserted {
+            self.push_undo(StageOp::MentionerInsert { pair, sender });
+            if !self.state.texts.contains_key(&d)
+                && !self.state.yeses.contains_key(&d)
+                && view.has_weak_support(&self.state.mentioners[&pair])
+                && self.state.requested.entry(d).or_default().insert(k)
+            {
+                self.push_undo(StageOp::RequestedInsert { digest: d, slot: k });
+            }
         }
     }
 
@@ -1384,23 +2379,32 @@ impl<'a> SlotsEngine<'a> {
     pub fn advance_time(&mut self, now_ms: u64) {
         let previous = self.now_ms;
         self.now_ms = previous.max(now_ms);
-        if previous / CHECK_INTERVAL_MS == self.now_ms / CHECK_INTERVAL_MS {
+        if previous / CHECK_INTERVAL_MS == self.now_ms / CHECK_INTERVAL_MS
+            || self.speculation.charged_checks.is_empty()
+        {
             return;
         }
         // Time can only release CHECKs. Support changes are handled in stage.
-        if let Some(mut votes) = self.speculation.votes.remove(&0) {
-            for (index, charged) in &mut votes {
-                if *charged {
-                    let frame = &self.frames[*index];
-                    let (_, sender, class) = self.classify_stored(frame);
-                    if class == Some(false) {
-                        *self.speculation.used.get_mut(&sender).unwrap() -= frame.len() - 4;
-                        *charged = false;
-                    }
+        let mut still_charged = Vec::new();
+        let charged_checks = std::mem::take(&mut self.speculation.charged_checks);
+        let mut votes = self.speculation.votes.remove(&0).unwrap_or_default();
+        for pos in charged_checks {
+            let (index, charged) = &mut votes[pos];
+            if *charged {
+                let frame = &self.frames[*index];
+                let (_, sender, class) = self.classify_stored(frame);
+                if class == Some(false) {
+                    *self.speculation.used.get_mut(&sender).unwrap() -= frame.len() - 4;
+                    *charged = false;
+                } else {
+                    still_charged.push(pos);
                 }
             }
+        }
+        if !votes.is_empty() {
             self.speculation.votes.insert(0, votes);
         }
+        self.speculation.charged_checks = still_charged;
     }
 
     pub fn tick(&mut self, now: u64) -> Result<Vec<Outbound>, Error> {
@@ -1423,7 +2427,7 @@ impl<'a> SlotsEngine<'a> {
         if next.is_none_or(|t| t > now) {
             return Ok((Vec::new(), false));
         }
-        let out = self.stage(|engine, checks| {
+        let out = self.stage(|engine| {
             let mut out = Vec::new();
             for _ in 0..max_checks {
                 let Some(time) = next.filter(|&t| t <= now) else {
@@ -1450,9 +2454,6 @@ impl<'a> SlotsEngine<'a> {
                 )?;
                 engine.frames.push(send.frame.clone());
                 out.push(send);
-                if let Some(previous) = checks.get(&time) {
-                    engine.checks.insert(time, previous.clone());
-                }
                 engine.record_check(engine.owner(), time, &pairs, false)?;
                 engine.evaluate_check(time, &pairs, &mut out)?;
                 next = time.checked_add(CHECK_INTERVAL_MS);
@@ -1469,6 +2470,7 @@ impl<'a> SlotsEngine<'a> {
         pairs: &[Pair],
         restoring: bool,
     ) -> Result<bool, Error> {
+        let created_time = !self.checks.contains_key(&time);
         let checks = self.checks.entry(time).or_default();
         if let Some(old) = checks.get(&sender) {
             if restoring && old.as_ref() != pairs {
@@ -1477,6 +2479,11 @@ impl<'a> SlotsEngine<'a> {
             return Ok(false);
         }
         checks.insert(sender, pairs.into());
+        self.push_undo(StageOp::CheckInsert {
+            time,
+            sender,
+            created_time,
+        });
         self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
         if sender == self.owner() {
             self.state.last_check_t = Some(time.max(self.state.last_check_t.unwrap_or(0)));
@@ -1519,7 +2526,6 @@ impl<'a> SlotsEngine<'a> {
     fn evaluate_window_checks(
         &mut self,
         evaluated_open: &mut u64,
-        hist_checks: &BTreeMap<u64, Checks>,
         out: &mut Vec<Outbound>,
     ) -> Result<(), Error> {
         let owner = self.owner();
@@ -1533,42 +2539,25 @@ impl<'a> SlotsEngine<'a> {
             if start_slot > end_slot {
                 continue;
             }
-            let mut touched_times = BTreeSet::new();
             let mut stamps = BTreeSet::new();
             let mut mentions = BTreeSet::new();
-            let collect = |source: &BTreeMap<u64, Checks>,
-                           touched_times: &mut BTreeSet<u64>,
-                           stamps: &mut BTreeSet<(u64, Value)>,
-                           mentions: &mut BTreeSet<(Pair, ValidatorId)>| {
-                for (&time, checks) in source {
-                    for (&sender, pairs) in checks {
-                        let from = pairs.partition_point(|&(slot, _)| slot < start_slot);
-                        for &(slot, amendment_digest) in &pairs[from..] {
-                            if slot > end_slot {
-                                break;
-                            }
-                            touched_times.insert(time);
-                            stamps.insert((
-                                slot,
-                                Value {
-                                    amendment_digest,
-                                    time,
-                                },
-                            ));
-                            if sender != owner {
-                                mentions.insert(((slot, amendment_digest), sender));
-                            }
+            for (&time, checks) in &self.checks {
+                for (&sender, pairs) in checks {
+                    let from = pairs.partition_point(|&(slot, _)| slot < start_slot);
+                    for &(slot, amendment_digest) in &pairs[from..] {
+                        if slot > end_slot {
+                            break;
                         }
-                    }
-                }
-            };
-            collect(hist_checks, &mut touched_times, &mut stamps, &mut mentions);
-            collect(&self.checks, &mut touched_times, &mut stamps, &mut mentions);
-            for time in touched_times {
-                if let Some(hist) = hist_checks.get(&time) {
-                    let entry = self.checks.entry(time).or_default();
-                    for (&sender, pairs) in hist {
-                        entry.entry(sender).or_insert_with(|| pairs.clone());
+                        stamps.insert((
+                            slot,
+                            Value {
+                                amendment_digest,
+                                time,
+                            },
+                        ));
+                        if sender != owner {
+                            mentions.insert(((slot, amendment_digest), sender));
+                        }
                     }
                 }
             }
@@ -1630,7 +2619,13 @@ impl<'a> SlotsEngine<'a> {
                     time: v.time,
                 },
             )?;
-            self.slot(k).accepts.entry(v).or_default().insert(owner);
+            if self.slot(k).accepts.entry(v).or_default().insert(owner) {
+                self.push_undo(StageOp::SlotAcceptInsert {
+                    slot: k,
+                    value: v,
+                    sender: owner,
+                });
+            }
             self.state.used_through = self.state.used_through.max(k);
             self.frames.push(send.frame.clone());
             out.push(send);
@@ -1643,12 +2638,27 @@ impl<'a> SlotsEngine<'a> {
                 .and_then(|s| s.accepts.get(&v))
                 .is_some_and(|ids| view.has_strong_support(ids))
         {
-            let slot = self.slot(k);
-            slot.valid.insert(v);
-            slot.supported.insert(v.amendment_digest);
-            slot.has_valid_value = true;
-            self.state.pending.retain(|&(slot, _)| slot != k);
-            let sends = self.slot(k).value.add_valid_value(k, v)?;
+            if self.slot(k).valid.insert(v) {
+                self.push_undo(StageOp::SlotValidInsert { slot: k, value: v });
+            }
+            if self.slot(k).supported.insert(v.amendment_digest) {
+                self.push_undo(StageOp::SlotSupportedInsert {
+                    slot: k,
+                    digest: v.amendment_digest,
+                });
+            }
+            if !self.slot(k).has_valid_value {
+                self.slot(k).has_valid_value = true;
+                self.push_undo(StageOp::SlotHasValidValue {
+                    slot: k,
+                    prev: false,
+                });
+            }
+            self.remove_pending_for_slot(k);
+            let (sends, v_undo) = self.slot(k).value.add_valid_value_undo(k, v)?;
+            if let Some(v_undo) = v_undo {
+                self.push_undo(StageOp::Value(k, v_undo));
+            }
             self.collect(k, &sends);
             out.extend(sends);
             self.advance_prefix(out)?;
@@ -1879,60 +2889,469 @@ impl<'a> SlotsEngine<'a> {
         true
     }
 
-    // A delivery precedes its resulting local sends. Classify that first
-    // frame in the resulting state, together with any older votes that
-    // gained support or ceased to be current. Release bytes before adding.
-    fn update_speculation(&mut self, next: &Self) -> Option<StoredState> {
+    fn coin_tag_of_frame(&self, frame: &[u8]) -> Option<Digest> {
+        let chain = self.state.views[0].chain.encode();
+        let header = frame.get(4..)?.strip_prefix(chain.as_slice())?;
+        let code = *header.get(40)?;
+        if !matches!(code, 15 | 16) {
+            return None;
+        }
+        match self.parse_stored(frame).body {
+            MessageBody::Share { tag, .. } | MessageBody::Coin { tag, .. } => Some(tag),
+            _ => None,
+        }
+    }
+
+    fn coin_step_tags_for_rounds(
+        &self,
+        k: u64,
+        rounds: impl IntoIterator<Item = u32>,
+    ) -> Vec<Digest> {
+        let Some(run) = self.value_run(k) else {
+            return Vec::new();
+        };
+        let chain = &self.state.views[0].chain;
+        let mut tags = Vec::new();
+        for r in rounds {
+            if run.is_awaiting_value_coin(r) || run.decision(r).is_some() {
+                tags.push(Digest::coin_tag(chain, k, r, None));
+            }
+            if let Some(q) = run.question(r) {
+                for b in q
+                    .awaiting_coin()
+                    .into_iter()
+                    .chain(q.decisions().iter().map(|d| d.round))
+                {
+                    tags.push(Digest::coin_tag(chain, k, r, Some(b)));
+                }
+            }
+        }
+        tags
+    }
+
+    fn coin_step_tags(&self, k: u64) -> Vec<Digest> {
+        let Some(run) = self.value_run(k) else {
+            return Vec::new();
+        };
+        self.coin_step_tags_for_rounds(k, run.coin_rounds().collect::<Vec<_>>())
+    }
+
+    fn wait_key_for_frame(&self, frame: &[u8]) -> Option<WaitKey> {
         let open = self.lowest_unratified_slot();
-        let new_open = next.lowest_unratified_slot();
-        let first = next.frames.first().map(|f| next.classify_stored(f));
+        if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
+            if cont.slot != open {
+                return None;
+            }
+            if cont.round > self.current_round(open) {
+                return Some(WaitKey::ValueRound(cont.round));
+            }
+            let slot = self.state.slots.get(&open);
+            let joined = slot
+                .and_then(|s| s.value.run(open))
+                .and_then(|run| run.values(cont.round));
+            return cont
+                .values()
+                .find(|v| {
+                    !slot.is_some_and(|s| s.valid.contains(v))
+                        && !joined.is_some_and(|set| set.contains(v))
+                })
+                .map(WaitKey::Value);
+        }
+        let msg = self.parse_stored(frame);
+        let slot = match &msg.body {
+            MessageBody::Amendment(a) => a.slot,
+            _ => msg.slot,
+        };
+        if slot != open {
+            return None;
+        }
+        use MessageBody::*;
+        match &msg.body {
+            Amendment(a) => a.digest().ok().map(WaitKey::Digest),
+            Init(_) | Echo { .. } | Ready { .. } => Ballot::from_message(&msg)
+                .ok()
+                .map(|(b, _)| WaitKey::Ballot(b)),
+            Accept {
+                amendment_digest,
+                time,
+            } => Some(WaitKey::Accept(Value {
+                amendment_digest: *amendment_digest,
+                time: *time,
+            })),
+            ValueInit { round, value } => {
+                if *round > self.current_round(open).saturating_add(1) {
+                    Some(WaitKey::ValueRound(round.saturating_sub(1)))
+                } else {
+                    Some(WaitKey::Value(*value))
+                }
+            }
+            ValueElect { round, value } | ValueFinish { round, value } => {
+                if *round > self.current_round(open) {
+                    Some(WaitKey::ValueRound(*round))
+                } else {
+                    Some(WaitKey::Value(*value))
+                }
+            }
+            BinaryInit {
+                cob10_round, round, ..
+            } => {
+                if *cob10_round > self.current_round(open) {
+                    Some(WaitKey::ValueRound(*cob10_round))
+                } else {
+                    let q_cur = self
+                        .value_run(open)
+                        .and_then(|r| r.question(*cob10_round))
+                        .and_then(BinaryRun::current_round);
+                    if q_cur.is_none_or(|c| *round > c.saturating_add(1)) {
+                        Some(WaitKey::BinaryRound(*cob10_round, round.saturating_sub(1)))
+                    } else {
+                        Some(WaitKey::BinaryQuestion(*cob10_round))
+                    }
+                }
+            }
+            BinaryAux {
+                cob10_round, round, ..
+            }
+            | BinaryConf {
+                cob10_round, round, ..
+            } => {
+                if *cob10_round > self.current_round(open) {
+                    Some(WaitKey::ValueRound(*cob10_round))
+                } else {
+                    let q_cur = self
+                        .value_run(open)
+                        .and_then(|r| r.question(*cob10_round))
+                        .and_then(BinaryRun::current_round);
+                    if q_cur.is_none_or(|c| *round > c) {
+                        Some(WaitKey::BinaryRound(*cob10_round, *round))
+                    } else {
+                        Some(WaitKey::BinaryQuestion(*cob10_round))
+                    }
+                }
+            }
+            BinaryFinish { cob10_round, .. } => {
+                if *cob10_round > self.current_round(open) {
+                    Some(WaitKey::ValueRound(*cob10_round))
+                } else {
+                    Some(WaitKey::BinaryQuestion(*cob10_round))
+                }
+            }
+            Share { tag, .. } | Coin { tag, .. } => Some(WaitKey::CoinTag(*tag)),
+            _ => None,
+        }
+    }
+
+    fn rebuild_waiting_for_open(&mut self) {
+        self.speculation.waiting.clear();
+        self.speculation.exempt_coins.clear();
+        let open = self.lowest_unratified_slot();
+        let Some(votes) = self.speculation.votes.get(&open) else {
+            return;
+        };
+        let mut entries = Vec::new();
+        let mut exempt_coins = Vec::new();
+        for (pos, &(index, charged)) in votes.iter().enumerate() {
+            if charged {
+                if let Some(key) = self.wait_key_for_frame(&self.frames[index]) {
+                    entries.push((key, pos));
+                }
+            } else if let Some(tag) = self.coin_tag_of_frame(&self.frames[index]) {
+                exempt_coins.push((tag, pos));
+            }
+        }
+        for (key, pos) in entries {
+            self.speculation.register_wait(key, pos);
+        }
+        for (tag, pos) in exempt_coins {
+            self.speculation.register_exempt_coin(tag, pos);
+        }
+    }
+
+    fn collect_wakes(
+        &self,
+        open: u64,
+        before_applied: u64,
+        undo: &StageUndo,
+    ) -> (BTreeSet<WaitKey>, BTreeSet<Digest>) {
+        let mut wakes = BTreeSet::new();
+        let mut cancelled_coins = BTreeSet::new();
+        let has_waiting = !self.speculation.waiting.is_empty();
+        let has_exempt_coins = !self.speculation.exempt_coins.is_empty();
+        if !has_waiting && !has_exempt_coins {
+            return (wakes, cancelled_coins);
+        }
+        let applied_changed = before_applied != self.slot_state().applied_through;
+        let check_coin_waiters = self.speculation.has_coin_waiters();
+        let mut touched_value_rounds = BTreeSet::new();
+        for op in &undo.ops {
+            match op {
+                StageOp::MentionerInsert { pair: (k, d), .. }
+                    if has_waiting
+                        && *k == open
+                        && self
+                            .state
+                            .mentioners
+                            .get(&(*k, *d))
+                            .is_some_and(|ids| self.view(open).has_weak_support(ids)) =>
+                {
+                    wakes.insert(WaitKey::Digest(*d));
+                }
+                StageOp::SlotSupportedInsert { slot, digest } if has_waiting && *slot == open => {
+                    wakes.insert(WaitKey::Digest(*digest));
+                }
+                StageOp::SlotAcceptInsert { slot, value, .. }
+                    if has_waiting
+                        && *slot == open
+                        && self
+                            .state
+                            .slots
+                            .get(&open)
+                            .and_then(|s| s.accepts.get(value))
+                            .is_some_and(|ids| self.view(open).has_weak_support(ids)) =>
+                {
+                    wakes.insert(WaitKey::Accept(*value));
+                }
+                StageOp::SlotValidInsert { slot, value } if has_waiting && *slot == open => {
+                    wakes.insert(WaitKey::Value(*value));
+                }
+                StageOp::Broadcast(slot, b_undo) if has_waiting && *slot == open => {
+                    for bop in &b_undo.ops {
+                        if let BroadcastUndoOp::RunPrev { ballot, .. } = bop {
+                            wakes.insert(WaitKey::Ballot(*ballot));
+                        }
+                    }
+                }
+                StageOp::Value(slot, v_undo) if *slot == open => {
+                    let Some(run) = self.value_run(open) else {
+                        continue;
+                    };
+                    if has_waiting {
+                        if run.current_round() > v_undo.run_undo.prev_current {
+                            let lo = WaitKey::ValueRound(v_undo.run_undo.prev_current + 1);
+                            let hi = WaitKey::ValueRound(run.current_round());
+                            for (key, _) in self.speculation.waiting.range(lo..=hi) {
+                                wakes.insert(key.clone());
+                            }
+                        }
+                        if run.result() != v_undo.run_undo.prev_result {
+                            if let Some((winner, _)) = run.result() {
+                                wakes.insert(WaitKey::Accept(winner));
+                                wakes.insert(WaitKey::Value(winner));
+                            }
+                        }
+                    }
+                    for vop in &v_undo.run_undo.ops {
+                        match vop {
+                            ValueRunUndoOp::ValueInsert(r, v) => {
+                                if check_coin_waiters {
+                                    touched_value_rounds.insert(*r);
+                                }
+                                if has_waiting {
+                                    wakes.insert(WaitKey::Value(*v));
+                                }
+                            }
+                            ValueRunUndoOp::InitInsert { round, value, .. }
+                                if has_waiting && run.has_init_support(*round, *value) =>
+                            {
+                                wakes.insert(WaitKey::Value(*value));
+                            }
+                            ValueRunUndoOp::FinishInsert { round, value, .. }
+                                if has_waiting && run.has_finish_support(*round, *value) =>
+                            {
+                                wakes.insert(WaitKey::Value(*value));
+                            }
+                            ValueRunUndoOp::ContInsert { round, .. }
+                            | ValueRunUndoOp::LastContPrev(round, _)
+                            | ValueRunUndoOp::DecisionPrev(round, _)
+                                if check_coin_waiters =>
+                            {
+                                touched_value_rounds.insert(*round);
+                            }
+                            ValueRunUndoOp::QuestionUndo(q, bin_undo) => {
+                                if check_coin_waiters {
+                                    touched_value_rounds.insert(*q);
+                                }
+                                let output = run.question(*q).and_then(BinaryRun::output);
+                                if has_exempt_coins
+                                    && bin_undo.prev_output().is_none()
+                                    && output.is_some()
+                                {
+                                    if let Some(r) = bin_undo.prev_current() {
+                                        let decided = run
+                                            .question(*q)
+                                            .is_some_and(|bq| bq.decisions().len() > r as usize);
+                                        if !decided {
+                                            cancelled_coins.insert(Digest::coin_tag(
+                                                &self.state.views[0].chain,
+                                                open,
+                                                *q,
+                                                Some(r),
+                                            ));
+                                        }
+                                    }
+                                }
+                                if has_waiting {
+                                    wakes.insert(WaitKey::BinaryQuestion(*q));
+                                    let cur = run.question(*q).and_then(BinaryRun::current_round);
+                                    if cur != bin_undo.prev_current() {
+                                        if let Some(new_c) = cur {
+                                            let start = bin_undo
+                                                .prev_current()
+                                                .map_or(0, |old| old.saturating_add(1));
+                                            if start <= new_c {
+                                                let lo = WaitKey::BinaryRound(*q, start);
+                                                let hi = WaitKey::BinaryRound(*q, new_c);
+                                                for (key, _) in
+                                                    self.speculation.waiting.range(lo..=hi)
+                                                {
+                                                    wakes.insert(key.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if output == Some(true) && bin_undo.prev_output() != Some(true)
+                                    {
+                                        for v in run.finish_values(*q) {
+                                            wakes.insert(WaitKey::Value(v));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if check_coin_waiters && self.can_take_coin(open) {
+            let tags = if applied_changed {
+                self.coin_step_tags(open)
+            } else if !touched_value_rounds.is_empty() {
+                self.coin_step_tags_for_rounds(open, touched_value_rounds)
+            } else {
+                Vec::new()
+            };
+            for tag in tags {
+                wakes.insert(WaitKey::CoinTag(tag));
+            }
+        }
+        (wakes, cancelled_coins)
+    }
+
+    // A delivery precedes its resulting local sends. Classify that first
+    // frame in the resulting state, together with only the older votes whose
+    // watched wait condition changed. Release bytes before adding.
+    fn update_speculation(
+        &mut self,
+        open: u64,
+        before_applied: u64,
+        before_frames_len: usize,
+        undo: &StageUndo,
+        mutated: &mut bool,
+    ) -> Option<StoredState> {
+        let new_open = self.lowest_unratified_slot();
+        let first = self
+            .frames
+            .get(before_frames_len)
+            .map(|f| self.classify_stored(f));
         let advanced = open != new_open;
-        let progressed = advanced
-            || self.progress(open) != next.progress(open)
-            || (self.state.coin_mail.contains_key(&open)
-                && (self.awaiting_binary_coins(open) != next.awaiting_binary_coins(open)
-                    || self.awaiting_value_coins(open) != next.awaiting_value_coins(open)))
-            || self.slot_state().applied_through != next.slot_state().applied_through
-            || next.frames.len() > 1
-            || first.is_some_and(|(k, _, charge)| k == open && charge != Some(true));
         let mut changes = Vec::new();
         let mut retired = Vec::new();
         let mut additions = Vec::new();
         let mut totals = BTreeMap::new();
-        for (&k, votes) in self.speculation.votes.range(..=new_open) {
-            if k == 0 {
-                if !advanced && self.progress(open).0 == next.progress(open).0 {
-                    continue;
+        let mut woken_keys = Vec::new();
+        let mut reregister = Vec::new();
+        let mut new_exempt_coins = Vec::new();
+        let mut cancelled_coin_tags = Vec::new();
+
+        if advanced {
+            for (&k, votes) in self.speculation.votes.range(open..=new_open) {
+                for (pos, &(index, charged)) in votes.iter().enumerate() {
+                    let frame = &self.frames[index];
+                    let (_, sender, class) = self.classify_stored(frame);
+                    let now_charged = class == Some(true);
+                    if k < new_open && now_charged {
+                        retired.push((sender, index));
+                    }
+                    if charged == now_charged {
+                        continue;
+                    }
+                    changes.push((k, pos, now_charged));
+                    if now_charged {
+                        additions.push((sender, index));
+                    } else {
+                        *totals
+                            .entry(sender)
+                            .or_insert_with(|| self.speculative_bytes(sender)) -= frame.len() - 4;
+                    }
                 }
-            } else if k < open || !progressed {
-                continue;
             }
-            for (pos, &(index, charged)) in votes.iter().enumerate() {
-                let frame = &self.frames[index];
-                let (_, sender, class) = next.classify_stored(frame);
-                let now_charged = class == Some(true);
-                if k != 0 && k < new_open && now_charged {
-                    retired.push((sender, index));
-                }
-                if charged == now_charged {
-                    continue;
-                }
-                changes.push((k, pos, now_charged));
-                if now_charged {
-                    additions.push((sender, index));
-                } else {
-                    *totals
-                        .entry(sender)
-                        .or_insert_with(|| self.speculative_bytes(sender)) -= frame.len() - 4;
+        } else {
+            let (wakes, cancelled_coins) = self.collect_wakes(open, before_applied, undo);
+            if !wakes.is_empty() || !cancelled_coins.is_empty() {
+                if let Some(votes) = self.speculation.votes.get(&open) {
+                    let mut positions = BTreeSet::new();
+                    for key in wakes {
+                        if let Some(list) = self.speculation.waiting.get(&key) {
+                            positions.extend(list.iter().copied());
+                            woken_keys.push(key);
+                        }
+                    }
+                    for pos in positions {
+                        let (index, charged) = votes[pos];
+                        if !charged {
+                            continue;
+                        }
+                        let frame = &self.frames[index];
+                        let (_, sender, class) = self.classify_stored(frame);
+                        if class == Some(true) {
+                            if let Some(new_key) = self.wait_key_for_frame(frame) {
+                                reregister.push((new_key, pos));
+                            }
+                        } else {
+                            changes.push((open, pos, false));
+                            *totals
+                                .entry(sender)
+                                .or_insert_with(|| self.speculative_bytes(sender)) -=
+                                frame.len() - 4;
+                            if let Some(tag) = self.coin_tag_of_frame(frame) {
+                                new_exempt_coins.push((tag, pos));
+                            }
+                        }
+                    }
+                    let mut cancelled_positions = BTreeSet::new();
+                    for tag in cancelled_coins {
+                        if let Some(list) = self.speculation.exempt_coins.get(&tag) {
+                            cancelled_positions.extend(list.iter().copied());
+                            cancelled_coin_tags.push(tag);
+                        }
+                    }
+                    for pos in cancelled_positions {
+                        let (index, charged) = votes[pos];
+                        if charged {
+                            continue;
+                        }
+                        let frame = &self.frames[index];
+                        let (_, sender, class) = self.classify_stored(frame);
+                        if class == Some(true) {
+                            changes.push((open, pos, true));
+                            additions.push((sender, index));
+                            if let Some(new_key) = self.wait_key_for_frame(frame) {
+                                reregister.push((new_key, pos));
+                            }
+                        }
+                    }
                 }
             }
         }
+
         let mut excess = BTreeSet::new();
         if let Some((k, sender, Some(true))) = first {
             let total = totals
                 .entry(sender)
                 .or_insert_with(|| self.speculative_bytes(sender));
-            *total += next.frames[0].len() - 4;
+            *total += self.frames[before_frames_len].len() - 4;
             if k == open && *total > MAX_SPECULATIVE_BYTES_PER_SIGNER {
                 if let Some(old) = self.speculation.reclaimable.get(&sender) {
                     excess.extend(&old.indices);
@@ -1952,20 +3371,21 @@ impl<'a> SlotsEngine<'a> {
             }
         }
         // A removal also invalidates envelopes buffered for later slots.
-        let removed = self.slot_state().coin_keys.len() != next.slot_state().coin_keys.len()
-            && self
-                .slot_state()
+        let removed = undo.projection.coin_keys.len() != self.slot_state().coin_keys.len()
+            && undo
+                .projection
                 .coin_keys
-                .difference(&next.slot_state().coin_keys)
-                .any(|(_, key)| next.state.coin_mail.values().any(|m| m.contains_key(key)));
+                .difference(&self.slot_state().coin_keys)
+                .any(|(_, key)| self.state.coin_mail.values().any(|m| m.contains_key(key)));
         if removed
             || !excess.is_empty()
             || totals
                 .values()
                 .any(|&n| n > MAX_SPECULATIVE_BYTES_PER_SIGNER)
         {
-            return Some(self.filtered_snapshot(next, excess));
+            return Some(self.filtered_snapshot(excess));
         }
+        *mutated = true;
         self.speculation.used.extend(totals);
         for (k, pos, charge) in changes {
             self.speculation.votes.get_mut(&k).unwrap()[pos].1 = charge;
@@ -1978,28 +3398,55 @@ impl<'a> SlotsEngine<'a> {
                 self.speculation
                     .retire(sender, index, self.frames[index].len() - 4);
             }
+            self.rebuild_waiting_for_open();
+        } else {
+            for key in woken_keys {
+                self.speculation.waiting.remove(&key);
+            }
+            for tag in cancelled_coin_tags {
+                self.speculation.exempt_coins.remove(&tag);
+            }
+            for (key, pos) in reregister {
+                self.speculation.register_wait(key, pos);
+            }
+            for (tag, pos) in new_exempt_coins {
+                self.speculation.register_exempt_coin(tag, pos);
+            }
         }
         if let Some((k, sender, Some(charge))) = first {
-            self.speculation.index(
+            let pos = self.speculation.index(
                 new_open,
                 (k, sender, charge),
-                self.frames.len(),
-                next.frames[0].len() - 4,
+                before_frames_len,
+                self.frames[before_frames_len].len() - 4,
             );
+            if k == new_open {
+                if charge {
+                    if let (Some(pos), Some(key)) = (
+                        pos,
+                        self.wait_key_for_frame(&self.frames[before_frames_len]),
+                    ) {
+                        self.speculation.register_wait(key, pos);
+                    }
+                } else if let (Some(pos), Some(tag)) =
+                    (pos, self.coin_tag_of_frame(&self.frames[before_frames_len]))
+                {
+                    self.speculation.register_exempt_coin(tag, pos);
+                }
+            }
         }
         None
     }
 
-    fn filtered_snapshot(&self, next: &Self, excess: BTreeSet<usize>) -> StoredState {
+    fn filtered_snapshot(&self, excess: BTreeSet<usize>) -> StoredState {
         let frames = self
             .frames
             .iter()
             .enumerate()
             .filter_map(|(i, f)| (!excess.contains(&i)).then_some(f))
-            .chain(&next.frames)
             .cloned()
             .collect();
-        let mut snapshot = next.snapshot(frames);
+        let mut snapshot = self.snapshot(frames);
         // An evicted INIT can be our only copy of the winning text.
         for index in excess {
             let frame = &self.frames[index];
@@ -2007,29 +3454,16 @@ impl<'a> SlotsEngine<'a> {
                 continue;
             }
             let msg = self.parse_stored(frame);
-            debug_assert!(!next.is_proof(&msg));
+            debug_assert!(!self.is_proof(&msg));
             if let MessageBody::Init(a) = msg.body {
-                if let Some(v) = next.ratified().get(&a.slot) {
-                    if next.amendment(v.amendment_digest) == Some(&a) {
+                if let Some(v) = self.ratified().get(&a.slot) {
+                    if self.amendment(v.amendment_digest) == Some(&a) {
                         snapshot.retained_texts.insert(v.amendment_digest, a);
                     }
                 }
             }
         }
         snapshot
-    }
-
-    // These sets only grow within a staged transition. An extra buffered
-    // round alone must neither release bytes nor cause a scan of the log.
-    fn progress(&self, k: u64) -> (usize, usize, usize, usize) {
-        self.state.slots.get(&k).map_or_else(Default::default, |s| {
-            (
-                s.supported.len(),
-                s.valid.len(),
-                s.value.run(k).map_or(0, ValueRun::joined_count),
-                s.value.stored_binary_coins().len(),
-            )
-        })
     }
 
     /// Only authenticated non-coin member gossip qualifies for a free discard.
@@ -2209,14 +3643,7 @@ impl<'a> SlotsEngine<'a> {
         if self.cross_slot_broadcast(&msg) || (msg.slot != 0 && !self.active(msg.slot)) {
             return Ok(Vec::new());
         }
-        self.stage(|engine, checks| {
-            if let MessageBody::Check { time, .. } | MessageBody::Accept { time, .. } = msg.body {
-                if let Some(previous) = checks.get(&time) {
-                    engine.checks.insert(time, previous.clone());
-                }
-            }
-            engine.authenticated(msg, frame)
-        })
+        self.stage(|engine| engine.authenticated(msg, frame))
     }
 
     // Match only actual waits and frozen decisions. Strong FINISH can
@@ -2252,7 +3679,12 @@ impl<'a> SlotsEngine<'a> {
                     self.remember(b.amendment_digest, a);
                     self.mention((k, b.amendment_digest), sender);
                 }
-                out = self.slot(k).broadcast.advance(b, action, Some(frame))?;
+                let (sends, b_undo) =
+                    self.slot(k)
+                        .broadcast
+                        .advance_undo(b, action, Some(frame))?;
+                self.push_undo(StageOp::Broadcast(k, b_undo));
+                out = sends;
                 self.collect(k, &out);
                 self.note_accepted(b);
                 self.advance_prefix(&mut out)?;
@@ -2292,14 +3724,21 @@ impl<'a> SlotsEngine<'a> {
                 if !self.active(k) || !self.slot(k).accepts.entry(v).or_default().insert(sender) {
                     return Ok(out);
                 }
+                self.push_undo(StageOp::SlotAcceptInsert {
+                    slot: k,
+                    value: v,
+                    sender,
+                });
                 self.frames.push(frame.to_vec());
                 self.evaluate_stamp(k, v, &mut out)?;
             }
             _ => {
-                out = self.slot(k).value.authenticated(msg, frame)?;
-                if self.state.slots[&k].value.stored_messages().is_empty() {
+                let (sends, v_undo) = self.slot(k).value.authenticated_undo(msg, frame)?;
+                let Some(v_undo) = v_undo else {
                     return Ok(out);
-                }
+                };
+                self.push_undo(StageOp::Value(k, v_undo));
+                out = sends;
                 self.collect(k, &out);
                 self.advance_prefix(&mut out)?;
             }
@@ -2422,6 +3861,7 @@ impl<'a> SlotsEngine<'a> {
                 .filter(|&index| !engine.track_frame(index))
                 .collect();
             if excess.is_empty() {
+                engine.rebuild_waiting_for_open();
                 engine.index_ratifications();
                 return Ok((engine, out));
             }

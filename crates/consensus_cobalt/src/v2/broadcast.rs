@@ -23,6 +23,18 @@ pub enum Action {
     Ready(ValidatorId),
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BroadcastEngineSnapshot {
+    pub(super) runs: BTreeMap<Ballot, BroadcastRun<()>>,
+    pub(super) runs_by_digest: BTreeMap<Digest, BTreeSet<Ballot>>,
+    pub(super) accepted_digests: BTreeSet<Digest>,
+    pub(super) amendments: BTreeMap<Digest, Amendment>,
+    pub(super) requested: BTreeMap<Digest, BTreeSet<u64>>,
+    pub(super) supported_amendments: BTreeSet<Digest>,
+    pub(super) stored_messages: Vec<Vec<u8>>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Transition {
     pub changed: bool,
@@ -265,11 +277,85 @@ pub struct BroadcastEngine<'a> {
     signer: &'a SignatureKeyPair,
     check: CheckCoinKey<'a>,
     runs: BTreeMap<Ballot, BroadcastRun<()>>,
+    runs_by_digest: BTreeMap<Digest, BTreeSet<Ballot>>,
+    accepted_digests: BTreeSet<Digest>,
     keys: Keyring,
     amendments: BTreeMap<Digest, Amendment>,
     requested: BTreeMap<Digest, BTreeSet<u64>>,
     supported_amendments: BTreeSet<Digest>,
     stored_messages: Vec<Vec<u8>>,
+}
+
+pub(super) enum BroadcastUndoOp {
+    RunPrev {
+        ballot: Ballot,
+        prev: Option<BroadcastRun<()>>,
+    },
+    AmendmentPrev {
+        digest: Digest,
+        prev: Option<Amendment>,
+    },
+    SupportedInsert(Digest),
+    SupportedRemove(Digest),
+    RequestedPrev {
+        digest: Digest,
+        prev: Option<BTreeSet<u64>>,
+    },
+    AcceptedDigestInsert(Digest),
+}
+
+pub(super) struct BroadcastUndo {
+    pub(super) ops: Vec<BroadcastUndoOp>,
+    stored_messages_len: usize,
+}
+
+impl BroadcastUndo {
+    pub(super) fn rollback(self, engine: &mut BroadcastEngine<'_>) {
+        engine.stored_messages.truncate(self.stored_messages_len);
+        for op in self.ops.into_iter().rev() {
+            match op {
+                BroadcastUndoOp::RunPrev { ballot, prev } => match prev {
+                    Some(run) => {
+                        engine.runs.insert(ballot, run);
+                    }
+                    None => {
+                        engine.runs.remove(&ballot);
+                        if let Some(set) = engine.runs_by_digest.get_mut(&ballot.amendment_digest) {
+                            set.remove(&ballot);
+                            if set.is_empty() {
+                                engine.runs_by_digest.remove(&ballot.amendment_digest);
+                            }
+                        }
+                    }
+                },
+                BroadcastUndoOp::AmendmentPrev { digest, prev } => match prev {
+                    Some(a) => {
+                        engine.amendments.insert(digest, a);
+                    }
+                    None => {
+                        engine.amendments.remove(&digest);
+                    }
+                },
+                BroadcastUndoOp::SupportedInsert(digest) => {
+                    engine.supported_amendments.remove(&digest);
+                }
+                BroadcastUndoOp::SupportedRemove(digest) => {
+                    engine.supported_amendments.insert(digest);
+                }
+                BroadcastUndoOp::RequestedPrev { digest, prev } => match prev {
+                    Some(slots) => {
+                        engine.requested.insert(digest, slots);
+                    }
+                    None => {
+                        engine.requested.remove(&digest);
+                    }
+                },
+                BroadcastUndoOp::AcceptedDigestInsert(digest) => {
+                    engine.accepted_digests.remove(&digest);
+                }
+            }
+        }
+    }
 }
 
 impl<'a> BroadcastEngine<'a> {
@@ -294,6 +380,8 @@ impl<'a> BroadcastEngine<'a> {
             signer,
             check,
             runs: BTreeMap::new(),
+            runs_by_digest: BTreeMap::new(),
+            accepted_digests: BTreeSet::new(),
             keys,
             amendments: BTreeMap::new(),
             requested: BTreeMap::new(),
@@ -308,6 +396,32 @@ impl<'a> BroadcastEngine<'a> {
 
     pub fn stored_messages(&self) -> &[Vec<u8>] {
         &self.stored_messages
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> BroadcastEngineSnapshot {
+        let Self {
+            view: _,
+            signer: _,
+            check: _,
+            runs,
+            runs_by_digest,
+            accepted_digests,
+            keys: _,
+            amendments,
+            requested,
+            supported_amendments,
+            stored_messages,
+        } = self;
+        BroadcastEngineSnapshot {
+            runs: runs.clone(),
+            runs_by_digest: runs_by_digest.clone(),
+            accepted_digests: accepted_digests.clone(),
+            amendments: amendments.clone(),
+            requested: requested.clone(),
+            supported_amendments: supported_amendments.clone(),
+            stored_messages: stored_messages.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -352,9 +466,7 @@ impl<'a> BroadcastEngine<'a> {
     }
 
     pub(super) fn accepted_digest(&self, digest: Digest) -> bool {
-        self.runs
-            .iter()
-            .any(|(b, run)| b.amendment_digest == digest && run.accepted().is_some())
+        self.accepted_digests.contains(&digest)
     }
 
     pub fn amendment(&self, digest: Digest) -> Option<&Amendment> {
@@ -397,10 +509,14 @@ impl<'a> BroadcastEngine<'a> {
                 continue;
             }
             let (b, action) = Ballot::from_message(&msg)?;
-            let run = engine
-                .runs
-                .entry(b)
-                .or_insert_with(|| BroadcastRun::new(engine.view.clone(), b.proposer));
+            let run = engine.runs.entry(b).or_insert_with(|| {
+                engine
+                    .runs_by_digest
+                    .entry(b.amendment_digest)
+                    .or_default()
+                    .insert(b);
+                BroadcastRun::new(engine.view.clone(), b.proposer)
+            });
             if run.record_message(action, &())? {
                 kept[index] = Some(frame.clone());
                 referenced_slots
@@ -463,6 +579,9 @@ impl<'a> BroadcastEngine<'a> {
             }
             let mut result = Transition::default();
             run.evaluate(&(), &mut result);
+            if run.accepted().is_some() {
+                engine.accepted_digests.insert(b.amendment_digest);
+            }
             due.extend(result.sent.into_iter().map(|action| (b, action)));
         }
         let mut out = Vec::new();
@@ -550,7 +669,27 @@ impl<'a> BroadcastEngine<'a> {
         self.amendments.insert(digest, a);
     }
 
+    fn remember_undo(&mut self, digest: Digest, a: Amendment, undo: &mut BroadcastUndo) {
+        let prev_req = self.requested.remove(&digest);
+        if prev_req.is_some() {
+            undo.ops.push(BroadcastUndoOp::RequestedPrev {
+                digest,
+                prev: prev_req,
+            });
+        }
+        let prev = self.amendments.insert(digest, a);
+        undo.ops
+            .push(BroadcastUndoOp::AmendmentPrev { digest, prev });
+    }
+
     pub fn propose(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
+        Ok(self.propose_undo(a)?.0)
+    }
+
+    pub(super) fn propose_undo(
+        &mut self,
+        a: Amendment,
+    ) -> Result<(Vec<Outbound>, BroadcastUndo), Error> {
         let amendment_digest = self.check_amendment(&a)?;
         let b = Ballot {
             proposer: self.view.owner,
@@ -558,38 +697,53 @@ impl<'a> BroadcastEngine<'a> {
             amendment_digest,
         };
         let (run, out) = self.stage(b, Action::Propose, Some(&a))?;
-        self.remember(amendment_digest, a);
+        let mut undo = BroadcastUndo {
+            ops: Vec::new(),
+            stored_messages_len: self.stored_messages.len(),
+        };
+        self.remember_undo(amendment_digest, a, &mut undo);
         if let Some(run) = run {
-            self.commit(b, run, &out);
+            self.commit_undo(b, run, &out, Some(&mut undo));
         }
-        Ok(out)
+        Ok((out, undo))
     }
 
     /// An operator decision for exactly this amendment, across proposers.
     /// The caller determines eligibility for support outside COB-7.
     pub fn support(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
+        Ok(self.support_undo(a)?.0)
+    }
+
+    pub(super) fn support_undo(
+        &mut self,
+        a: Amendment,
+    ) -> Result<(Vec<Outbound>, BroadcastUndo), Error> {
         let digest = self.check_amendment(&a)?;
+        let mut undo = BroadcastUndo {
+            ops: Vec::new(),
+            stored_messages_len: self.stored_messages.len(),
+        };
         if self.supported_amendments.contains(&digest) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), undo));
         }
         let mut staged = Vec::new();
-        for &b in self
-            .runs
-            .keys()
-            .filter(|b| b.slot == a.slot && b.amendment_digest == digest)
-        {
-            staged.push((b, self.stage(b, Action::Support, None)?));
+        if let Some(ballots) = self.runs_by_digest.get(&digest) {
+            for &b in ballots.iter().filter(|b| b.slot == a.slot) {
+                staged.push((b, self.stage(b, Action::Support, None)?));
+            }
         }
-        self.supported_amendments.insert(digest);
-        self.remember(digest, a);
+        if self.supported_amendments.insert(digest) {
+            undo.ops.push(BroadcastUndoOp::SupportedInsert(digest));
+        }
+        self.remember_undo(digest, a, &mut undo);
         let mut out = Vec::new();
         for (b, (run, sends)) in staged {
             if let Some(run) = run {
-                self.commit(b, run, &sends);
+                self.commit_undo(b, run, &sends, Some(&mut undo));
             }
             out.extend(sends);
         }
-        Ok(out)
+        Ok((out, undo))
     }
 
     // Slots owns the cross-family text cache and authenticates deliveries
@@ -610,24 +764,85 @@ impl<'a> BroadcastEngine<'a> {
     }
 
     // A withdrawal changes future ECHO eligibility. Signed votes stand.
-    pub(super) fn withdraw_support_for_digest(&mut self, slot: u64, digest: Digest) {
-        self.supported_amendments.remove(&digest);
-        self.amendments.remove(&digest);
-        for (b, run) in &mut self.runs {
-            if b.slot == slot && b.amendment_digest == digest {
-                run.support.remove(&());
+    pub(super) fn withdraw_support_for_digest_undo(
+        &mut self,
+        slot: u64,
+        digest: Digest,
+    ) -> BroadcastUndo {
+        let mut undo = BroadcastUndo {
+            ops: Vec::new(),
+            stored_messages_len: self.stored_messages.len(),
+        };
+        if self.supported_amendments.remove(&digest) {
+            undo.ops.push(BroadcastUndoOp::SupportedRemove(digest));
+        }
+        if let Some(prev) = self.amendments.remove(&digest) {
+            undo.ops.push(BroadcastUndoOp::AmendmentPrev {
+                digest,
+                prev: Some(prev),
+            });
+        }
+        if let Some(ballots) = self.runs_by_digest.get(&digest) {
+            for &b in ballots.iter().filter(|b| b.slot == slot) {
+                if let Some(run) = self.runs.get_mut(&b) {
+                    if run.support.contains(&()) {
+                        let prev = run.clone();
+                        run.support.remove(&());
+                        undo.ops.push(BroadcastUndoOp::RunPrev {
+                            ballot: b,
+                            prev: Some(prev),
+                        });
+                    }
+                }
             }
         }
+        undo
     }
 
-    pub(super) fn void_losing_support(&mut self, winner: Digest) {
-        self.supported_amendments.retain(|d| *d == winner);
-        self.amendments.retain(|d, _| *d == winner);
-        for (b, run) in &mut self.runs {
-            if b.amendment_digest != winner {
-                run.support.clear();
+    pub(super) fn void_losing_support_undo(&mut self, winner: Digest) -> BroadcastUndo {
+        let mut undo = BroadcastUndo {
+            ops: Vec::new(),
+            stored_messages_len: self.stored_messages.len(),
+        };
+        let losing_supported: Vec<_> = self
+            .supported_amendments
+            .iter()
+            .copied()
+            .filter(|&d| d != winner)
+            .collect();
+        for d in losing_supported {
+            self.supported_amendments.remove(&d);
+            undo.ops.push(BroadcastUndoOp::SupportedRemove(d));
+            if let Some(ballots) = self.runs_by_digest.get(&d) {
+                for &b in ballots {
+                    if let Some(run) = self.runs.get_mut(&b) {
+                        if !run.support.is_empty() {
+                            let prev = run.clone();
+                            run.support.clear();
+                            undo.ops.push(BroadcastUndoOp::RunPrev {
+                                ballot: b,
+                                prev: Some(prev),
+                            });
+                        }
+                    }
+                }
             }
         }
+        let losing_amendments: Vec<_> = self
+            .amendments
+            .keys()
+            .copied()
+            .filter(|&d| d != winner)
+            .collect();
+        for d in losing_amendments {
+            if let Some(prev) = self.amendments.remove(&d) {
+                undo.ops.push(BroadcastUndoOp::AmendmentPrev {
+                    digest: d,
+                    prev: Some(prev),
+                });
+            }
+        }
+        undo
     }
 
     pub(super) fn advance(
@@ -636,14 +851,27 @@ impl<'a> BroadcastEngine<'a> {
         action: Action,
         received: Option<&[u8]>,
     ) -> Result<Vec<Outbound>, Error> {
+        Ok(self.advance_undo(b, action, received)?.0)
+    }
+
+    pub(super) fn advance_undo(
+        &mut self,
+        b: Ballot,
+        action: Action,
+        received: Option<&[u8]>,
+    ) -> Result<(Vec<Outbound>, BroadcastUndo), Error> {
         let (run, out) = self.stage(b, action, None)?;
+        let mut undo = BroadcastUndo {
+            ops: Vec::new(),
+            stored_messages_len: self.stored_messages.len(),
+        };
         if let Some(run) = run {
             if let Some(frame) = received {
                 self.stored_messages.push(frame.to_vec());
             }
-            self.commit(b, run, &out);
+            self.commit_undo(b, run, &out, Some(&mut undo));
         }
-        Ok(out)
+        Ok((out, undo))
     }
 
     // A transition counts our own votes immediately. Publish it only once
@@ -671,7 +899,32 @@ impl<'a> BroadcastEngine<'a> {
     }
 
     fn commit(&mut self, b: Ballot, run: BroadcastRun<()>, out: &[Outbound]) {
-        self.runs.insert(b, run);
+        self.commit_undo(b, run, out, None);
+    }
+
+    fn commit_undo(
+        &mut self,
+        b: Ballot,
+        run: BroadcastRun<()>,
+        out: &[Outbound],
+        undo: Option<&mut BroadcastUndo>,
+    ) {
+        let accepted = run.accepted().is_some();
+        let prev = self.runs.insert(b, run);
+        if prev.is_none() {
+            self.runs_by_digest
+                .entry(b.amendment_digest)
+                .or_default()
+                .insert(b);
+        }
+        let inserted_accepted = accepted && self.accepted_digests.insert(b.amendment_digest);
+        if let Some(undo) = undo {
+            undo.ops.push(BroadcastUndoOp::RunPrev { ballot: b, prev });
+            if inserted_accepted {
+                undo.ops
+                    .push(BroadcastUndoOp::AcceptedDigestInsert(b.amendment_digest));
+            }
+        }
         self.stored_messages
             .extend(out.iter().map(|send| send.frame.clone()));
     }
