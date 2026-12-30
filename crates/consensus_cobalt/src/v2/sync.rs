@@ -361,6 +361,13 @@ impl SlotsEngine<'_> {
         })
     }
 
+    fn stored_message(&self, frame: &[u8]) -> Result<Message, Error> {
+        Ok(ParsedFrame::parse_run(frame, &|bytes| {
+            self.prepared_coin_key(bytes) || (self.check)(bytes)
+        })?
+        .message)
+    }
+
     /// Answer a previously authenticated request. Count only the signed
     /// plaintexts. A single legal message may exceed a smaller test budget.
     pub fn answer_get_messages_with_limit(
@@ -380,10 +387,7 @@ impl SlotsEngine<'_> {
         let mut bytes = 0;
         let mut omitted = None;
         for frame in &self.frames {
-            let m = ParsedFrame::parse_run(frame, &|bytes| {
-                self.prepared_coin_key(bytes) || (self.check)(bytes)
-            })?
-            .message;
+            let m = self.stored_message(frame)?;
             let Some(pos) = position(request, self.owner(), &m)? else {
                 continue;
             };
@@ -679,7 +683,7 @@ impl SlotsEngine<'_> {
         let mut frames = Vec::new();
         let mut keys = BTreeMap::new();
         for frame in &self.frames {
-            let msg = ParsedFrame::parse_run(frame, self.check).ok()?.message;
+            let msg = self.stored_message(frame).ok()?;
             if msg.slot == slot && self.proof_vote(&msg, value, round) {
                 keys.entry(msg.sender)
                     .or_insert_with(|| self.keys[&msg.sender].clone());
@@ -729,7 +733,7 @@ impl SlotsEngine<'_> {
         let mut referenced = snapshot.pending.clone();
         let mut fetched = Vec::new();
         for frame in std::mem::take(&mut snapshot.stored_frames) {
-            let msg = ParsedFrame::parse_run(&frame, self.check)?.message;
+            let msg = self.stored_message(&frame)?;
             match &msg.body {
                 Check { time, .. }
                     if snapshot.pruned_checks_through.is_some_and(|t| *time <= t) =>
