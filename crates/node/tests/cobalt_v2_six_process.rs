@@ -417,11 +417,16 @@ impl Driver {
             assert!(proposed.trusted_list().is_subset(&active));
             self.prepared = None;
         }
-        // Let the liar finish its exchange before ticking for this slot.
+        // Let the liar finish its exchange on both sides before ticking for this slot.
         if let Some(&addr) = self.run.adversary.get((k - 1) as usize) {
             let connected = node.peers().any(|(a, _)| a == addr);
             self.attack_connected |= connected;
-            if connected || !self.attack_connected {
+            let done = cfg
+                .dir
+                .parent()
+                .unwrap()
+                .join(format!("attack-slot-{k}-done"));
+            if connected || !self.attack_connected || !done.exists() {
                 return;
             }
         }
@@ -595,13 +600,14 @@ struct Adversary<'a> {
     socket: CobaltV2Transport<'a>,
     slot: u64,
     signer: &'a SignatureKeyPair,
+    done_marker: PathBuf,
     waiting: BTreeMap<SocketAddr, usize>,
     sides: Option<[Vec<Vec<u8>>; 2]>,
     delivered: BTreeSet<usize>,
 }
 
 impl<'a> Adversary<'a> {
-    fn new(slot: u64, signer: &'a SignatureKeyPair) -> Self {
+    fn new(slot: u64, signer: &'a SignatureKeyPair, done_marker: PathBuf) -> Self {
         let socket = CobaltV2Transport::bind(
             "127.0.0.1:0".parse().unwrap(),
             TransportConfig::default(),
@@ -614,10 +620,28 @@ impl<'a> Adversary<'a> {
             socket,
             slot,
             signer,
+            done_marker,
             waiting: BTreeMap::new(),
             sides: None,
             delivered: BTreeSet::new(),
         }
+    }
+
+    fn side_delivered(&self, side: bool) -> bool {
+        self.delivered.iter().any(|&i| {
+            let first = if i == 3 && self.slot >= RESTORE {
+                RESTORE
+            } else if self.slot >= CHANGE[i] {
+                CHANGE[i]
+            } else {
+                1
+            };
+            (i > 1) == side && view(i, first).trusts(id(LIAR))
+        })
+    }
+
+    fn both_sides_delivered(&self) -> bool {
+        self.side_delivered(false) && self.side_delivered(true)
     }
 
     fn poll(&mut self) {
@@ -666,11 +690,16 @@ impl<'a> Adversary<'a> {
                     .try_send(event.addr, &signed(self.signer, 0, corrupt))
                     .unwrap();
                 self.delivered.insert(i);
+                if self.both_sides_delivered() && !self.done_marker.exists() {
+                    fs::write(&self.done_marker, []).unwrap();
+                }
             }
         }
-        // Start both sides together so a late dialer doesn't first learn
-        // the opposite vote through another validator's periodic sync.
-        if self.delivered.is_empty() && self.socket.peers().count() < LIAR {
+        // Start both sides together once one validator from each side is connected
+        // so a killed fifth process cannot trigger the 10-second portion timeout.
+        let both_waiting =
+            self.waiting.values().any(|&i| i <= 1) && self.waiting.values().any(|&i| i > 1);
+        if self.delivered.is_empty() && !both_waiting {
             return;
         }
         if let Some(sides) = &self.sides {
@@ -892,7 +921,10 @@ fn cobalt_v2_child_worker() {
             }
             Ok(Request::Attack) => {
                 assert_eq!(cfg.i, LIAR);
-                attacks = (1..=SLOTS).map(|k| Adversary::new(k, &signer)).collect();
+                let root = cfg.dir.parent().unwrap();
+                attacks = (1..=SLOTS)
+                    .map(|k| Adversary::new(k, &signer, root.join(format!("attack-slot-{k}-done"))))
+                    .collect();
                 let addresses: Vec<_> = attacks
                     .iter()
                     .map(|a| a.socket.local_addr().unwrap())
@@ -909,16 +941,7 @@ fn cobalt_v2_child_worker() {
                 for a in &attacks {
                     for side in [false, true] {
                         assert!(
-                            a.delivered.iter().any(|&i| {
-                                let first = if i == 3 && a.slot >= RESTORE {
-                                    RESTORE
-                                } else if a.slot >= CHANGE[i] {
-                                    CHANGE[i]
-                                } else {
-                                    1
-                                };
-                                (i > 1) == side && view(i, first).trusts(id(LIAR))
-                            }),
+                            a.side_delivered(side),
                             "slot {} side {side} delivered {:?}",
                             a.slot,
                             a.delivered
