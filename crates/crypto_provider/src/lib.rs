@@ -11,6 +11,8 @@ use std::{
 
 mod address;
 pub use address::*;
+#[cfg(feature = "cobalt-coin")]
+pub mod cobalt_coin;
 pub mod mlkem;
 pub mod signature;
 pub use signature::{

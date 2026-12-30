@@ -155,6 +155,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
             || path.ends_with("value_tests.rs")
             || path.ends_with("slots_tests.rs")
             || path.ends_with("sync_tests.rs")
+            || path.ends_with("coin_tests.rs")
         {
             continue;
         }
@@ -213,6 +214,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
         [
             "binary.rs",
             "broadcast.rs",
+            "coin.rs",
             "mod.rs",
             "slots.rs",
             "sync.rs",
