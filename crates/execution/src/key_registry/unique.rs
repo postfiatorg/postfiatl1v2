@@ -35,9 +35,6 @@ impl<'de> Visitor<'de> for Unique {
     fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
         Ok(self)
     }
-    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
-        Ok(self)
-    }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
         while seq.next_element::<Self>()?.is_some() {}
         Ok(self)
@@ -51,5 +48,20 @@ impl<'de> Visitor<'de> for Unique {
             map.next_value::<Self>()?;
         }
         Ok(Unique(seen.contains("fastpay_deposit")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numbers_are_scanned_as_text() {
+        // u128 amounts exceed u64. The scan must not depend on a decimal conversion.
+        for ok in [
+            "{\"a\":18446744073709551616}",
+            "{\"a\":340282366920938463463374607431768211455}",
+        ] {
+            assert!(super::check(ok.as_bytes()).is_ok(), "{ok}");
+        }
+        assert!(super::check(b"{\"a\":1,\"a\":18446744073709551616}").is_err());
     }
 }
