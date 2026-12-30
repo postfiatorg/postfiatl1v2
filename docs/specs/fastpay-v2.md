@@ -258,10 +258,12 @@ Use only the block and ledger. Exclude the validator's working state, receipts a
 **FPAY-22. Handing in.** Validators keep each certificate they carry out on disk until commitment or epoch end (FPAY-28). Restore the hand-in list on restart. Each proposer proceeds as follows.
 
 1. Take valid **Ready and End words** first (FPAY-24).
-2. Keep **one queue** for certificates and other transactions. Each governance, shielded or bridge action batch takes one place. Append in arrival order and preserve it across restarts. For entries queued before numbering began, preserve each family's order and break ties by canonical family order.
-3. Refuse entries that alone exceed the running limits (FPAY-20). Remove queued entries that exceed them alone, can never become valid or have entered a committed block.
+2. Keep **one queue** for certificates and other transactions. Each governance, shielded or bridge action batch takes one place. Append entries in arrival order. Keep their arrival numbers across restarts. For entries queued before arrival numbering began, preserve each family's order and break ties by canonical family order (see [mempool selection, §3.2](mempool-and-ordering-v1.md#32-batching-deferral-and-eviction) for transparent transactions).
+3. Refuse entries that alone exceed the running limits (FPAY-20). Remove queued entries that exceed them alone. An entry also leaves the queue when a committed block holds it and carries it out, or when it can never become valid. Keep an entry refused only for lack of room in the block.
 4. **During closing**, take all queued certificates before other transactions. Propose a transparent block whenever valid Ready or End words are waiting, or while closing with certificates queued. Otherwise the first entry that can stand fixes the kind.
-5. Skip entries of another kind or otherwise unable to stand yet, such as those missing a predecessor. Keep their places. Stop before the first eligible entry that would exceed a block limit. Leave it first for the next proposal.
+5. Skip entries of another kind or otherwise unable to stand yet, such as those missing a predecessor. Keep their places. Stop before the first eligible entry that would exceed a block limit. Leave it in place for the next proposal.
+
+Check the whole block before proposing it. If the selection fails, propose a smaller one that passes.
 
 Fees buy no priority. Validators exchange listed certificates and treat them like users' certificates. On commitment, apply the block, remove its certificates and rebuild the working state over the ledger.
 
@@ -290,7 +292,7 @@ An epoch can begin closing after one day. Its end frees coins that are stuck bet
 | Ready | the epoch is open, an earlier block has ended the day, and the word names the next epoch and the root of the next committee |
 | End | the epoch is closing, fewer than q End words of the running committee are in the ledger, and the word names the running epoch and the root of the running committee |
 
-Require a signature from that committee and no other word of that kind from that member for that root in the ledger or block. Omit invalid words or the block fails. Early words cannot block later ones.
+Require a signature from a member of that committee and no other word of that kind from that member for that root in the ledger or block. Omit invalid words or the block fails. Early words cannot block later ones.
 
 **More words than needed do no harm.** All Ready words of the block that completes the quorum are valid, and their quotes count. The state is *closing* for every block after it. All End words of block H (FPAY-27) are valid too.
 

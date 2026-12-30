@@ -501,7 +501,7 @@ Constant-time WASM32 model (*projected*, throughputs unmeasured). PFSH03 proving
 
 Even ideal four-worker scaling misses the 10 s target.
 
-**Prover memory.** Projected at `360 MiB`, `300 MiB` after the bit-identical first-fold reorder and `240 MiB` with two passes for browser qualification. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
+**Prover memory.** Fold arrays are projected at `360 MiB`, `300 MiB` after the bit-identical first-fold reorder and `240 MiB` with two passes for browser qualification. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
 
 ### 7.2 Transport and DoS posture
 

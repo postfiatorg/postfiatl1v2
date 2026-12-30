@@ -116,7 +116,7 @@ Nobody can enforce this, because every operator chooses alone. The proof follows
 
 1. Messages identify their slot and run. Count messages together only within one run. "Not sent yet" means in that run.
 2. All rules stay active until the run ends. A waiting step runs as soon as its condition holds. Other steps continue meanwhile.
-3. Evaluate every FINISH immediately, even for later COB-8 rounds, and every INIT starting the next COB-10 round. At the limit drop unsupported ones and fetch them again (COB-20). Store other later-round messages within the limit and count them on reaching their round. A slot proof needs no intervening messages (COB-19).
+3. Evaluate every FINISH immediately, even for later COB-8 rounds, and every INIT starting the next COB-10 round. At the limit drop future or unsupported ones and fetch them again (COB-20). Store other later-round messages within the limit and count them on reaching their round. A slot proof needs no intervening messages (COB-19).
 4. Messages identify amendments by digest. Request missing text only on weak support for the digest, except that you may ask the proposer immediately if it named the digest. Request only a few texts at once.
 
 ## 4. The building blocks
@@ -312,9 +312,9 @@ W and D are fixed at the start:
 
 1. A validator may have listeners it does not trust (COB-1). It answers requests of types 20, 22 and 24 signed by the peer that proved its ID on this connection. Either peer can ask for a key (type 26) without signing the request, even in the first protected frame. Answering changes no agreement state. A proposal that no operator has approved draws no ECHO.
 2. From each sender it counts only as many messages as Appendix A allows, and drops the others.
-3. Charge the sender points that fade within seconds. Raise each sender's allowance with the number K of coin keys. One honest round can cost 2K points. Charge the connection normally for frames dropped before checking the sender's signature. If you would not store a coin message, drop it before checking its BLS share or signature. Valid requested answers cost the sender nothing. Charge the asker for answer bytes. Close on invalid or unsolicited answers or excess points. For excess points while resuming portions, slow down members of your trust views and let them continue.
-4. Limit messages to 67,108,864 bytes (64 MiB). Across connections and portions keep messages at most 8 slots above the lowest unratified slot and CHECKs at most 2 minutes ahead of your clock. Reserve room for CHECKs through the full two minutes even at capacity. The signer limit still applies. Per original signer keep at most 64 MiB of distinct future or unsupported signed plaintext. Count every type, including FINISH, next-round INIT, SHARE, COIN and later rounds of the current slot. Only own records and proofs of ratified slots (COB-19) are exempt. Support means the COB-3 support required in the message's own run, regardless of operator approval.
-   Check limits before copying or saving. Bound indexes and rebuild counts on restart. Drop excess without points once the sender's signature checks out. As space frees up, fetch from the earliest gap (COB-5). Never evict proofs. Even at capacity admit a maximum frame and stream a 64 MiB portion plus header. Proofs may span portions.
+3. Charge each connection points that fade within seconds. Raise its allowance with the number K of coin keys (one honest round can cost 2K points). Charge the connection normally for frames dropped before checking the original signer's signature. If you would not store a coin message, drop it before checking its BLS share or signature. Valid requested answers cost the answerer nothing. Charge the asker for answer bytes. Close on invalid or unsolicited answers or excess points. As answerer, for excess points while resuming portions, slow down members of your trust views and let them continue.
+4. Limit messages to 67,108,864 bytes (64 MiB). Across connections and portions keep messages at most 8 slots above the lowest unratified slot and CHECKs at most 2 minutes ahead of your clock. Per original signer keep at most 64 MiB of distinct future or unsupported signed plaintext. A CHECK for a time up to two minutes ahead is always admitted, one for each signer and time, and does not count. Only these CHECKs, own records and proofs of ratified slots (COB-19) are exempt. The limit covers every other type, including FINISH, next-round INIT, SHARE, COIN and later rounds of the current slot. Support means the COB-3 support required in the message's own run, regardless of operator approval.
+   Check limits before copying or saving. Bound indexes and rebuild counts on restart. Drop excess without points once the original signer's signature checks out. As space frees up, fetch from the earliest gap (COB-5). Never evict proofs. Even at capacity admit a maximum frame and stream a 64 MiB portion plus header. Proofs may span portions.
 
 *Why:* the paper lets operators drop a spammer (paper 4.2.2).
 
@@ -374,7 +374,7 @@ More of them are on the [page with the checks](cobalt-v2-history.md#further-exam
 | 12:20:00 | The messages arrive, also the CHECKs of the time between. A is ratified for slot 7 |
 | 12:20:05 | The next block names Z = 12:18:00 and lists A. If A is a rule switch, it was due at 12:17:15 and takes effect in this block. No block has missed it |
 
-**One slot in two portions.** In slot 7 one member of the answerer's trust view has signed FINISH(0) for question 0 and FINISH(1) for the deciding question 1. The asker has the member's key and lists its ID in Other senders. The first portion ends with the lower digest in byte order. The answerer restarts and prunes slot 7. The asker sends Start 1, slot 7 and the last digest. The other FINISH still follows, even at the signer limit. Both belong to the ratified slot's proof.
+**One slot in two portions.** In slot 7 one member of the answerer's trust view has signed FINISH(0) for question 0 and FINISH(1) for the deciding question 1. The asker has the member's key and lists its ID in Other senders. The first portion ends with the lower digest in byte order. The answerer restarts and prunes slot 7. The asker sends Start 1, slot 7 and the last digest. The other FINISH still follows, even at the answerer's signer limit. Both belong to its ratified proof.
 
 **Different views.** Take the 102 validators of part 1. Validators 1 to 51 trust 1 to 101, the others trust 2 to 102. With Cobalt, all of them can name the 100 common ones as an essential subset, with t = 33 and q = 67. These numbers are sound: 33 < 2 × 67 − 100 and 66 < 67. So any two of the 102 are linked as long as at most 33 of the 100 lie. Each can reach itself through its own list. Nobody has to switch sides as with XRP: everybody may support both proposals, and COB-10 picks one for all.
 
@@ -429,6 +429,7 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 - **A liar stays in the block committee** for at least W and until the next handover of FastPay.
 - **Cobalt cannot replace a block committee that has stopped.** A handover needs a block signed by the old one. The paper's appendix A has a way around this, which is not included here.
 - **A validator that sent CHECKs too far ahead** must wait for its clock to catch up, because it never sends two CHECKs for one T (COB-14). If that is too long, it comes back under a new ID.
+- **Operators.** Keep each validator synchronized to independent time sources and alert on a five-second error in either direction or fewer than five timely CHECKs, before block votes or rule changes stall.
 - **To measure:** COB-20 points and limits, including 64 MiB per signer, and whether 15 seconds and two minutes suit validators in different places.
 
 ## Appendix A. Formats
@@ -529,7 +530,7 @@ Count a repeated message only once. For More = 1 keep the sender list and resume
 
 **How often (COB-20).** Per sender count one ECHO and one READY per broadcast run, one ACCEPT per amendment and time, one CHECK per T and one type 12 per COB-8 run. Per round count one each of types 7, 8, 11 and 13, and one each of types 6 and 10 per value. Count a type 9 set only if it contains or is contained in every set already counted from that sender this round. Honest sets fit in any order.
 
-Per sender, coin and key count one COIN. Count one SHARE from that sender for each subset that C names for that coin key. Count only tags of runs and rounds reached in that slot and keys on its list (COB-9 (b)). For future slots store these messages only for keys from C. A message can be well formed even if its tag matches no round reached yet or the sender may not have applied a key removal. Once the sender's signature checks out, store it within the 64 MiB limit or drop it without points.
+Per sender, coin and key count one COIN, and one SHARE for each subset C names for that key. Count only tags of runs and rounds reached in that slot and keys on its list (COB-9 (b)). For future slots store these messages only for keys from C. A message can be well formed even if its tag matches no round reached yet or the sender may not have applied a key removal. Once the sender's signature checks out, store it within the 64 MiB limit or drop it without points.
 
 COB-5 (2) includes any FINISH of type 12 from COB-8 step 6 and the INIT of type 6 from COB-10 step 5 in the same write as the coin and `est`.
 
