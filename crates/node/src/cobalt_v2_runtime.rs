@@ -1220,14 +1220,13 @@ impl<'a> CobaltV2Node<'a> {
         }
         // Exact repeats, including SHARE and COIN, already passed authentication.
         // Check before re-evaluating the budget for this batch's deferred gossip.
-        if matches!(code, 1..=13 | 15 | 16 | 23) && self.stored.contains(&sha3_256_bytes(frame)) {
-            self.charge(&received, PeerCharge::Duplicate)?;
-            return Ok(false);
-        }
+        let duplicate =
+            matches!(code, 1..=13 | 15 | 16 | 23) && self.stored.contains(&sha3_256_bytes(frame));
         if received.deferred_charge {
-            if self
-                .engine
-                .drops_future_gossip(ValidatorId(received.peer_id), frame)
+            if !duplicate
+                && self
+                    .engine
+                    .drops_future_gossip(ValidatorId(received.peer_id), frame)
             {
                 return Ok(false);
             }
@@ -1235,6 +1234,10 @@ impl<'a> CobaltV2Node<'a> {
             if !self.peers.contains_key(&addr) {
                 return Ok(false);
             }
+        }
+        if duplicate {
+            self.charge(&received, PeerCharge::Duplicate)?;
+            return Ok(false);
         }
         if code == 31 {
             *self.traffic.received.entry(code).or_default() += 1;

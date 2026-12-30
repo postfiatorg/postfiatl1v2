@@ -27,6 +27,8 @@ pub const COBALT_V2_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const COBALT_V2_MAX_CONFIRM_FRAME_BYTES: usize = 1024 * 1024;
 const STRANGER_MEMORY: Duration = Duration::from_secs(60);
 const MAX_STRANGER_IPS: usize = 4096;
+// One full burst of ordinary votes under the default point budget.
+const RECENT_LIVE_VOTES: usize = 512;
 const PREFIX: usize = 4;
 pub const COBALT_V2_MAX_WIRE_BYTES: usize = PREFIX + COBALT_V2_MAX_FRAME_BYTES + TAG_BYTES;
 
@@ -208,6 +210,7 @@ pub struct ReceivedFrame {
     /// Earlier deliveries in this poll can change the admission decision.
     /// Recheck them against the updated engine before charging Valid.
     pub deferred_charge: bool,
+    repeated_live: bool,
     pub checked: Option<Box<CheckedFrame>>,
     pub answered: Option<SingleTarget>,
     pub portion_complete: bool,
@@ -284,6 +287,7 @@ struct Peer {
     key: Arc<PublicKey>,
     connection: Arc<()>,
     charges: PeerChargeTracker,
+    live_votes: VecDeque<[u8; 32]>,
     requests: Requests,
     incoming: FrameReader,
     frame_started: Option<Instant>,
@@ -296,6 +300,23 @@ struct Peer {
 }
 
 impl Peer {
+    fn repeated_live_vote(&mut self, frame: &[u8]) -> bool {
+        // Re-signing a vote does not make it new. This history affects
+        // accounting only, never signature verification or delivery.
+        let payload = frame
+            .len()
+            .saturating_sub(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES);
+        let digest = postfiat_crypto_provider::sha3_256_bytes(&frame[..payload]);
+        if self.live_votes.contains(&digest) {
+            return true;
+        }
+        if self.live_votes.len() == RECENT_LIVE_VOTES {
+            self.live_votes.pop_front();
+        }
+        self.live_votes.push_back(digest);
+        false
+    }
+
     fn meter(
         &mut self,
         event: PeerCharge,
@@ -712,6 +733,7 @@ impl<'a> CobaltV2Transport<'a> {
                     member_answers: PeerChargeTracker::new(self.config.charges),
                     connection: Arc::new(()),
                     charges,
+                    live_votes: VecDeque::new(),
                     requests: Requests::default(),
                     incoming: FrameReader::default(),
                     frame_started: None,
@@ -849,12 +871,11 @@ impl<'a> CobaltV2Transport<'a> {
             .get_mut(&received.addr)
             .filter(|p| Arc::ptr_eq(&p.connection, &received.connection))
             .ok_or(ErrorKind::NotConnected)?;
-        let code = requests::kind(&received.frame, &self.local.chain);
         let event = match event {
             PeerCharge::Valid if !received.deferred_charge => PeerCharge::Requested,
-            PeerCharge::Duplicate if received.requested || matches!(code, Some(15 | 16)) => {
-                PeerCharge::Requested
-            }
+            // The first live copy already paid Valid, even if another
+            // connection or a requested portion delivered it first.
+            PeerCharge::Duplicate if !received.repeated_live => PeerCharge::Requested,
             other => other,
         };
         let stranger = !self.view_members.contains(&peer.id);
@@ -976,9 +997,10 @@ impl<'a> CobaltV2Transport<'a> {
                             Reply::Other => (None, false, None, None),
                         };
                         let member = self.view_members.contains(&p.id);
+                        let live_vote = !requested
+                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
                         if member
-                            && !requested
-                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13))
+                            && live_vote
                             && engine.is_some_and(|n| {
                                 n.drops_future_gossip(
                                     postfiat_consensus_cobalt::v2::wire::ValidatorId(p.id),
@@ -996,11 +1018,8 @@ impl<'a> CobaltV2Transport<'a> {
                         // The engine is immutable for this whole poll. Another
                         // connection (or a portion) can fill the same signer's
                         // budget before the node reaches this frame.
-                        let deferred_charge = engine.is_some()
-                            && !requested
-                            && member
-                            && !received.is_empty()
-                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
+                        let deferred_charge =
+                            engine.is_some() && live_vote && member && !received.is_empty();
                         let charge = if requested || resuming || deferred_charge {
                             PeerCharge::Requested
                         } else {
@@ -1027,6 +1046,7 @@ impl<'a> CobaltV2Transport<'a> {
                                 Some(1..=13 | 15 | 16)
                             );
                         received.push(ReceivedFrame {
+                            repeated_live: live_vote && p.repeated_live_vote(&frame),
                             addr,
                             peer_id: p.id,
                             peer_key: p.key.clone(),

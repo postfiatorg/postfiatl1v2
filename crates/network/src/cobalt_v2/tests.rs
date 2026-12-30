@@ -395,7 +395,7 @@ fn duplicate_charge_preserves_the_ordinary_coin_point_and_non_coin_penalty() {
     let mut b = server(1, cfg);
     let (remote, other) = connect(&mut a, &mut b);
     let [share, coin] = coin_gossip().map(|body| message(1, 1, body).encode(Some(key(1))).unwrap());
-    for (frame, total) in [(share, 1), (coin, 2), (vote(1, 1), 19)] {
+    for (frame, total) in [(share, 1), (coin, 2), (vote(1, 1), 3), (vote(1, 1), 20)] {
         let received = deliver_at(&mut a, &mut b, other, &frame, Instant::now());
         assert!(!received.requested);
         assert_eq!(
@@ -2217,4 +2217,44 @@ fn pinned_dial_is_unique_by_identity_even_at_a_different_address() {
         !a.pending.is_empty()
     });
     check(&mut a);
+}
+
+#[test]
+fn first_live_check_batch_after_catch_up_is_ordinary_but_repeats_are_penalized() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut a = server(0, cfg);
+    let mut b = server(1, cfg);
+    a.set_view_members(BTreeSet::from([id(1)]));
+    let (remote, other) = connect(&mut a, &mut b);
+    let checks: Vec<_> = (1..=64)
+        .map(|t| {
+            message(
+                1,
+                0,
+                MessageBody::Check {
+                    time: t * 15000,
+                    pairs: vec![],
+                },
+            )
+            .encode(Some(key(1)))
+            .unwrap()
+        })
+        .collect();
+    // The engine already knows all these votes from another connection.
+    for frame in &checks {
+        let event = deliver_at(&mut a, &mut b, other, frame, Instant::now());
+        assert_eq!(
+            a.charge(&event, PeerCharge::Duplicate).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(a.peers[&remote].charges.score, 64_000);
+    for frame in &checks {
+        let event = deliver_at(&mut a, &mut b, other, frame, Instant::now());
+        if a.charge(&event, PeerCharge::Duplicate).unwrap() == ChargeResult::ShouldDrop {
+            break;
+        }
+    }
+    assert_eq!(a.charge_drops(), 1);
 }
