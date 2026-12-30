@@ -23,6 +23,18 @@ pub enum Action {
     Ready(ValidatorId),
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BroadcastEngineSnapshot {
+    pub(super) runs: BTreeMap<Ballot, BroadcastRun<()>>,
+    pub(super) runs_by_digest: BTreeMap<Digest, BTreeSet<Ballot>>,
+    pub(super) accepted_digests: BTreeSet<Digest>,
+    pub(super) amendments: BTreeMap<Digest, Amendment>,
+    pub(super) requested: BTreeMap<Digest, BTreeSet<u64>>,
+    pub(super) supported_amendments: BTreeSet<Digest>,
+    pub(super) stored_messages: Vec<Vec<u8>>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Transition {
     pub changed: bool,
@@ -384,6 +396,32 @@ impl<'a> BroadcastEngine<'a> {
 
     pub fn stored_messages(&self) -> &[Vec<u8>] {
         &self.stored_messages
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> BroadcastEngineSnapshot {
+        let Self {
+            view: _,
+            signer: _,
+            check: _,
+            runs,
+            runs_by_digest,
+            accepted_digests,
+            keys: _,
+            amendments,
+            requested,
+            supported_amendments,
+            stored_messages,
+        } = self;
+        BroadcastEngineSnapshot {
+            runs: runs.clone(),
+            runs_by_digest: runs_by_digest.clone(),
+            accepted_digests: accepted_digests.clone(),
+            amendments: amendments.clone(),
+            requested: requested.clone(),
+            supported_amendments: supported_amendments.clone(),
+            stored_messages: stored_messages.clone(),
+        }
     }
 
     #[cfg(test)]

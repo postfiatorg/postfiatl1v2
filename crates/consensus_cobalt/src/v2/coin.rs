@@ -143,12 +143,57 @@ impl BookKey {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CoinBookSnapshot {
+    keys: BTreeMap<CoinKey, (ValidatorId, BTreeMap<Digest, EssentialSubset>)>,
+    dealer_secret_keys: BTreeSet<CoinKey>,
+    holder_share_keys: BTreeSet<(CoinKey, Digest, u16)>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CoinMailGroupSnapshot {
+    shares: BTreeMap<Digest, BTreeMap<u16, [u8; 48]>>,
+    senders: BTreeSet<ValidatorId>,
+    whole: Option<[u8; 48]>,
+}
+
 pub(super) struct CoinBook {
     keys: BTreeMap<CoinKey, BookKey>,
     secrets: LocalCoinSecrets,
 }
 
 impl CoinBook {
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> CoinBookSnapshot {
+        let Self { keys, secrets } = self;
+        let LocalCoinSecrets {
+            dealer_secrets,
+            holder_shares,
+        } = secrets;
+        CoinBookSnapshot {
+            keys: keys
+                .iter()
+                .map(|(pk, book_key)| {
+                    let BookKey { dealer, subsets } = book_key;
+                    let sub_map = subsets
+                        .iter()
+                        .map(|(&d, s)| {
+                            let BookSubset {
+                                subset,
+                                verifier: _,
+                            } = s;
+                            (d, subset.clone())
+                        })
+                        .collect();
+                    (pk.clone(), (*dealer, sub_map))
+                })
+                .collect(),
+            dealer_secret_keys: dealer_secrets.keys().cloned().collect(),
+            holder_share_keys: holder_shares.keys().cloned().collect(),
+        }
+    }
     pub(super) fn participant(&self, pk: &CoinKey, sender: ValidatorId) -> bool {
         self.keys.get(pk).is_some_and(|key| {
             key.dealer == sender
@@ -247,6 +292,40 @@ impl CoinMail {
                 self.groups.remove(&undo.group);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> BTreeMap<(Digest, CoinKey), CoinMailGroupSnapshot> {
+        let Self { groups } = self;
+        groups
+            .iter()
+            .map(|(group, sigs)| {
+                let Signatures {
+                    shares,
+                    senders,
+                    whole,
+                } = sigs.as_ref();
+                let shares = shares
+                    .iter()
+                    .map(|(&sub, map)| {
+                        (
+                            sub,
+                            map.iter()
+                                .map(|(&place, verified)| (place, verified.to_bytes()))
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                (
+                    group.clone(),
+                    CoinMailGroupSnapshot {
+                        shares,
+                        senders: senders.clone(),
+                        whole: *whole,
+                    },
+                )
+            })
+            .collect()
     }
 
     #[cfg(test)]

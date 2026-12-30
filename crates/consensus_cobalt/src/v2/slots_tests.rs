@@ -4027,16 +4027,138 @@ fn far_round_jump_collect_wakes_uses_range_query_and_wakes_distant_waiters() {
 }
 
 #[test]
+fn future_round_binary_init_aux_conf_wake_when_question_started_by_strong_finish() {
+    // Regression test for PR #950 review point 3:
+    // Start question 1 with a strong FINISH(1, va) while `current` is still 0, so
+    // `question(1)` already exists before BinaryInit/Aux/Conf for cob10_round = 1 arrive.
+    // Without the `cob10_round > current_round(open)` check on BinaryInit/Aux/Conf,
+    // wait_key_for_frame would park them on BinaryRound(1, 0) instead of ValueRound(1)
+    // and they would stay charged when `current` advances 0 -> 1.
+    let mut n = node(0, uniform(0));
+    n.advance_time(STEP * 50);
+    let a = fee(1, START, 1);
+    let va = val(&a, STEP);
+    for peer in 1..=5 {
+        n.receive(&frame(peer, 1, accept(va))).unwrap();
+    }
+    // Strong FINISH(1, va) while current == 0 starts question 1 immediately.
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            ValueFinish {
+                round: 1,
+                value: va,
+            },
+        ))
+        .unwrap();
+    }
+    assert_eq!(n.value_current_round(1), 0);
+    assert!(
+        n.has_binary_question(1, 1),
+        "strong FINISH(1, va) must start binary question 1 while current == 0"
+    );
+    n.assert_speculation_consistent();
+
+    // Deliver 5 BinaryInit(1, 0, true), 5 BinaryAux(1, 0, true), and 5 BinaryConf(1, 0, One)
+    // while current == 0 (all charged because cob10_round = 1 > current = 0).
+    let mut p1_three_bytes = 0usize;
+    let mut prev_p1 = n.speculative_bytes(six().ids[1]);
+    for body in [
+        BinaryMessage::Init {
+            round: 0,
+            bit: true,
+        }
+        .into_body(1),
+        BinaryMessage::Aux {
+            round: 0,
+            bit: true,
+        }
+        .into_body(1),
+        BinaryMessage::Conf {
+            round: 0,
+            set: BitSet::One,
+        }
+        .into_body(1),
+    ] {
+        let f1 = frame(1, 1, body.clone());
+        let f1_bytes = f1.len() - 4;
+        n.receive(&f1).unwrap();
+        let now_p1 = n.speculative_bytes(six().ids[1]);
+        assert_eq!(
+            now_p1,
+            prev_p1 + f1_bytes,
+            "future-round binary frame must be stored and charged while cob10_round > current"
+        );
+        prev_p1 = now_p1;
+        p1_three_bytes += f1_bytes;
+        for peer in 2..=5 {
+            n.receive(&frame(peer, 1, body.clone())).unwrap();
+        }
+    }
+    n.assert_speculation_consistent();
+
+    // Advance current from 0 -> 1 via strong ValueInit(1, va) WITHOUT advancing question(1)'s
+    // binary round. All three families (BinaryInit, BinaryAux, BinaryConf for round 1) MUST
+    // wake via WaitKey::ValueRound(1) and uncharge, matching a fresh restart from snapshot!
+    let p1_before_enter = n.speculative_bytes(six().ids[1]);
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            ValueInit {
+                round: 1,
+                value: va,
+            },
+        ))
+        .unwrap();
+    }
+    let p1_after_enter = n.speculative_bytes(six().ids[1]);
+    let p1_dropped = p1_before_enter
+        .checked_sub(p1_after_enter)
+        .expect("entering value round 1 must not increase peer 1's speculative bytes");
+    assert!(
+        p1_dropped >= p1_three_bytes,
+        "entering value round 1 must wake and uncharge BinaryInit + BinaryAux + BinaryConf for round 1 (dropped {}, expected >= {})",
+        p1_dropped,
+        p1_three_bytes
+    );
+    n.assert_speculation_consistent();
+    let restarted = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &six().public,
+        &n.stored_state(),
+        &|_| true,
+        STEP * 50,
+    )
+    .unwrap()
+    .0;
+    for peer in 1..=5 {
+        assert_eq!(
+            n.speculative_bytes(six().ids[peer]),
+            restarted.speculative_bytes(six().ids[peer]),
+            "running engine and restarted engine must agree on speculative bytes for peer {peer}"
+        );
+    }
+}
+
+#[test]
 fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
+    use super::wire::ValidatorId;
+    use std::cell::RefCell;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
+    let seen_ops = RefCell::new(BTreeSet::<&'static str>::new());
     let verify_all_n_ops =
         |base: &SlotsEngine<'static>,
          label: &str,
-         run_step: &dyn Fn(&mut SlotsEngine<'static>) -> Result<(), Error>| {
-            // Clone engine by reconstructing from exact stored state at the same clock.
+         run_step: &dyn Fn(&mut SlotsEngine<'static>) -> Result<Vec<Outbound>, Error>| {
+            // Clone engine by reconstructing from exact stored state at the same clock,
+            // preserving `retry_after` so recovery's `retry_amendment_requests` does not
+            // pre-advance it before the probed transition runs.
             let clone_engine = |src: &SlotsEngine<'static>| {
-                let copy = SlotsEngine::from_stored_state_at(
+                let mut copy = SlotsEngine::from_stored_state_at(
                     genesis(),
                     &six().keys[0],
                     &six().public,
@@ -4046,16 +4168,49 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
                 )
                 .unwrap()
                 .0;
+                copy.set_retry_after_state(src.retry_after_state());
                 copy.assert_speculation_consistent();
                 copy
             };
+
+            let canonical_out = |out: &[Outbound]| -> Vec<(Option<ValidatorId>, Message)> {
+                out.iter()
+                    .map(|o| {
+                        (
+                            o.recipient,
+                            ParsedFrame::parse_run(&o.frame, &|_| true).unwrap().message,
+                        )
+                    })
+                    .collect()
+            };
+
+            // 0. Compute clean reference outputs and post-step full in-memory snapshot.
+            let mut reference = clone_engine(base);
+            let before_ref_retry_after = reference.retry_after_state();
+            let _ = reference.take_recorded_stage_ops();
+            let expected_out = canonical_out(&run_step(&mut reference).unwrap());
+            let step_ops = reference.take_recorded_stage_ops();
+            assert!(
+                !step_ops.is_empty(),
+                "{label}: reference run must emit at least one StageOp"
+            );
+            seen_ops.borrow_mut().extend(step_ops);
+            if label.contains("retry_after") {
+                assert_ne!(
+                    reference.retry_after_state(),
+                    before_ref_retry_after,
+                    "{label}: reference run must genuinely mutate state.retry_after"
+                );
+            }
+            let expected_after_mem = reference.full_memory_snapshot().canonical();
+            reference.assert_speculation_consistent();
 
             // 1. Measure exact total ops by stepping n = 1, 2, ... until the step no longer panics.
             let mut total_ops = 0usize;
             for n in 1..=256 {
                 let mut copy = clone_engine(base);
                 let before_stored = copy.stored_state();
-                let before_spec = copy.speculation_snapshot();
+                let before_mem = copy.full_memory_snapshot();
                 copy.set_panic_after_stage_ops(Some(n));
                 let res = catch_unwind(AssertUnwindSafe(|| run_step(&mut copy)));
                 match res {
@@ -4067,13 +4222,26 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
                             "{label}: panic after op {n} left stored_state mutated"
                         );
                         assert_eq!(
-                            copy.speculation_snapshot(),
-                            before_spec,
-                            "{label}: panic after op {n} left speculation indexes mutated"
+                            copy.full_memory_snapshot(),
+                            before_mem,
+                            "{label}: panic after op {n} left in-memory State/speculation mutated"
                         );
                         copy.assert_speculation_consistent();
+                        // Replay cleanly after rollback and verify exact equivalence to reference.
+                        copy.set_panic_after_stage_ops(None);
+                        let replay_out = canonical_out(&run_step(&mut copy).unwrap());
+                        assert_eq!(
+                            replay_out, expected_out,
+                            "{label}: clean replay after op-{n} panic differed in outputs"
+                        );
+                        assert_eq!(
+                        copy.full_memory_snapshot().canonical(),
+                        expected_after_mem,
+                        "{label}: clean replay after op-{n} panic differed in full memory state"
+                    );
+                        copy.assert_speculation_consistent();
                     }
-                    Ok(Ok(())) => break,
+                    Ok(Ok(_)) => break,
                     Ok(Err(e)) => panic!("{label}: unexpected error on probe {n}: {e:?}"),
                 }
             }
@@ -4085,7 +4253,7 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
             // 2. Also test Err rollback after all writes complete (`fail_after_stage_ops`).
             let mut copy = clone_engine(base);
             let before_stored = copy.stored_state();
-            let before_spec = copy.speculation_snapshot();
+            let before_mem = copy.full_memory_snapshot();
             copy.set_fail_after_stage_ops(Some(total_ops));
             assert_eq!(run_step(&mut copy), Err(Error::InvalidSignature));
             assert_eq!(
@@ -4094,10 +4262,41 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
                 "{label}: Err rollback after {total_ops} ops left stored_state mutated"
             );
             assert_eq!(
-                copy.speculation_snapshot(),
-                before_spec,
-                "{label}: Err rollback after {total_ops} ops left speculation indexes mutated"
+            copy.full_memory_snapshot(),
+            before_mem,
+            "{label}: Err rollback after {total_ops} ops left in-memory State/speculation mutated"
+        );
+            copy.assert_speculation_consistent();
+            copy.set_fail_after_stage_ops(None);
+            let replay_out = canonical_out(&run_step(&mut copy).unwrap());
+            assert_eq!(replay_out, expected_out);
+            assert_eq!(copy.full_memory_snapshot().canonical(), expected_after_mem);
+            copy.assert_speculation_consistent();
+
+            // 3. Also test StageCommitGuard panic AFTER update_speculation + index_ratifications
+            // have mutated speculation / ratified_prefixes!
+            let mut copy = clone_engine(base);
+            let before_stored = copy.stored_state();
+            let before_mem = copy.full_memory_snapshot();
+            copy.set_panic_after_speculation_update(true);
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| run_step(&mut copy))).is_err(),
+                "{label}: commit-phase panic must fire"
             );
+            assert_eq!(
+                copy.stored_state(),
+                before_stored,
+                "{label}: StageCommitGuard panic left stored_state mutated"
+            );
+            assert_eq!(
+                copy.full_memory_snapshot(),
+                before_mem,
+                "{label}: StageCommitGuard panic left in-memory State/speculation mutated"
+            );
+            copy.assert_speculation_consistent();
+            let replay_out = canonical_out(&run_step(&mut copy).unwrap());
+            assert_eq!(replay_out, expected_out);
+            assert_eq!(copy.full_memory_snapshot().canonical(), expected_after_mem);
             copy.assert_speculation_consistent();
         };
 
@@ -4107,27 +4306,60 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
     let va = val(&a, STEP);
     let vb = val(&b, STEP);
 
-    // Transition 1: Broadcast INIT + operator_yes -> ECHO, and 5th ECHO -> READY -> pending.
+    // Transition 0: Unknown-digest ECHO -> MentionerInsert + RequestedInsert!
     let mut eng = node(0, uniform(0));
     eng.advance_time(STEP * 50);
-    let init_a = frame(1, 1, Init(a.clone()));
-    verify_all_n_ops(&eng, "broadcast INIT", &|e| e.receive(&init_a).map(|_| ()));
-    eng.receive(&init_a).unwrap();
-    verify_all_n_ops(&eng, "operator_yes -> ECHO", &|e| {
-        e.operator_yes(a.clone()).map(|_| ())
+    let early_echo1 = frame(
+        1,
+        1,
+        Echo {
+            proposer: six().ids[1],
+            amendment_digest: ad,
+        },
+    );
+    verify_all_n_ops(&eng, "unknown-digest ECHO (MentionerInsert)", &|e| {
+        e.receive(&early_echo1)
     });
+    eng.receive(&early_echo1).unwrap();
+    // Second ECHO gives weak support for unknown digest -> populates `requested`!
+    let early_echo2 = frame(
+        2,
+        1,
+        Echo {
+            proposer: six().ids[1],
+            amendment_digest: ad,
+        },
+    );
+    verify_all_n_ops(&eng, "2nd unknown-digest ECHO (RequestedInsert)", &|e| {
+        e.receive(&early_echo2)
+    });
+    eng.receive(&early_echo2).unwrap();
+    assert!(eng.requested_digests().contains(&ad));
+
+    // Transition 1: Broadcast INIT resolving missing text (TextPrev + RequestedRemove + Broadcast),
+    // operator_yes -> ECHO, operator_withdraw_yes, and 5th ECHO -> READY -> pending!
+    let init_a = frame(1, 1, Init(a.clone()));
+    verify_all_n_ops(
+        &eng,
+        "broadcast INIT (TextPrev + RequestedRemove + Broadcast)",
+        &|e| e.receive(&init_a),
+    );
+    eng.receive(&init_a).unwrap();
+    assert!(!eng.requested_digests().contains(&ad));
+    verify_all_n_ops(&eng, "operator_yes -> ECHO", &|e| e.operator_yes(a.clone()));
     eng.operator_yes(a.clone()).unwrap();
-    for peer in [1, 2, 3] {
-        eng.receive(&frame(
-            peer,
-            1,
-            Echo {
-                proposer: six().ids[1],
-                amendment_digest: ad,
-            },
-        ))
-        .unwrap();
-    }
+    verify_all_n_ops(&eng, "operator_withdraw_yes", &|e| {
+        e.operator_withdraw_yes(ad).map(|_| Vec::new())
+    });
+    eng.receive(&frame(
+        3,
+        1,
+        Echo {
+            proposer: six().ids[1],
+            amendment_digest: ad,
+        },
+    ))
+    .unwrap();
     let echo4 = frame(
         4,
         1,
@@ -4136,9 +4368,7 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
             amendment_digest: ad,
         },
     );
-    verify_all_n_ops(&eng, "ECHO quorum -> READY", &|e| {
-        e.receive(&echo4).map(|_| ())
-    });
+    verify_all_n_ops(&eng, "ECHO quorum -> READY", &|e| e.receive(&echo4));
     eng.receive(&echo4).unwrap();
     for peer in [1, 2, 3] {
         eng.receive(&frame(
@@ -4159,13 +4389,14 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
             amendment_digest: ad,
         },
     );
-    verify_all_n_ops(&eng, "READY quorum -> pending", &|e| {
-        e.receive(&ready4).map(|_| ())
-    });
+    verify_all_n_ops(&eng, "READY quorum -> pending", &|e| e.receive(&ready4));
     eng.receive(&ready4).unwrap();
 
-    // Transition 2: CHECK -> ACCEPT (own tick + peer CHECK quorum triggers ACCEPT!).
-    eng.tick(STEP).unwrap();
+    // Transition 2: own tick_batch (last_check_t) + peer CHECK quorum -> ACCEPT!
+    verify_all_n_ops(&eng, "tick_batch (last_check_t)", &|e| {
+        e.tick_batch(STEP, 1).map(|(out, _)| out)
+    });
+    eng.tick_batch(STEP, 1).unwrap();
     for peer in [1, 2, 3] {
         eng.receive(&frame(
             peer,
@@ -4185,7 +4416,7 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
             pairs: vec![(1, ad)],
         },
     );
-    verify_all_n_ops(&eng, "CHECK -> ACCEPT", &|e| e.receive(&check4).map(|_| ()));
+    verify_all_n_ops(&eng, "CHECK -> ACCEPT", &|e| e.receive(&check4));
     eng.receive(&check4).unwrap();
 
     // Transition 3: ACCEPT -> ELECT (5th ACCEPT makes va valid and triggers ValueElect!).
@@ -4193,9 +4424,7 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
         eng.receive(&frame(peer, 1, accept(va))).unwrap();
     }
     let accept4 = frame(4, 1, accept(va));
-    verify_all_n_ops(&eng, "ACCEPT -> ELECT", &|e| {
-        e.receive(&accept4).map(|_| ())
-    });
+    verify_all_n_ops(&eng, "ACCEPT -> ELECT", &|e| e.receive(&accept4));
     eng.receive(&accept4).unwrap();
 
     // Also make vb valid so CONT has 2 values and triggers binary question & value coin.
@@ -4235,9 +4464,7 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
             values: both.clone(),
         },
     );
-    verify_all_n_ops(&eng, "CONT -> BinaryInit", &|e| {
-        e.receive(&cont5).map(|_| ())
-    });
+    verify_all_n_ops(&eng, "CONT -> BinaryInit", &|e| e.receive(&cont5));
     eng.receive(&cont5).unwrap();
 
     // Transition 5: BinaryCoin (drive binary question 0 to coin wait, then test coin rollback).
@@ -4275,7 +4502,7 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
     }
     assert_eq!(eng.awaiting_binary_coins(1), vec![(0, 0)]);
     verify_all_n_ops(&eng, "deliver_binary_coin", &|e| {
-        e.deliver_binary_coin(1, 0, 0, false).map(|_| ())
+        e.deliver_binary_coin(1, 0, 0, false)
     });
     eng.deliver_binary_coin(1, 0, 0, false).unwrap();
     for peer in 1..=5 {
@@ -4285,11 +4512,12 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
     // Transition 6: ValueCoin (CONT -> ValueInit(round 1) via deliver_value_coin!).
     assert_eq!(eng.awaiting_value_coins(1), vec![0]);
     verify_all_n_ops(&eng, "deliver_value_coin -> ValueInit", &|e| {
-        e.deliver_value_coin(1, 0, [0x11; 48]).map(|_| ())
+        e.deliver_value_coin(1, 0, [0x11; 48])
     });
     eng.deliver_value_coin(1, 0, [0x11; 48]).unwrap();
 
     // Transition 7: Ratification (ValueFinish + 4th peer BinaryFinish(true) + own = 5 -> open=2!).
+    // Also exercises StageCommitGuard rollback on `projection` + `ratified_prefixes` + `speculation`!
     for peer in 1..=5 {
         eng.receive(&frame(
             peer,
@@ -4311,9 +4539,513 @@ fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
     }
     assert_eq!(eng.lowest_unratified_slot(), 1);
     let final_bin_finish = frame(4, 1, BinaryMessage::Finish { bit: true }.into_body(1));
-    verify_all_n_ops(&eng, "ratification advancing open", &|e| {
-        e.receive(&final_bin_finish).map(|_| ())
+    verify_all_n_ops(&eng, "ratification advancing open + projection", &|e| {
+        e.receive(&final_bin_finish)
     });
     eng.receive(&final_bin_finish).unwrap();
     assert_eq!(eng.lowest_unratified_slot(), 2);
+
+    // Transition 8: Exercise `retry_after` mutation + rollback inside `stage()`!
+    // Use a 1-member view for slot 1 (`{me}`, t=0, q=1) and a 6-member view for slot 2.
+    // Ratify slot 2 WITHOUT its amendment text, drive slot 1 to `awaiting_binary_coins(1)`,
+    // then run `deliver_binary_coin(1, 0, 0, true)`: slot 1 ratifies inside `deliver_coin`,
+    // `open` advances 1 -> 3, and `request_missing_ratified_texts` -> `retry_texts` mutates
+    // `state.retry_after` from `None` to `Some(...)` inside `stage()`!
+    let solo_view = TrustView::new(
+        chain(),
+        six().ids[0],
+        4,
+        1,
+        vec![subset(&[six().ids[0]], 0, 1)],
+    )
+    .unwrap();
+    let next_view =
+        TrustView::new(chain(), six().ids[0], 5, 2, vec![subset(&six().ids, 1, 5)]).unwrap();
+    let mut eng_retry = node(0, solo_view);
+    eng_retry.advance_time(STEP * 50);
+    eng_retry.install_view(next_view).unwrap();
+    // Ratify slot 2 without its amendment text (under the 6-member view).
+    let c = fee(2, START, 3);
+    let vc = val(&c, STEP * 2);
+    for peer in 1..=5 {
+        eng_retry.receive(&frame(peer, 2, accept(vc))).unwrap();
+        eng_retry
+            .receive(&frame(
+                peer,
+                2,
+                ValueFinish {
+                    round: 0,
+                    value: vc,
+                },
+            ))
+            .unwrap();
+        eng_retry
+            .receive(&frame(
+                peer,
+                2,
+                BinaryMessage::Finish { bit: true }.into_body(0),
+            ))
+            .unwrap();
+    }
+    // Drive slot 1 (under solo view) to awaiting binary coin (0, 0).
+    eng_retry.propose(a.clone()).unwrap();
+    eng_retry.operator_yes(a.clone()).unwrap();
+    eng_retry.tick_batch(STEP, 1).unwrap();
+    assert_eq!(eng_retry.awaiting_binary_coins(1), vec![(0, 0)]);
+    assert_eq!(eng_retry.lowest_unratified_slot(), 1);
+    assert_eq!(eng_retry.retry_after_state(), None);
+    verify_all_n_ops(
+        &eng_retry,
+        "deliver_binary_coin ratification with missing text (retry_after)",
+        &|e| e.deliver_binary_coin(1, 0, 0, true),
+    );
+    eng_retry.deliver_binary_coin(1, 0, 0, true).unwrap();
+    assert_eq!(eng_retry.lowest_unratified_slot(), 3);
+    assert!(
+        eng_retry.retry_after_state().is_some(),
+        "ratifying a missing amendment text via deliver_binary_coin must mutate state.retry_after"
+    );
+
+    // Prove every non-coin StageOp variant was genuinely exercised and rolled back.
+    let seen = seen_ops.into_inner();
+    for expected_op in [
+        "CheckInsert",
+        "TextPrev",
+        "YesPrev",
+        "RequestedInsert",
+        "RequestedRemove",
+        "MentionerInsert",
+        "PendingInsert",
+        "PendingRemove",
+        "RatifiedInsert",
+        "SlotCreated",
+        "SlotAcceptInsert",
+        "SlotValidInsert",
+        "SlotSupportedInsert",
+        "SlotHasValidValue",
+        "Broadcast",
+        "Value",
+    ] {
+        assert!(
+            seen.contains(expected_op),
+            "expected StageOp::{expected_op} to be exercised in rollback test, saw: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn stage_rollback_covers_coin_book_coin_mail_and_rebuild_commit_guard() {
+    use super::coin::{CoinKeySpec, CoinSubsetSpec, LocalCoinSecrets};
+    use super::wire::{check_cobalt_coin_key, ValidatorId};
+    use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let scalar = |n: u8| {
+        let mut bytes = [0u8; 32];
+        bytes[31] = n;
+        CoinSecretShare::from_bytes(&bytes).unwrap()
+    };
+    let point =
+        |n: u8| CoinKey::new(scalar(n).public_key().unwrap(), &check_cobalt_coin_key).unwrap();
+    let common_subset = subset(&six().ids, 1, 5);
+    let make_spec = |n: u8, dealer_idx: usize| CoinKeySpec {
+        dealer: six().ids[dealer_idx],
+        public_key: point(n),
+        subsets: BTreeMap::from([(
+            common_subset.digest(&chain()),
+            CoinSubsetSpec {
+                subset: common_subset.clone(),
+                commitment: vec![point(n), point(3)],
+            },
+        )]),
+    };
+    let place_of = |idx: usize| -> u16 {
+        (common_subset
+            .members()
+            .iter()
+            .position(|id| *id == six().ids[idx])
+            .unwrap()
+            + 1) as u16
+    };
+    let holder_share = |n: u8, place: u16| {
+        let val = u16::from(n) + place * 3;
+        let mut bytes = [0u8; 32];
+        bytes[30..32].copy_from_slice(&val.to_be_bytes());
+        CoinSecretShare::from_bytes(&bytes).unwrap()
+    };
+    let specs = vec![make_spec(11, 0), make_spec(17, 1)];
+    let own_place = place_of(0);
+    let make_secrets = || {
+        let mut local_secrets = LocalCoinSecrets::default();
+        for (n, spec) in [(11u8, &specs[0]), (17u8, &specs[1])] {
+            local_secrets.holder_shares.insert(
+                (
+                    spec.public_key.clone(),
+                    common_subset.digest(&chain()),
+                    own_place,
+                ),
+                holder_share(n, own_place),
+            );
+        }
+        local_secrets
+    };
+    let coin_genesis = GenesisConfig {
+        start_digest: START,
+        first_time: STEP,
+        initial_validators: (0..6)
+            .map(|i| (six().ids[i], Box::new(six().public[i])))
+            .collect(),
+        initial_coin_keys: specs
+            .iter()
+            .map(|s| (s.dealer, s.public_key.clone()))
+            .collect(),
+        initial_coin_subsets: specs
+            .iter()
+            .map(|s| {
+                (
+                    s.public_key.clone(),
+                    s.subsets.values().map(|sub| sub.subset.clone()).collect(),
+                )
+            })
+            .collect(),
+        catalog: RuleCatalog::default(),
+    };
+
+    // 1. Test `CoinBookAttached` rollback (panic + Err + commit-phase panic + clean replay)!
+    let mut base = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        coin_genesis.clone(),
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+    base.advance_time(STEP * 50);
+    let before_attach_stored = base.stored_state();
+    let before_mem = base.full_memory_snapshot();
+    let mut ref_attach = SlotsEngine::from_stored_state_at(
+        coin_genesis.clone(),
+        &six().keys[0],
+        &six().public,
+        &before_attach_stored,
+        &check_cobalt_coin_key,
+        STEP * 50,
+    )
+    .unwrap()
+    .0;
+    assert_eq!(ref_attach.full_memory_snapshot(), before_mem);
+    let _ = ref_attach.take_recorded_stage_ops();
+    let expected_attach_out = ref_attach
+        .attach_coin_book(specs.clone(), make_secrets())
+        .unwrap();
+    assert!(ref_attach
+        .take_recorded_stage_ops()
+        .contains(&"CoinBookAttached"));
+    let expected_attach_mem = ref_attach.full_memory_snapshot();
+
+    base.set_panic_after_stage_ops(Some(1));
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        base.attach_coin_book(specs.clone(), make_secrets())
+    }))
+    .is_err());
+    assert_eq!(base.full_memory_snapshot(), before_mem);
+    base.set_panic_after_stage_ops(None);
+    base.set_fail_after_stage_ops(Some(1));
+    assert_eq!(
+        base.attach_coin_book(specs.clone(), make_secrets()),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(base.full_memory_snapshot(), before_mem);
+    base.set_fail_after_stage_ops(None);
+    base.set_panic_after_speculation_update(true);
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        base.attach_coin_book(specs.clone(), make_secrets())
+    }))
+    .is_err());
+    assert_eq!(base.full_memory_snapshot(), before_mem);
+    base.assert_speculation_consistent();
+    let attach_out = base
+        .attach_coin_book(specs.clone(), make_secrets())
+        .unwrap();
+    assert_eq!(attach_out, expected_attach_out);
+    assert_eq!(base.full_memory_snapshot(), expected_attach_mem);
+
+    // 2. Test `CoinMailGroup` rollback (panic + Err + commit-phase panic + clean replay)!
+    // Drive slot 1 to `awaiting_binary_coins(1) == [(0, 0)]` so `tag1` is supported
+    // (`coin_support == true`), ensuring `receive_coin` takes the `self.stage(...)`
+    // path and records `StageOp::CoinMailGroup`.
+    let a1 = fee(1, START, 1);
+    let a2 = fee(1, START, 2);
+    let v1 = val(&a1, STEP);
+    let v2 = val(&a2, STEP);
+    base.receive(&frame(1, 1, Init(a1.clone()))).unwrap();
+    base.receive(&frame(2, 1, Init(a2.clone()))).unwrap();
+    for peer in 1..=5 {
+        base.receive(&frame(peer, 1, accept(v1))).unwrap();
+        base.receive(&frame(peer, 1, accept(v2))).unwrap();
+    }
+    let mut both = vec![v1, v2];
+    both.sort();
+    for peer in 1..=4 {
+        base.receive(&frame(
+            peer,
+            1,
+            ValueElect {
+                round: 0,
+                value: both[0],
+            },
+        ))
+        .unwrap();
+    }
+    for peer in 1..=5 {
+        base.receive(&frame(
+            peer,
+            1,
+            ValueCont {
+                round: 0,
+                values: both.clone(),
+            },
+        ))
+        .unwrap();
+    }
+    for peer in 1..=5 {
+        base.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Init {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        base.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Aux {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        base.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Conf {
+                round: 0,
+                set: BitSet::Zero,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+    }
+    assert_eq!(base.awaiting_binary_coins(1), vec![(0, 0)]);
+
+    let tag1 = Digest::coin_tag(&chain(), 1, 0, Some(0));
+    let peer1_place = place_of(1);
+    let share_body = MessageBody::Share {
+        tag: tag1,
+        public_key: point(11),
+        subset_digest: common_subset.digest(&chain()),
+        place: peer1_place,
+        share: holder_share(11, peer1_place).sign_tag(&tag1.0).unwrap(),
+    };
+    let share_frame = frame(1, 1, share_body);
+    let before_share_stored = base.stored_state();
+    let clone_with_coins = || {
+        let mut copy = SlotsEngine::from_stored_state_at(
+            coin_genesis.clone(),
+            &six().keys[0],
+            &six().public,
+            &before_share_stored,
+            &check_cobalt_coin_key,
+            STEP * 50,
+        )
+        .unwrap()
+        .0;
+        copy.attach_coin_book(specs.clone(), make_secrets())
+            .unwrap();
+        copy
+    };
+    let mut base = clone_with_coins();
+    let before_share = base.full_memory_snapshot();
+    let canonical_out = |out: &[Outbound]| -> Vec<(Option<ValidatorId>, Message)> {
+        out.iter()
+            .map(|o| {
+                (
+                    o.recipient,
+                    ParsedFrame::parse_run(&o.frame, &check_cobalt_coin_key)
+                        .unwrap()
+                        .message,
+                )
+            })
+            .collect()
+    };
+    let mut ref_share = clone_with_coins();
+    assert_eq!(ref_share.full_memory_snapshot(), before_share);
+    let _ = ref_share.take_recorded_stage_ops();
+    let expected_share_out = canonical_out(&ref_share.receive(&share_frame).unwrap());
+    assert!(ref_share
+        .take_recorded_stage_ops()
+        .contains(&"CoinMailGroup"));
+    let expected_share_mem = ref_share.full_memory_snapshot().canonical();
+    let mut share_ops = 0usize;
+    for op_n in 1..=16 {
+        let mut copy = clone_with_coins();
+        copy.set_panic_after_stage_ops(Some(op_n));
+        match catch_unwind(AssertUnwindSafe(|| copy.receive(&share_frame))) {
+            Err(_) => {
+                share_ops = op_n;
+                assert_eq!(copy.full_memory_snapshot(), before_share);
+                copy.assert_speculation_consistent();
+                copy.set_panic_after_stage_ops(None);
+                let replay_out = canonical_out(&copy.receive(&share_frame).unwrap());
+                assert_eq!(replay_out, expected_share_out);
+                assert_eq!(copy.full_memory_snapshot().canonical(), expected_share_mem);
+                copy.assert_speculation_consistent();
+            }
+            Ok(Ok(_)) => break,
+            Ok(Err(e)) => panic!("unexpected error on CoinMailGroup probe {op_n}: {e:?}"),
+        }
+    }
+    assert!(
+        share_ops > 0,
+        "CoinMailGroup share delivery must perform at least one StageOp"
+    );
+    base.set_fail_after_stage_ops(Some(share_ops));
+    assert_eq!(base.receive(&share_frame), Err(Error::InvalidSignature));
+    assert_eq!(base.full_memory_snapshot(), before_share);
+    base.set_fail_after_stage_ops(None);
+    base.set_panic_after_speculation_update(true);
+    assert!(catch_unwind(AssertUnwindSafe(|| base.receive(&share_frame))).is_err());
+    assert_eq!(base.full_memory_snapshot(), before_share);
+    base.assert_speculation_consistent();
+    let out = canonical_out(&base.receive(&share_frame).unwrap());
+    assert_eq!(out, expected_share_out);
+    assert_eq!(base.full_memory_snapshot().canonical(), expected_share_mem);
+
+    // 3. Test `StageCommitGuard` on an `Err` from `rebuild_from_snapshot`!
+    // Put live future-slot coin mail for `point(11)` at slot 2, then ratify a
+    // `RemoveCoinKey` for `point(11)` at slot 1. That removes the buffered slot-2
+    // coin mail (`removed = true`), taking the `if let Some(snapshot)` rebuild branch
+    // in `stage()`. Injecting `fail_rebuild_from_snapshot` MUST roll back the entire
+    // ratification (including `projection`, `ratified_prefixes`, `speculation`, and
+    // `coin_mail`), and re-running cleanly MUST commit and drop the removed key's mail!
+    let mut base2 = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        coin_genesis.clone(),
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+    base2.advance_time(STEP * 50);
+    base2
+        .attach_coin_book(specs.clone(), make_secrets())
+        .unwrap();
+    let tag2 = Digest::coin_tag(&chain(), 2, 0, Some(0));
+    let future_coin = frame(
+        1,
+        2,
+        MessageBody::Coin {
+            tag: tag2,
+            public_key: point(11),
+            signature: scalar(11).sign_tag(&tag2.0).unwrap(),
+        },
+    );
+    base2.receive(&future_coin).unwrap();
+    assert!(base2.stored_messages().contains(&future_coin));
+
+    let remove_key = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::RemoveCoinKey {
+            dealer: six().ids[0],
+            key: point(11),
+        },
+    };
+    let v_rem = val(&remove_key, STEP);
+    base2
+        .receive(&frame(1, 1, Init(remove_key.clone())))
+        .unwrap();
+    for peer in 1..=5 {
+        base2.receive(&frame(peer, 1, accept(v_rem))).unwrap();
+        base2
+            .receive(&frame(
+                peer,
+                1,
+                ValueFinish {
+                    round: 0,
+                    value: v_rem,
+                },
+            ))
+            .unwrap();
+    }
+    for peer in 1..=3 {
+        base2
+            .receive(&frame(
+                peer,
+                1,
+                BinaryMessage::Finish { bit: true }.into_body(0),
+            ))
+            .unwrap();
+    }
+    let trigger_rebuild = frame(4, 1, BinaryMessage::Finish { bit: true }.into_body(0));
+    let before_rebuild_stored = base2.stored_state();
+    let mut ref_rebuild = SlotsEngine::from_stored_state_at(
+        coin_genesis.clone(),
+        &six().keys[0],
+        &six().public,
+        &before_rebuild_stored,
+        &check_cobalt_coin_key,
+        STEP * 50,
+    )
+    .unwrap()
+    .0;
+    ref_rebuild
+        .attach_coin_book(specs.clone(), make_secrets())
+        .unwrap();
+    let mut base2 = SlotsEngine::from_stored_state_at(
+        coin_genesis.clone(),
+        &six().keys[0],
+        &six().public,
+        &before_rebuild_stored,
+        &check_cobalt_coin_key,
+        STEP * 50,
+    )
+    .unwrap()
+    .0;
+    base2
+        .attach_coin_book(specs.clone(), make_secrets())
+        .unwrap();
+    let before_rebuild = base2.full_memory_snapshot();
+    assert_eq!(ref_rebuild.full_memory_snapshot(), before_rebuild);
+    let expected_rebuild_out = canonical_out(&ref_rebuild.receive(&trigger_rebuild).unwrap());
+    let expected_rebuild_mem = ref_rebuild.full_memory_snapshot().canonical();
+
+    base2.set_fail_rebuild_from_snapshot(true);
+    assert_eq!(
+        base2.receive(&trigger_rebuild),
+        Err(Error::InvalidSignature),
+        "rebuild_from_snapshot error path must be hit when removing a coin key with live mail"
+    );
+    assert_eq!(
+        base2.full_memory_snapshot(),
+        before_rebuild,
+        "StageCommitGuard must roll back full in-memory state when rebuild_from_snapshot errors"
+    );
+    assert!(base2.stored_messages().contains(&future_coin));
+    base2.assert_speculation_consistent();
+    // Clean replay after rebuild failure matches clean reference outputs & full memory state!
+    let rebuild_out = canonical_out(&base2.receive(&trigger_rebuild).unwrap());
+    assert_eq!(rebuild_out, expected_rebuild_out);
+    assert_eq!(
+        base2.full_memory_snapshot().canonical(),
+        expected_rebuild_mem
+    );
+    assert_eq!(base2.lowest_unratified_slot(), 2);
+    assert!(!base2.stored_messages().contains(&future_coin));
+    base2.assert_speculation_consistent();
 }

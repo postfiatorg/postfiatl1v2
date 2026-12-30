@@ -1314,6 +1314,16 @@ impl Recovery {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ValueEngineSnapshot {
+    pub(super) runs: BTreeMap<u64, ValueRun>,
+    pub(super) stored_messages: Vec<Vec<u8>>,
+    pub(super) stored_valid_values: BTreeMap<u64, BTreeSet<Value>>,
+    pub(super) stored_binary_coins: Vec<(u64, u32, CoinDecision)>,
+    pub(super) stored_value_coins: Vec<(u64, ValueCoinDecision)>,
+}
+
 /// One COB-10 run per slot. The caller provides the fixed view, keys,
 /// delivery, COB-14 validity and both kinds of coin. Persist all additions
 /// to the four stores in one transaction before dispatching any sends.
@@ -1380,6 +1390,35 @@ impl<'a> ValueEngine<'a> {
 
     pub fn run(&self, slot: u64) -> Option<&ValueRun> {
         self.runs.get(&slot)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_binary_question(&self, slot: u64, round: u32) -> bool {
+        self.runs
+            .get(&slot)
+            .is_some_and(|run| run.questions.contains_key(&round))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> ValueEngineSnapshot {
+        let Self {
+            view: _,
+            signer: _,
+            keys: _,
+            runs,
+            stored_messages,
+            stored_valid_values,
+            stored_binary_coins,
+            stored_value_coins,
+            staged_clones: _,
+        } = self;
+        ValueEngineSnapshot {
+            runs: runs.clone(),
+            stored_messages: stored_messages.clone(),
+            stored_valid_values: stored_valid_values.clone(),
+            stored_binary_coins: stored_binary_coins.clone(),
+            stored_value_coins: stored_value_coins.clone(),
+        }
     }
 
     pub fn result(&self, slot: u64) -> Option<(Value, u32)> {

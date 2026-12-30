@@ -457,6 +457,32 @@ enum StageOp {
     Value(u64, ValueEngineUndo),
 }
 
+#[cfg(test)]
+impl StageOp {
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::CheckInsert { .. } => "CheckInsert",
+            Self::TextPrev { .. } => "TextPrev",
+            Self::YesPrev { .. } => "YesPrev",
+            Self::RequestedInsert { .. } => "RequestedInsert",
+            Self::RequestedRemove { .. } => "RequestedRemove",
+            Self::MentionerInsert { .. } => "MentionerInsert",
+            Self::PendingInsert(_) => "PendingInsert",
+            Self::PendingRemove(_) => "PendingRemove",
+            Self::RatifiedInsert(_) => "RatifiedInsert",
+            Self::SlotCreated(_) => "SlotCreated",
+            Self::SlotAcceptInsert { .. } => "SlotAcceptInsert",
+            Self::SlotValidInsert { .. } => "SlotValidInsert",
+            Self::SlotSupportedInsert { .. } => "SlotSupportedInsert",
+            Self::SlotHasValidValue { .. } => "SlotHasValidValue",
+            Self::CoinBookAttached(_) => "CoinBookAttached",
+            Self::CoinMailGroup(_) => "CoinMailGroup",
+            Self::Broadcast(_, _) => "Broadcast",
+            Self::Value(_, _) => "Value",
+        }
+    }
+}
+
 struct StageUndo {
     used_through: u64,
     last_check_t: Option<u64>,
@@ -613,16 +639,206 @@ pub struct SlotsEngine<'a> {
     panic_after_stage_ops: Option<usize>,
     #[cfg(test)]
     fail_after_stage_ops: Option<usize>,
+    #[cfg(test)]
+    fail_rebuild_from_snapshot: bool,
+    #[cfg(test)]
+    panic_after_speculation_update: bool,
+    #[cfg(test)]
+    recorded_stage_ops: Vec<&'static str>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CanonicalFrame {
+    Own(Box<Message>),
+    Peer(Vec<u8>),
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SlotMemorySnapshot {
+    broadcast: super::broadcast::BroadcastEngineSnapshot,
+    value: super::value::ValueEngineSnapshot,
+    accepts: BTreeMap<Value, Validators>,
+    valid: BTreeSet<Value>,
+    supported: BTreeSet<Digest>,
+    has_valid_value: bool,
 }
 
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
+pub(super) struct FullMemorySnapshot {
+    now_ms: u64,
+    owner: ValidatorId,
+    requested_keys: Validators,
+    coin_book: Option<coin::CoinBookSnapshot>,
+    coin_mail: BTreeMap<u64, BTreeMap<(Digest, CoinKey), coin::CoinMailGroupSnapshot>>,
+    views: Vec<TrustView>,
+    signed_views: BTreeMap<ValidatorId, SignedTrustView>,
+    retained_texts: BTreeSet<Digest>,
+    pruned_slots: BTreeMap<u64, (Value, u32)>,
+    pruned_checks_through: Option<u64>,
+    last_pruned_check: Option<u64>,
+    used_through: u64,
+    archived_through: u64,
+    slots: BTreeMap<u64, SlotMemorySnapshot>,
+    texts: BTreeMap<Digest, Amendment>,
+    yeses: BTreeMap<Digest, Amendment>,
+    requested: BTreeMap<Digest, BTreeSet<u64>>,
+    mentioners: BTreeMap<Pair, Validators>,
+    retry_after: Option<(Digest, u64, ValidatorId)>,
+    pending: BTreeSet<Pair>,
+    last_check_t: Option<u64>,
+    ratified: BTreeMap<u64, Value>,
+    projection: SlotState,
+    final_block_z: Option<u64>,
+    listed_amendments: BTreeMap<u64, Value>,
+    frames: Vec<Vec<u8>>,
+    speculation: SpeculationSnapshot,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CanonicalSlotMemorySnapshot {
+    broadcast_runs: BTreeMap<Ballot, super::broadcast::BroadcastRun<()>>,
+    broadcast_runs_by_digest: BTreeMap<Digest, BTreeSet<Ballot>>,
+    broadcast_accepted_digests: BTreeSet<Digest>,
+    broadcast_amendments: BTreeMap<Digest, Amendment>,
+    broadcast_requested: BTreeMap<Digest, BTreeSet<u64>>,
+    broadcast_supported_amendments: BTreeSet<Digest>,
+    broadcast_messages: Vec<CanonicalFrame>,
+    value_runs: BTreeMap<u64, ValueRun>,
+    value_messages: Vec<CanonicalFrame>,
+    value_binary_coins: Vec<(u64, u32, CoinDecision)>,
+    value_coins: Vec<(u64, ValueCoinDecision)>,
+    value_valid_values: BTreeMap<u64, BTreeSet<Value>>,
+    accepts: BTreeMap<Value, Validators>,
+    valid: BTreeSet<Value>,
+    supported: BTreeSet<Digest>,
+    has_valid_value: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CanonicalMemorySnapshot {
+    now_ms: u64,
+    owner: ValidatorId,
+    requested_keys: Validators,
+    coin_book: Option<coin::CoinBookSnapshot>,
+    coin_mail: BTreeMap<u64, BTreeMap<(Digest, CoinKey), coin::CoinMailGroupSnapshot>>,
+    views: Vec<TrustView>,
+    signed_views: BTreeMap<ValidatorId, SignedTrustView>,
+    retained_texts: BTreeSet<Digest>,
+    pruned_slots: BTreeMap<u64, (Value, u32)>,
+    pruned_checks_through: Option<u64>,
+    last_pruned_check: Option<u64>,
+    used_through: u64,
+    archived_through: u64,
+    slots: BTreeMap<u64, CanonicalSlotMemorySnapshot>,
+    texts: BTreeMap<Digest, Amendment>,
+    yeses: BTreeMap<Digest, Amendment>,
+    requested: BTreeMap<Digest, BTreeSet<u64>>,
+    mentioners: BTreeMap<Pair, Validators>,
+    retry_after: Option<(Digest, u64, ValidatorId)>,
+    pending: BTreeSet<Pair>,
+    last_check_t: Option<u64>,
+    ratified: BTreeMap<u64, Value>,
+    projection: SlotState,
+    final_block_z: Option<u64>,
+    listed_amendments: BTreeMap<u64, Value>,
+    frames: Vec<CanonicalFrame>,
+    speculation: SpeculationSnapshot,
+}
+
+#[cfg(test)]
+impl FullMemorySnapshot {
+    /// Strip only non-deterministic ML-DSA-87 signature bytes from own stored frames
+    /// when comparing two independent clean runs (reference vs post-rollback replay).
+    /// Peer-signed frames stay raw byte-for-byte.
+    pub(super) fn canonical(&self) -> CanonicalMemorySnapshot {
+        let owner = self.owner;
+        let canonicalize = |raw: &[Vec<u8>]| -> Vec<CanonicalFrame> {
+            raw.iter()
+                .map(|f| {
+                    let msg = ParsedFrame::parse_run(f, &|_| true).unwrap().message;
+                    if msg.sender == owner {
+                        CanonicalFrame::Own(Box::new(msg))
+                    } else {
+                        CanonicalFrame::Peer(f.clone())
+                    }
+                })
+                .collect()
+        };
+        CanonicalMemorySnapshot {
+            now_ms: self.now_ms,
+            owner: self.owner,
+            requested_keys: self.requested_keys.clone(),
+            coin_book: self.coin_book.clone(),
+            coin_mail: self.coin_mail.clone(),
+            views: self.views.clone(),
+            signed_views: self.signed_views.clone(),
+            retained_texts: self.retained_texts.clone(),
+            pruned_slots: self.pruned_slots.clone(),
+            pruned_checks_through: self.pruned_checks_through,
+            last_pruned_check: self.last_pruned_check,
+            used_through: self.used_through,
+            archived_through: self.archived_through,
+            slots: self
+                .slots
+                .iter()
+                .map(|(&k, s)| {
+                    (
+                        k,
+                        CanonicalSlotMemorySnapshot {
+                            broadcast_runs: s.broadcast.runs.clone(),
+                            broadcast_runs_by_digest: s.broadcast.runs_by_digest.clone(),
+                            broadcast_accepted_digests: s.broadcast.accepted_digests.clone(),
+                            broadcast_amendments: s.broadcast.amendments.clone(),
+                            broadcast_requested: s.broadcast.requested.clone(),
+                            broadcast_supported_amendments: s
+                                .broadcast
+                                .supported_amendments
+                                .clone(),
+                            broadcast_messages: canonicalize(&s.broadcast.stored_messages),
+                            value_runs: s.value.runs.clone(),
+                            value_messages: canonicalize(&s.value.stored_messages),
+                            value_binary_coins: s.value.stored_binary_coins.clone(),
+                            value_coins: s.value.stored_value_coins.clone(),
+                            value_valid_values: s.value.stored_valid_values.clone(),
+                            accepts: s.accepts.clone(),
+                            valid: s.valid.clone(),
+                            supported: s.supported.clone(),
+                            has_valid_value: s.has_valid_value,
+                        },
+                    )
+                })
+                .collect(),
+            texts: self.texts.clone(),
+            yeses: self.yeses.clone(),
+            requested: self.requested.clone(),
+            mentioners: self.mentioners.clone(),
+            retry_after: self.retry_after,
+            pending: self.pending.clone(),
+            last_check_t: self.last_check_t,
+            ratified: self.ratified.clone(),
+            projection: self.projection.clone(),
+            final_block_z: self.final_block_z,
+            listed_amendments: self.listed_amendments.clone(),
+            frames: canonicalize(&self.frames),
+            speculation: self.speculation.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SpeculationSnapshot {
     used: BTreeMap<ValidatorId, usize>,
     votes: BTreeMap<u64, Vec<(usize, bool)>>,
     waiting: BTreeMap<WaitKey, Vec<usize>>,
     reclaimable_bytes: BTreeMap<ValidatorId, (usize, Vec<usize>)>,
     exempt_coins: BTreeMap<Digest, Vec<usize>>,
+    charged_checks: Vec<usize>,
     checks: BTreeMap<u64, Checks>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
     ratified_prefixes: Vec<Digest>,
@@ -754,6 +970,12 @@ impl<'a> SlotsEngine<'a> {
             panic_after_stage_ops: None,
             #[cfg(test)]
             fail_after_stage_ops: None,
+            #[cfg(test)]
+            fail_rebuild_from_snapshot: false,
+            #[cfg(test)]
+            panic_after_speculation_update: false,
+            #[cfg(test)]
+            recorded_stage_ops: Vec::new(),
         })
     }
 
@@ -763,6 +985,8 @@ impl<'a> SlotsEngine<'a> {
 
     fn push_undo(&mut self, op: StageOp) {
         if let Some(undo) = &mut self.stage_undo {
+            #[cfg(test)]
+            self.recorded_stage_ops.push(op.tag());
             undo.ops.push(op);
             #[cfg(test)]
             if self.panic_after_stage_ops == Some(undo.ops.len()) {
@@ -783,18 +1007,181 @@ impl<'a> SlotsEngine<'a> {
     }
 
     #[cfg(test)]
+    pub(super) fn set_fail_rebuild_from_snapshot(&mut self, fail: bool) {
+        self.fail_rebuild_from_snapshot = fail;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_panic_after_speculation_update(&mut self, panic: bool) {
+        self.panic_after_speculation_update = panic;
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_recorded_stage_ops(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.recorded_stage_ops)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_binary_question(&self, slot: u64, round: u32) -> bool {
+        self.state
+            .slots
+            .get(&slot)
+            .is_some_and(|s| s.value.has_binary_question(slot, round))
+    }
+
+    #[cfg(test)]
+    pub(super) fn value_current_round(&self, slot: u64) -> u32 {
+        self.current_round(slot)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retry_after_state(&self) -> Option<(Digest, u64, ValidatorId)> {
+        self.state.retry_after
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_retry_after_state(
+        &mut self,
+        retry_after: Option<(Digest, u64, ValidatorId)>,
+    ) {
+        self.state.retry_after = retry_after;
+    }
+
+    #[cfg(test)]
+    pub(super) fn requested_digests(&self) -> BTreeSet<Digest> {
+        self.state.requested.keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn full_memory_snapshot(&self) -> FullMemorySnapshot {
+        let Self {
+            now_ms,
+            genesis: _,
+            signer: _,
+            keys: _,
+            requested_keys,
+            check: _,
+            state,
+            ratified_prefixes: _,
+            frames,
+            speculation: _,
+            log_revision: _,
+            checks: _,
+            proof_senders: _,
+            stage_undo: _,
+            panic_after_stage_ops: _,
+            fail_after_stage_ops: _,
+            fail_rebuild_from_snapshot: _,
+            panic_after_speculation_update: _,
+            recorded_stage_ops: _,
+        } = self;
+        let State {
+            coin_book,
+            coin_mail,
+            views,
+            signed_views,
+            retained_texts,
+            pruned_slots,
+            pruned_checks_through,
+            last_pruned_check,
+            used_through,
+            archived_through,
+            slots,
+            texts,
+            yeses,
+            requested,
+            mentioners,
+            retry_after,
+            pending,
+            last_check_t,
+            ratified,
+            projection,
+            final_block_z,
+            listed_amendments,
+        } = state;
+        FullMemorySnapshot {
+            now_ms: *now_ms,
+            owner: self.owner(),
+            requested_keys: requested_keys.clone(),
+            coin_book: coin_book.as_ref().map(|b| b.test_snapshot()),
+            coin_mail: coin_mail
+                .iter()
+                .map(|(&slot, mail)| (slot, mail.test_snapshot()))
+                .collect(),
+            views: views.iter().map(|v| v.as_ref().clone()).collect(),
+            signed_views: signed_views.as_ref().clone(),
+            retained_texts: retained_texts.clone(),
+            pruned_slots: pruned_slots.clone(),
+            pruned_checks_through: *pruned_checks_through,
+            last_pruned_check: *last_pruned_check,
+            used_through: *used_through,
+            archived_through: *archived_through,
+            slots: slots
+                .iter()
+                .map(|(&k, s)| {
+                    let Slot {
+                        broadcast,
+                        value,
+                        accepts,
+                        valid,
+                        supported,
+                        has_valid_value,
+                    } = s;
+                    (
+                        k,
+                        SlotMemorySnapshot {
+                            broadcast: broadcast.test_snapshot(),
+                            value: value.test_snapshot(),
+                            accepts: accepts.clone(),
+                            valid: valid.clone(),
+                            supported: supported.clone(),
+                            has_valid_value: *has_valid_value,
+                        },
+                    )
+                })
+                .collect(),
+            texts: texts
+                .iter()
+                .map(|(&d, a)| (d, a.as_ref().clone()))
+                .collect(),
+            yeses: yeses
+                .iter()
+                .map(|(&d, a)| (d, a.as_ref().clone()))
+                .collect(),
+            requested: requested.clone(),
+            mentioners: mentioners.clone(),
+            retry_after: *retry_after,
+            pending: pending.clone(),
+            last_check_t: *last_check_t,
+            ratified: ratified.clone(),
+            projection: projection.as_ref().clone(),
+            final_block_z: *final_block_z,
+            listed_amendments: listed_amendments.clone(),
+            frames: frames.clone(),
+            speculation: self.speculation_snapshot(),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn speculation_snapshot(&self) -> SpeculationSnapshot {
+        let Speculation {
+            used,
+            votes,
+            waiting,
+            exempt_coins,
+            charged_checks,
+            reclaimable,
+        } = &self.speculation;
         SpeculationSnapshot {
-            used: self.speculation.used.clone(),
-            votes: self.speculation.votes.clone(),
-            waiting: self.speculation.waiting.clone(),
-            reclaimable_bytes: self
-                .speculation
-                .reclaimable
+            used: used.clone(),
+            votes: votes.clone(),
+            waiting: waiting.clone(),
+            reclaimable_bytes: reclaimable
                 .iter()
                 .map(|(&id, r)| (id, (r.bytes, r.indices.clone())))
                 .collect(),
-            exempt_coins: self.speculation.exempt_coins.clone(),
+            exempt_coins: exempt_coins.clone(),
+            charged_checks: charged_checks.clone(),
             checks: self.checks.clone(),
             proof_senders: self.proof_senders.clone(),
             ratified_prefixes: self.ratified_prefixes.clone(),
@@ -870,15 +1257,25 @@ impl<'a> SlotsEngine<'a> {
         if let Some(snapshot) = snapshot {
             // Rebuild without invalidated or excess mail before committing any
             // part of this transition, including its secondary indexes.
+            #[cfg(test)]
+            if commit_guard.engine.fail_rebuild_from_snapshot {
+                commit_guard.engine.fail_rebuild_from_snapshot = false;
+                return Err(Error::InvalidSignature);
+            }
             let (mut restored, due) = commit_guard.engine.rebuild_from_snapshot(&snapshot)?;
             out.extend(due);
             restored.requested_keys = std::mem::take(&mut commit_guard.engine.requested_keys);
             restored.log_revision = commit_guard.engine.log_revision.wrapping_add(1);
-            let _ = commit_guard.undo.take();
             *commit_guard.engine = restored;
+            let _ = commit_guard.undo.take();
             return Ok(out);
         }
         commit_guard.engine.index_ratifications();
+        #[cfg(test)]
+        if commit_guard.engine.panic_after_speculation_update {
+            commit_guard.engine.panic_after_speculation_update = false;
+            panic!("injected commit-phase panic after speculation update");
+        }
         let _ = commit_guard.undo.take();
         Ok(out)
     }
