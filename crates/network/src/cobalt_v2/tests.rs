@@ -2173,3 +2173,48 @@ fn a_frame_started_before_the_header_deadline_can_finish_but_cannot_buy_more_tim
         }
     }
 }
+
+#[test]
+fn later_higher_id_dial_does_not_close_the_confirmed_lower_id_connection() {
+    assert!(id(0) < id(1));
+    let mut lower = server(0, TransportConfig::default());
+    let mut higher = server(1, TransportConfig::default());
+    let (outbound, inbound) = connect(&mut lower, &mut higher);
+    assert!(lower.peers[&outbound].first_received.is_none());
+    let target = lower.local_addr().unwrap();
+    // Without an expected ID the higher dialer only learns of the
+    // collision after the listener has authenticated its hello.
+    higher.connect(target).unwrap();
+    until(|| {
+        lower.poll().unwrap();
+        higher.poll().unwrap();
+        higher.dials.is_empty() && higher.pending.is_empty()
+    });
+    assert_eq!(higher.peers().collect::<Vec<_>>(), [inbound]);
+    answer_confirmation(&mut lower, &mut higher, inbound);
+    assert!(lower.peers[&outbound].first_received.is_some());
+    assert_eq!(
+        higher.connect_expected(target, id(0)).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn pinned_dial_is_unique_by_identity_even_at_a_different_address() {
+    let mut a = server(0, TransportConfig::default());
+    let b = server(1, TransportConfig::default());
+    let other = server(2, TransportConfig::default()).local_addr().unwrap();
+    a.connect_expected(b.local_addr().unwrap(), id(1)).unwrap();
+    let check = |a: &mut CobaltV2Transport<'_>| {
+        assert_eq!(
+            a.connect_expected(other, id(1)).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    };
+    check(&mut a);
+    until(|| {
+        a.poll().unwrap();
+        !a.pending.is_empty()
+    });
+    check(&mut a);
+}

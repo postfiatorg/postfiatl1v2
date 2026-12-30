@@ -522,7 +522,17 @@ impl<'a> CobaltV2Transport<'a> {
         addr: SocketAddr,
         expected: impl Into<ValidatorId>,
     ) -> io::Result<SocketAddr> {
-        self.dial(addr, Some(expected.into()))
+        let id = expected.into();
+        if self.peers.values().any(|p| p.id == id)
+            || self
+                .dials
+                .values()
+                .any(|d| !d.cancelled && d.expected == Some(id))
+            || self.pending.values().any(|h| h.expected == Some(id))
+        {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.dial(addr, Some(id))
     }
 
     fn dial(&mut self, addr: SocketAddr, expected: Option<ValidatorId>) -> io::Result<SocketAddr> {
@@ -660,6 +670,12 @@ impl<'a> CobaltV2Transport<'a> {
                 }
             }
             if let Some((&old_addr, old)) = self.peers.iter().find(|(_, p)| p.id == id) {
+                // A dial without a pinned ID can discover the collision only
+                // now. Keep the lower ID's confirmed inbound connection: the
+                // other end may still be waiting for our first frame on it.
+                if h.client && !old.client && id < self.local.id {
+                    continue;
+                }
                 // COB-5 (1): only a confirmed handshake reaches here on the listener.
                 // If an inbound dial began before we received a frame on our outbound
                 // connection, treat it as simultaneous and keep the lower ID's dial;

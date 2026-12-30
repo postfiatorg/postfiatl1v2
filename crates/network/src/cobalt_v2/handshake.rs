@@ -84,7 +84,7 @@ pub(super) struct Handshake {
     pub stream: TcpStream,
     pub start: Instant,
     pub client: bool,
-    expected: Option<ValidatorId>,
+    pub(super) expected: Option<ValidatorId>,
     ephemeral: Option<(kem::DecapsulationKey, [u8; 48])>,
     incoming: Vec<u8>,
     read: usize,
