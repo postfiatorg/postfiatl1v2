@@ -960,6 +960,7 @@ impl LoadedCobaltState {
                 if slot == 0
                     || slot > active.last_slot
                     || !time_ms.is_multiple_of(STEP)
+                    || *time_ms < active.first_time
                     || *time_ms > active.z_ms
                 {
                     return Err(StartLedgerError::InvalidTime);
@@ -968,6 +969,12 @@ impl LoadedCobaltState {
                     .map_err(StartLedgerError::InvalidStartContent)?;
                 if amendment.chain != *chain || amendment.slot != slot {
                     return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
+                }
+                if !matches!(
+                    amendment.body,
+                    AmendmentBody::RuleSwitch { .. } | AmendmentBody::Setting { .. }
+                ) {
+                    return Err(StartLedgerError::InvalidStartContent(Error::WrongAmendment));
                 }
             }
             if active.switches.values().any(|&v| v > 1) {
@@ -1433,6 +1440,9 @@ impl CobaltState {
         if self.is_cobalt_running() {
             return Err(StartLedgerError::CobaltAlreadyRunning);
         }
+        if height == 0 {
+            return Err(StartLedgerError::InvalidTime);
+        }
         let Some(&start_digest) = self.next.as_ref() else {
             // Normal pre-Cobalt handover: deferred committee becomes the new next.
             self.next = self.deferred.take();
@@ -1569,41 +1579,99 @@ impl CobaltState {
             .last_slot
             .checked_add(1)
             .ok_or(StartLedgerError::InvalidStartContent(Error::WrongSlot))?;
+        // Appendix A `cobalt.state.active` does not store the last listed time once
+        // `pending` drains (full cross-block monotonicity is checked by `BlockReplayState`),
+        // so enforce both `active.first_time` and any still-pending listed time as the floor.
+        let mut min_time = active
+            .pending
+            .values()
+            .map(|&(t, _)| t)
+            .fold(active.first_time, u64::max);
         let mut running_pred = expected_pred;
         let mut last_update = None;
+        let mut removed_coins = BTreeSet::new();
+        let mut listed_encoded: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
         for entry in &block.fields.listed {
             if entry.amendment.slot != expected_slot || entry.amendment.previous != running_pred {
                 return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
             }
-            if !entry.time_ms.is_multiple_of(STEP) || entry.time_ms > block.fields.z_ms {
+            if !entry.time_ms.is_multiple_of(STEP)
+                || entry.time_ms < min_time
+                || entry.time_ms > block.fields.z_ms
+            {
                 return Err(StartLedgerError::InvalidTime);
             }
+            if let AmendmentBody::RemoveCoinKey { dealer, key } = &entry.amendment.body {
+                let Some(coin) = active.coins.get(key) else {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidKey));
+                };
+                if coin.dealer != *dealer
+                    || !removed_coins.insert(key)
+                    || removed_coins.len() >= active.coins.len()
+                {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidKey));
+                }
+            }
+            let bytes = entry
+                .amendment
+                .encode()
+                .map_err(StartLedgerError::InvalidStartContent)?;
             running_pred = entry
                 .amendment
                 .digest()
                 .map_err(StartLedgerError::InvalidStartContent)?;
+            listed_encoded.insert(entry.amendment.slot, (entry.time_ms, bytes));
+            min_time = entry.time_ms;
             last_update = Some((entry.amendment.slot, running_pred));
             expected_slot = expected_slot
                 .checked_add(1)
                 .ok_or(StartLedgerError::InvalidStartContent(Error::WrongSlot))?;
         }
+        let new_last_slot = last_update.map_or(active.last_slot, |(slot, _)| slot);
         let mut encoded_pending = BTreeMap::new();
         for entry in waiting {
+            let slot = entry.amendment.slot;
+            if slot == 0 || slot > new_last_slot {
+                return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
+            }
+            if !entry.time_ms.is_multiple_of(STEP)
+                || entry.time_ms < active.first_time
+                || entry.time_ms > block.fields.z_ms
+            {
+                return Err(StartLedgerError::InvalidTime);
+            }
+            if !matches!(
+                entry.amendment.body,
+                AmendmentBody::RuleSwitch { .. } | AmendmentBody::Setting { .. }
+            ) {
+                return Err(StartLedgerError::InvalidStartContent(Error::WrongAmendment));
+            }
             let bytes = entry
                 .amendment
                 .encode()
                 .map_err(StartLedgerError::InvalidStartContent)?;
-            encoded_pending.insert(entry.amendment.slot, (entry.time_ms, bytes));
+            let expected = if slot > active.last_slot {
+                listed_encoded.get(&slot)
+            } else {
+                active.pending.get(&slot)
+            };
+            if expected.is_none_or(|(t, b)| *t != entry.time_ms || *b != bytes) {
+                return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
+            }
+            if encoded_pending
+                .insert(slot, (entry.time_ms, bytes))
+                .is_some()
+            {
+                return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
+            }
         }
         active.z_ms = block.fields.z_ms;
         if let Some((slot, pred)) = last_update {
             active.last_slot = slot;
             active.predecessor = Some(pred);
         }
-        for entry in &block.fields.listed {
-            if let AmendmentBody::RemoveCoinKey { key, .. } = &entry.amendment.body {
-                active.coins.remove(key);
-            }
+        for key in removed_coins {
+            active.coins.remove(key);
         }
         active.pending = encoded_pending;
         for entry in &effects.rule_switches_at_start {

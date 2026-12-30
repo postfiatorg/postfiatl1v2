@@ -225,9 +225,14 @@ impl CommitteeInfo {
         &self,
         former_to_cobalt: &[([u8; 32], ValidatorId)],
     ) -> Result<Self, HandoverError> {
-        let map: BTreeMap<[u8; 32], ValidatorId> = former_to_cobalt.iter().copied().collect();
-        if map.len() != self.members.len() {
+        if former_to_cobalt.len() != self.members.len() {
             return Err(HandoverError::InvalidCommittee);
+        }
+        let mut map = BTreeMap::new();
+        for &(former, cobalt) in former_to_cobalt {
+            if map.insert(former, cobalt).is_some() {
+                return Err(HandoverError::InvalidCommittee);
+            }
         }
         let mut members = Vec::with_capacity(self.members.len());
         for m in &self.members {

@@ -675,6 +675,8 @@ pub struct SlotsEngine<'a> {
     #[cfg(test)]
     fail_after_stage_ops: Option<usize>,
     #[cfg(test)]
+    fail_in_window_checks: bool,
+    #[cfg(test)]
     fail_rebuild_from_snapshot: bool,
     #[cfg(test)]
     panic_after_speculation_update: bool,
@@ -1006,6 +1008,8 @@ impl<'a> SlotsEngine<'a> {
             #[cfg(test)]
             fail_after_stage_ops: None,
             #[cfg(test)]
+            fail_in_window_checks: false,
+            #[cfg(test)]
             fail_rebuild_from_snapshot: false,
             #[cfg(test)]
             panic_after_speculation_update: false,
@@ -1039,6 +1043,11 @@ impl<'a> SlotsEngine<'a> {
     #[cfg(test)]
     pub(super) fn set_fail_after_stage_ops(&mut self, n: Option<usize>) {
         self.fail_after_stage_ops = n;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_in_window_checks(&mut self, fail: bool) {
+        self.fail_in_window_checks = fail;
     }
 
     #[cfg(test)]
@@ -1106,6 +1115,7 @@ impl<'a> SlotsEngine<'a> {
             stage_undo: _,
             panic_after_stage_ops: _,
             fail_after_stage_ops: _,
+            fail_in_window_checks: _,
             fail_rebuild_from_snapshot: _,
             panic_after_speculation_update: _,
             recorded_stage_ops: _,
@@ -2566,6 +2576,11 @@ impl<'a> SlotsEngine<'a> {
             }
             for (slot, v) in stamps {
                 self.evaluate_stamp(slot, v, out)?;
+            }
+            #[cfg(test)]
+            if self.fail_in_window_checks {
+                self.fail_in_window_checks = false;
+                return Err(Error::InvalidSignature);
             }
         }
         Ok(())
