@@ -12,7 +12,9 @@ Conventions: `‖` is byte concatenation; `LE64(x)` is 8-byte little-endian; `by
 
 ## 1. Executive Summary
 
-PFSH04 keeps the PFSH03 settlement machinery and proof family (binary-tower Binius over a fixed χ-only SHAKE256 circuit) and changes six things:
+The [Hinoki decision](https://postfiat.org/blog/hinoki-private-payments-decision/) fixes the payment statement as the interface. The proof system behind it is versioned. Validators budget verification time for the whole block, replacing the 50 ms limit per proof.
+
+PFSH04 retains PFSH03 settlement and initially uses binary-tower Binius over a fixed χ-only SHAKE256 circuit. Six changes follow.
 
 1. **Spend authorization moves in-circuit.** A slot-separated SHAKE256 MAC replaces two on-chain ML-DSA-65 keys and signatures (`10,522 B`), ends spend-key linkage, and deletes the 256-key ring. External ML-DSA-65 survives only as an opt-in custody address type and on public Shield deposits.
 2. **The soundness claim is re-based** on classical ROM round-by-round soundness in the Johnson/BCIKS20 regime plus an independent clean-room verifier. `Peel(M)`, Theorem 2A and Appendix A.4 leave the ship gate. Quantum security is stated as conjectural.
@@ -33,8 +35,8 @@ PFSH04 keeps the PFSH03 settlement machinery and proof family (binary-tower Bini
 | Committed matrix | `M_K = 163` rows, `748 B` opened column | `M_K = 168` rows, `768 B` opened column |
 | PCS parameters | `n = 2^21`, `t = 52`, `D = 565`, 20-bit grinding | unchanged (pre-freeze option: `n = 2^16`, `t = 82`, §2.5) |
 | Native proving | `24.62 s` 1-core / `2.71 s` 16-thread PFSH03 benchmarks (`26.73 s` / `2.89 s` historical PFSH02) | *projected* `+2.67%` width scaling (`≈ 25.28 s`) / `+3.47%` active-row scaling (`≈ 25.47 s`) from `24.62 s` |
-| Prover RAM | `≈ 360 MiB` peak in the sumcheck fold | `360 → 300 → 240 MiB` trajectory (§7.1) |
-| Validator verification | `20.89 ms` 1-core PFSH03 benchmark (`21.44–21.88 ms` PFSH02); gate `< 50 ms` | gate `< 50 ms`; two ML-DSA verifications removed for `auth_kind = 0` |
+| Prover RAM | `≈ 360 MiB` peak in live sumcheck arrays | `360 → 300 → 240 MiB` in fold arrays (§7.1) |
+| Validator verification | `20.89 ms` 1-core PFSH03 benchmark (`21.44–21.88 ms` PFSH02); gate `< 50 ms` | whole-block budget, two fewer ML-DSA checks for `auth_kind = 0` |
 | Soundness posture | "~126-bit QROM" resting on bespoke `Peel(M)` + Theorem 2A; Lean theorems that restate hypotheses | Classical ROM/BCS RBR in the Johnson regime, externally reviewed; quantum conjectural (CMS19, no grinding credit); clean-room verifier |
 | Spend authorization | External ML-DSA-65 per input; `pk_in` on chain; spends by one address are linkable | In-circuit MAC, unlinkable; opt-in linkable ML-DSA custody kind |
 | Wallet scanning | Up to `O(outputs × 256)` trial decapsulations (early-exit on ring match) | `O(outputs)`: one decapsulation per output per live scope |
@@ -48,7 +50,7 @@ PFSH04 keeps the PFSH03 settlement machinery and proof family (binary-tower Bini
 | Envelope KDF | Two truncated HMAC-SHA-384 calls | One KMAC256 SP 800-227 combiner, ACVP vectors |
 | Viewing keys | None; all secrets from one spend seed | `ivk = dk`, `fvk = (A, dk, nk)`, independent `ovk` |
 
-The `149,582 B` PFSH03 payment figure is the measured fixture size (`135,340 + 14,170 + 72`; `docs/specs/pq-private-payments-integration.md:631`). The like-for-like structural maxima are `151,070 B → 141,732 B` for a payment and `157,102 B → 147,764 B` for an archived Shield: both shrink by exactly `9,338 B`. Against the measured fixture the payment maximum is `7,850 B` smaller.
+The PFSH03 fixture measures `135,340 + 14,170 + 72 B` (`docs/specs/pq-private-payments-integration.md:631`). Payment and archived Shield maxima each shrink by `9,338 B`. The new payment maximum undercuts the fixture by `7,850 B`.
 
 ## 2. Wire Format & Circuit Arithmetization
 
@@ -487,7 +489,7 @@ Lean artifacts MUST NOT be described as establishing QROM soundness, extraction,
 - **Standalone browser WASM32 proving is withheld** until a constant-time, multi-worker build meets mobile memory and latency budgets on Android Chrome and iOS WebView.
 - **Delegated proving with exported spending secrets is prohibited.** `ask` never leaves the proving device. A user who cannot prove locally uses `auth_kind = 1` custody or a trusted native host.
 
-Constant-time WASM32 cost model (*projected*; throughputs unmeasured; historical PFSH03 benchmarks are `24.6184 s` 1-core / `2.7111 s` 16-thread prove and `20.89 ms` 1-core verify in `tools/pft-binius-shielded-pq/rust_1core_bench.json` and `tools/pft-binius-shielded-pq/bench_results.json`, vs historical PFSH02 figures in `docs/quantum/private-payments.md:53-59`):
+Constant-time WASM32 model (*projected*, throughputs unmeasured). PFSH03 proving took `24.6184 s` (1 core) and `2.7111 s` (16 threads). See §1.1, `tools/pft-binius-shielded-pq/rust_1core_bench.json` and `tools/pft-binius-shielded-pq/bench_results.json`, and PFSH02 figures in `docs/quantum/private-payments.md:53-59`.
 
 | Item | Value |
 |---|---|
@@ -497,9 +499,9 @@ Constant-time WASM32 cost model (*projected*; throughputs unmeasured; historical
 | Single-core estimate at 50M mul-eq/s, 2M compressions/s, 6 s residual (using `3.504B`) | `3.504B/50M + 19.30M/2M + 6 ≈ 85.7 s` (`≈ 89.2 s` at `3.68B`) |
 | Sensitivity at 25–100M mul-eq/s | `51–156 s` |
 
-Even ideal four-worker scaling of `85.7 s` misses a 10 s interactive target, which is why browser proving stays withheld.
+Even ideal four-worker scaling misses the 10 s target.
 
-Prover memory: ten weight arrays of `2^19` 48-byte elements are `240 MiB` (`circuit.rs:882-900`); `b_cur` and `wb_cur` add `60 MiB` each before `wb_full` is dropped (`binius_pcs.rs:1476-1501`), for a `≈ 360 MiB` peak. Reordering the first fold gives `≈ 300 MiB` with bit-identical proofs (Phase 1-A). Building the `wb` and `wc` families in two passes gives `≈ 240 MiB`; that change ships with the PFSH04 prover and is part of the browser qualification gate.
+**Prover memory.** Fold arrays are projected at `360 MiB`, `300 MiB` after the bit-identical first-fold reorder and `240 MiB` with two passes for browser qualification. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
 
 ### 7.2 Transport and DoS posture
 
