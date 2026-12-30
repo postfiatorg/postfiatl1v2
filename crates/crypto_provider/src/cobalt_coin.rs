@@ -100,6 +100,8 @@ pub fn derive_public_share(commitment: &[G2], place: u16) -> Result<G2, CobaltCo
 }
 
 fn signature_point(bytes: &G1) -> Result<Signature, CobaltCoinError> {
+    #[cfg(any(test, feature = "admission-work-counts"))]
+    G1_CHECKS.set(G1_CHECKS.get() + 1);
     let sig = Signature::sig_validate(bytes, true).map_err(|_| InvalidSignature)?;
     if sig.compress() != *bytes {
         return Err(InvalidSignature);
@@ -113,12 +115,21 @@ pub fn validate_signature_point(bytes: &G1) -> Result<(), CobaltCoinError> {
 }
 
 #[cfg(any(test, feature = "admission-work-counts"))]
-std::thread_local! { static PAIRINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+std::thread_local! {
+    static PAIRINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static G1_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Return and reset the number of BLS verification calls on this test thread.
 #[cfg(any(test, feature = "admission-work-counts"))]
 pub fn take_coin_pairings() -> usize {
     PAIRINGS.replace(0)
+}
+
+/// Return and reset the number of BLS G1 point validation calls on this test thread.
+#[cfg(any(test, feature = "admission-work-counts"))]
+pub fn take_coin_g1_checks() -> usize {
+    G1_CHECKS.replace(0)
 }
 
 fn verify(pk: &PublicKey, message: &[u8], bytes: &G1) -> Result<Signature, CobaltCoinError> {
