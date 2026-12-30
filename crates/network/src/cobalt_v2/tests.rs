@@ -2300,3 +2300,31 @@ fn closed_socket_is_retired_before_a_ready_dial_is_admitted() {
     higher.poll().unwrap();
     assert_eq!(higher.peer_id(target), Some(id(0)));
 }
+
+#[test]
+fn removal_by_id_cancels_a_dial_and_an_inbound_waiting_for_confirmation() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let listener = b.local_addr().unwrap();
+    a.connect_expected(listener, id(1)).unwrap();
+    a.disconnect_id(id(1));
+    assert!(a.dials[&listener].cancelled);
+    until(|| {
+        a.poll().unwrap();
+        b.poll().unwrap();
+        a.dials.is_empty() && b.pending.is_empty()
+    });
+    a.connect_expected(listener, id(1)).unwrap();
+    until(|| {
+        a.poll().unwrap();
+        b.poll().unwrap();
+        a.peer_id(listener).is_some()
+    });
+    assert_eq!(b.pending.len(), 1);
+    b.disconnect_id(id(0));
+    assert!(b.pending.is_empty());
+    until(|| {
+        a.poll().unwrap();
+        a.peers.is_empty()
+    });
+}

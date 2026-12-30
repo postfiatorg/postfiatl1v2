@@ -88,7 +88,7 @@ pub(super) struct Handshake {
     ephemeral: Option<(kem::DecapsulationKey, [u8; 48])>,
     incoming: Vec<u8>,
     read: usize,
-    remote_id: Option<ValidatorId>,
+    pub(super) remote_id: Option<ValidatorId>,
     outgoing: Vec<u8>,
     written: usize,
     waiting: Option<Authenticated>,

@@ -543,20 +543,30 @@ impl<'a> CobaltV2Transport<'a> {
         addr: SocketAddr,
         expected: impl Into<ValidatorId>,
     ) -> io::Result<SocketAddr> {
-        let id = expected.into();
-        if self.peers.values().any(|p| p.id == id)
-            || self
-                .dials
-                .values()
-                .any(|d| !d.cancelled && d.expected == Some(id))
-            || self.pending.values().any(|h| h.expected == Some(id))
-        {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        self.dial(addr, Some(id))
+        self.dial(addr, Some(expected.into()))
     }
 
     fn dial(&mut self, addr: SocketAddr, expected: Option<ValidatorId>) -> io::Result<SocketAddr> {
+        let local = self.local_addr()?;
+        if expected == Some(self.local.id)
+            || addr == local
+            || (local.ip().is_unspecified()
+                && addr.port() == local.port()
+                && addr.ip().is_loopback())
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if let Some(id) = expected {
+            if self.peers.values().any(|p| p.id == id)
+                || self
+                    .dials
+                    .values()
+                    .any(|d| !d.cancelled && d.expected == Some(id))
+                || self.pending.values().any(|h| h.expected == Some(id))
+            {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+        }
         if self.dials.len() + self.pending.values().filter(|p| p.client).count()
             >= self.config.max_handshakes
             || self.dials.contains_key(&addr)
@@ -588,6 +598,23 @@ impl<'a> CobaltV2Transport<'a> {
         }
         self.pending.remove(&addr);
         self.remove_peer(addr, Instant::now());
+    }
+
+    /// Cancel all known paths for an identity, including handshakes which
+    /// have learned the remote key but have not received confirmation yet.
+    pub fn disconnect_id(&mut self, id: ValidatorId) {
+        for dial in self.dials.values_mut().filter(|d| d.expected == Some(id)) {
+            dial.cancelled = true;
+        }
+        self.pending
+            .retain(|_, h| h.expected != Some(id) && h.remote_id != Some(id));
+        if let Some((&addr, _)) = self.peers.iter().find(|(_, p)| p.id == id) {
+            self.remove_peer(addr, Instant::now());
+        }
+    }
+
+    pub fn is_member(&self, id: ValidatorId) -> bool {
+        self.view_members.contains(&id)
     }
 
     fn remove_peer(&mut self, addr: SocketAddr, now: Instant) {
