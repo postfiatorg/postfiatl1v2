@@ -3618,15 +3618,15 @@ mod tests {
             node.connect(socket.local_addr().unwrap(), Some(*id))
                 .unwrap();
         }
-        for i in 0..3 {
-            assert_eq!(node.last_dialed, Some(ids[i]));
-            let target = node.configured_peers.get_mut(&ids[i]).unwrap();
+        for current in ids {
+            assert_eq!(node.last_dialed, Some(current));
+            let target = node.configured_peers.get_mut(&current).unwrap();
             target.last_attempt -= MAX_REDIAL_INTERVAL;
             node.transport.disconnect(target.listener);
             drive_until(|| {
                 node.transport.poll().unwrap();
                 node.redial_missing();
-                node.last_dialed != Some(ids[i])
+                node.last_dialed != Some(current)
             });
         }
         assert_eq!(node.last_dialed, Some(ids[0]));
