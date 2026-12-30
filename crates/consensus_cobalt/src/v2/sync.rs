@@ -380,7 +380,10 @@ impl SlotsEngine<'_> {
         let mut bytes = 0;
         let mut omitted = None;
         for frame in &self.frames {
-            let m = ParsedFrame::parse_run(frame, self.check)?.message;
+            let m = ParsedFrame::parse_run(frame, &|bytes| {
+                self.prepared_coin_key(bytes) || (self.check)(bytes)
+            })?
+            .message;
             let Some(pos) = position(request, self.owner(), &m)? else {
                 continue;
             };

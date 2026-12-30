@@ -110,3 +110,14 @@ opt-level = 3
 
 [profile.test.package.sha3]
 opt-level = 3
+
+# sha3 0.11 / keccak 0.2 monomorphize soft::keccak_p<u64, 24> in the calling
+# crate, and blst inherits the test profile's opt-level for C compilation.
+[profile.test.package.blst]
+opt-level = 3
+
+[profile.test.package.postfiat-crypto-provider]
+opt-level = 3
+
+[profile.test.package.postfiat-storage]
+opt-level = 3

@@ -312,32 +312,39 @@ impl Peer {
     }
 
     fn write_once(&mut self, now: Instant) -> io::Result<()> {
-        if let Some(queued) = self.outgoing.front() {
+        let mut budget = QUANTUM;
+        while budget > 0 {
+            let Some(queued) = self.outgoing.front() else {
+                break;
+            };
             if now < queued.not_before {
-                return Ok(());
+                break;
             }
             self.write_started.get_or_insert(now);
             let frame = &queued.wire;
-            let end = frame.len().min(self.written + QUANTUM);
+            let end = frame.len().min(self.written + budget);
             let n = write_some(&mut self.stream, &frame[self.written..end])?;
-            if n > 0 {
-                self.written += n;
-                self.last_write = Some(now);
-                // An ongoing write keeps an idle connection alive, but
-                // cannot hide a stalled partial frame in the other direction.
-                if self.incoming.len() == 0 {
-                    self.last_read = now;
-                }
+            if n == 0 {
+                break;
             }
-            if self.written == frame.len() {
-                self.queued_bytes -= frame.len();
-                if let Some(request) = self.outgoing.pop_front().unwrap().request {
-                    self.requests.sent(request, now);
-                }
-                self.written = 0;
-                self.write_started = None;
-                self.last_write = self.outgoing.front().map(|_| now);
+            budget -= n;
+            self.written += n;
+            self.last_write = Some(now);
+            // An ongoing write keeps an idle connection alive, but
+            // cannot hide a stalled partial frame in the other direction.
+            if self.incoming.len() == 0 {
+                self.last_read = now;
             }
+            if self.written < frame.len() {
+                break;
+            }
+            self.queued_bytes -= frame.len();
+            if let Some(request) = self.outgoing.pop_front().unwrap().request {
+                self.requests.sent(request, now);
+            }
+            self.written = 0;
+            self.write_started = None;
+            self.last_write = self.outgoing.front().map(|_| now);
         }
         Ok(())
     }
