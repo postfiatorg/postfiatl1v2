@@ -24,7 +24,7 @@ use postfiat_crypto_provider::{
 use postfiat_types::root_accounts::ChainHash;
 
 use super::binary::BinaryMessage;
-use super::blocks::{BlockReplayState, CobaltBlock, FastPayPhase, StartBlock};
+use super::blocks::{AppliedBlockEffects, BlockReplayState, CobaltBlock, FastPayPhase, StartBlock};
 use super::handover::*;
 use super::slots::{
     GenesisConfig, RuleCatalog, SlotsEngine, CHECK_INTERVAL_MS as STEP, MAX_FUTURE_SLOTS,
@@ -595,7 +595,10 @@ fn cobalt_state_row_67_matches_exact_sbk1_vector_and_rejects_malformed_rows() {
     assert_eq!(empty.to_labelled_json(), None);
     assert!(empty.to_sbk1_rows().is_empty());
     assert_eq!(
-        CobaltState::from_sbk1_rows(&BTreeMap::new()).unwrap(),
+        CobaltState::from_sbk1_rows(&BTreeMap::new())
+            .unwrap()
+            .verify_for_chain(&chain(), &check_cobalt_coin_key)
+            .unwrap(),
         empty
     );
 
@@ -648,12 +651,95 @@ fn cobalt_state_row_67_matches_exact_sbk1_vector_and_rejects_malformed_rows() {
     assert_eq!(sbk1.len(), 1);
     let expected_key = [vec![0x43], bytes_to_hex(&d.0).into_bytes()].concat();
     assert!(sbk1.contains_key(&expected_key));
-    assert_eq!(CobaltState::from_sbk1_rows(&sbk1).unwrap(), complete_only);
-    let labelled = complete_only.to_labelled_json().unwrap();
     assert_eq!(
-        CobaltState::from_labelled_json(&labelled).unwrap(),
+        CobaltState::from_sbk1_rows(&sbk1)
+            .unwrap()
+            .verify_for_chain(&c, &check_cobalt_coin_key)
+            .unwrap(),
         complete_only
     );
+    let labelled = complete_only.to_labelled_json().unwrap();
+    assert_eq!(
+        CobaltState::from_labelled_json(&labelled)
+            .unwrap()
+            .verify_for_chain(&c, &check_cobalt_coin_key)
+            .unwrap(),
+        complete_only
+    );
+
+    // Point 1: `from_labelled_json` and `from_sbk1_rows` return `LoadedCobaltState` (which
+    // cannot be turned into a `StartBlock` or advanced), and `verify_for_chain` MUST reject
+    // an unapproved `complete[d]` + `next = d` whose start content has a broken `first_view`
+    // signature AND/OR a 96-zero-byte coin key!
+    {
+        let (good_content, _) = real_start_content(&c);
+        let good_raw = good_content.encode().unwrap();
+        // (i) Corrupt 1 bit in validator 0's `first_view` signature while leaving digest valid:
+        let mut forged_sig_content = good_content.clone();
+        let mut bad_view_bytes = forged_sig_content.validators[0].first_view.encode();
+        let last = bad_view_bytes.len() - 1;
+        bad_view_bytes[last] ^= 0x01;
+        forged_sig_content.validators[0].first_view =
+            SignedTrustView::decode_approved_unchecked(&bad_view_bytes).unwrap();
+        let forged_sig_raw = forged_sig_content.encode().unwrap();
+        let forged_sig_digest = Digest(
+            hash_bytes(START_CONTENT_TAG, &forged_sig_raw)
+                .try_into()
+                .unwrap(),
+        );
+        let forged_sig_hex = bytes_to_hex(&forged_sig_digest.0);
+        let forged_sig_json = format!(
+            r#"{{"named":null,"parts":[],"complete":[["{forged_sig_hex}","{}"]],"next":"{forged_sig_hex}","deferred":null,"active":null}}"#,
+            bytes_to_hex(&forged_sig_raw)
+        );
+        let loaded_forged_sig =
+            CobaltState::from_labelled_json(forged_sig_json.as_bytes()).unwrap();
+        assert!(matches!(
+            loaded_forged_sig.verify_for_chain(&c, &check_cobalt_coin_key),
+            Err(StartLedgerError::InvalidStartContent(_))
+        ));
+        let loaded_forged_sig_sbk1 = CobaltState::from_sbk1_rows(
+            &CobaltState::from_labelled_json(forged_sig_json.as_bytes())
+                .unwrap()
+                .to_sbk1_rows(),
+        )
+        .unwrap();
+        assert!(matches!(
+            loaded_forged_sig_sbk1.verify_for_chain(&c, &check_cobalt_coin_key),
+            Err(StartLedgerError::InvalidStartContent(_))
+        ));
+
+        // (ii) Replace coin key 0's 96 bytes (and leading commitment point) with 96 zero bytes:
+        let orig_pk = good_content.coin_keys[0].public_key.as_bytes();
+        let mut zero_coin_raw = good_raw;
+        let mut replaced = 0usize;
+        let mut pos = 0usize;
+        while pos + 96 <= zero_coin_raw.len() {
+            if &zero_coin_raw[pos..pos + 96] == orig_pk {
+                zero_coin_raw[pos..pos + 96].fill(0);
+                replaced += 1;
+                pos += 96;
+            } else {
+                pos += 1;
+            }
+        }
+        assert!(replaced >= 2, "expected public key and commitment[0] bytes");
+        let zero_coin_digest = Digest(
+            hash_bytes(START_CONTENT_TAG, &zero_coin_raw)
+                .try_into()
+                .unwrap(),
+        );
+        let zero_coin_hex = bytes_to_hex(&zero_coin_digest.0);
+        let zero_coin_json = format!(
+            r#"{{"named":null,"parts":[],"complete":[["{zero_coin_hex}","{}"]],"next":"{zero_coin_hex}","deferred":null,"active":null}}"#,
+            bytes_to_hex(&zero_coin_raw)
+        );
+        let loaded_zero_coin = CobaltState::from_labelled_json(zero_coin_json.as_bytes()).unwrap();
+        assert!(matches!(
+            loaded_zero_coin.verify_for_chain(&c, &check_cobalt_coin_key),
+            Err(StartLedgerError::InvalidStartContent(_))
+        ));
+    }
 
     // Tampered complete row (digest key does not match bytes) MUST be rejected!
     let mut bad_complete_sbk1 = sbk1.clone();
@@ -993,12 +1079,77 @@ fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and
     // Round-trip mid-upload state through BOTH SBK1 and labelled JSON!
     let mid_sbk1 = state.to_sbk1_rows();
     assert_eq!(mid_sbk1.len(), 3); // base row + chunk 0000 + chunk 0001
-    let mut reloaded_mid = CobaltState::from_sbk1_rows(&mid_sbk1).unwrap();
+    let mut reloaded_mid = CobaltState::from_sbk1_rows(&mid_sbk1)
+        .unwrap()
+        .verify_for_chain(&c, &check_cobalt_coin_key)
+        .unwrap();
     assert_eq!(reloaded_mid, state);
     assert_eq!(
-        CobaltState::from_labelled_json(&state.to_labelled_json().unwrap()).unwrap(),
+        CobaltState::from_labelled_json(&state.to_labelled_json().unwrap())
+            .unwrap()
+            .verify_for_chain(&c, &check_cobalt_coin_key)
+            .unwrap(),
         state
     );
+
+    // Small item: `StartLedgerError::ContentTooLarge` when 171 parts exceed 64 MiB (67,108,864 bytes):
+    // 170 * 393,216 = 66,846,720 bytes; adding 262,145 bytes hits 67,108,865 > MAX_START_CONTENT_BYTES!
+    {
+        let huge_digest = Digest([0xfe; 48]);
+        let mut huge_state = CobaltState::default();
+        let huge_dec = CobaltNameDecision {
+            digest: huge_digest,
+            payer: payer_a,
+        };
+        let huge_bid = cobalt_name_batch_id(&c, &huge_dec);
+        let huge_unsigned = cobalt_name_unsigned_batch_json(&huge_dec, huge_bid);
+        let huge_batch = CobaltNameBatch {
+            decision: huge_dec,
+            batch_id: huge_bid,
+            profile_approval: sign_governance(&c, 200, 1, &huge_unsigned, &running, &signers_5),
+        };
+        huge_state
+            .apply_name_decision(
+                &c,
+                200,
+                0,
+                GovernanceHashAlgorithm::Sha3_384,
+                &huge_batch,
+                &running,
+                true,
+            )
+            .unwrap();
+        let full_chunk = vec![0x42; START_PART_CHUNK_BYTES];
+        for idx in 0..170u16 {
+            assert!(!huge_state
+                .apply_start_part(
+                    201,
+                    payer_a,
+                    StartPart {
+                        digest: huge_digest,
+                        index: idx,
+                        count: MAX_START_PARTS,
+                        chunk: full_chunk.clone(),
+                    },
+                    true,
+                )
+                .unwrap());
+        }
+        assert_eq!(
+            huge_state.apply_start_part(
+                201,
+                payer_a,
+                StartPart {
+                    digest: huge_digest,
+                    index: 170,
+                    count: MAX_START_PARTS,
+                    chunk: vec![0x42; 262_145],
+                },
+                true,
+            ),
+            Err(StartLedgerError::ContentTooLarge)
+        );
+    }
 
     // Failed index-0 restart (count = 1, wrong digest) MUST leave the existing 2 staged
     // chunks, count = 3, and progress_height = 112 completely intact!
@@ -1044,11 +1195,17 @@ fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and
     );
     let smaller_sbk1 = smaller_restart.to_sbk1_rows();
     assert_eq!(
-        CobaltState::from_sbk1_rows(&smaller_sbk1).unwrap(),
+        CobaltState::from_sbk1_rows(&smaller_sbk1)
+            .unwrap()
+            .verify_for_chain(&c, &check_cobalt_coin_key)
+            .unwrap(),
         smaller_restart
     );
     assert_eq!(
-        CobaltState::from_labelled_json(&smaller_restart.to_labelled_json().unwrap()).unwrap(),
+        CobaltState::from_labelled_json(&smaller_restart.to_labelled_json().unwrap())
+            .unwrap()
+            .verify_for_chain(&c, &check_cobalt_coin_key)
+            .unwrap(),
         smaller_restart
     );
 
@@ -1219,19 +1376,37 @@ fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and
     assert!(state.next().is_none());
     assert!(state.deferred().is_none());
 
+    // Point 5: apply_post_c_block MUST refuse a missing Block C predecessor ID before set_block_c_predecessor!
+    let dummy_empty = CobaltBlock {
+        height: 1,
+        x_ms: start_block.first_check_t_ms() + W,
+        fields: CobaltBlockFields {
+            z_ms: start_block.first_check_t_ms(),
+            listed: vec![],
+        },
+    };
+    assert!(matches!(
+        state.apply_post_c_block(&dummy_empty, &AppliedBlockEffects::default(), &[]),
+        Err(StartLedgerError::Encoding(_))
+    ));
+
     state.set_block_c_predecessor(block_c_id).unwrap();
     assert_eq!(
         state.set_block_c_predecessor(block_c_id),
         Err(StartLedgerError::PredecessorAlreadySet)
     );
 
-    // 6. Restart right after Block C: rebuild_start_block reproduces StartBlock with 0 BLS pairings!
+    // 6. Restart right after Block C: verify_for_chain + rebuild_start_block reproduces
+    //    StartBlock with 0 BLS pairings!
     let c_sbk1 = state.to_sbk1_rows();
-    let restarted_at_c = CobaltState::from_sbk1_rows(&c_sbk1).unwrap();
+    let restarted_at_c = CobaltState::from_sbk1_rows(&c_sbk1)
+        .unwrap()
+        .verify_for_chain(&c, &check_cobalt_coin_key)
+        .unwrap();
     assert_eq!(restarted_at_c, state);
     let _ = take_coin_pairings();
     let rebuilt_at_c = restarted_at_c
-        .rebuild_start_block(&c, x_c, block_c_id)
+        .rebuild_start_block(&c, x_c, block_c_id, digest, &raw, &check_cobalt_coin_key)
         .unwrap();
     assert_eq!(
         take_coin_pairings(),
@@ -1246,6 +1421,139 @@ fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and
         start_block.first_check_t_ms()
     );
     assert_eq!(rebuilt_at_c.content.encode(), start_block.content.encode());
+
+    // Point 1 (active): corrupting `active` (broken first_view sig, 96-zero coin key,
+    // or zero block key) MUST be rejected by `verify_for_chain`!
+    {
+        let c_labelled = String::from_utf8(state.to_labelled_json().unwrap()).unwrap();
+        let active = state.active().unwrap();
+        // (a) Corrupt validator 0's `first_view` signature in `active`:
+        let v0 = active.validators.values().next().unwrap();
+        let mut bad_view = v0.view.clone();
+        let last = bad_view.len() - 1;
+        bad_view[last] ^= 0x01;
+        let bad_active_sig = c_labelled.replace(&bytes_to_hex(&v0.view), &bytes_to_hex(&bad_view));
+        assert!(matches!(
+            CobaltState::from_labelled_json(bad_active_sig.as_bytes())
+                .unwrap()
+                .verify_for_chain(&c, &check_cobalt_coin_key),
+            Err(StartLedgerError::InvalidStartContent(_))
+        ));
+        // (b) Replace validator 0's block key with 2,592 zero bytes in `active`:
+        let bad_active_block_key = c_labelled.replace(
+            &bytes_to_hex(v0.block.as_ref()),
+            &bytes_to_hex(&[0u8; 2592]),
+        );
+        assert!(matches!(
+            CobaltState::from_labelled_json(bad_active_block_key.as_bytes())
+                .unwrap()
+                .verify_for_chain(&c, &check_cobalt_coin_key),
+            Err(StartLedgerError::InvalidStartContent(_))
+        ));
+        // (c) Replace coin key 0 with 96 zero bytes (rejected immediately at parse) AND
+        //     with a non-subgroup G2 point that passes header bits (rejected at `verify_for_chain`)!
+        let pk0 = active.coins.keys().next().unwrap();
+        let bad_active_zero_coin =
+            c_labelled.replace(&bytes_to_hex(pk0.as_bytes()), &bytes_to_hex(&[0u8; 96]));
+        assert!(matches!(
+            CobaltState::from_labelled_json(bad_active_zero_coin.as_bytes()),
+            Err(StartLedgerError::InvalidStartContent(Error::InvalidKey))
+        ));
+        let mut fake_g2 = *pk0.as_bytes();
+        fake_g2[95] ^= 0x01; // keeps valid compressed G2 header bits & sort order, fails subgroup check!
+        let bad_active_g2_coin =
+            c_labelled.replace(&bytes_to_hex(pk0.as_bytes()), &bytes_to_hex(&fake_g2));
+        assert!(matches!(
+            CobaltState::from_labelled_json(bad_active_g2_coin.as_bytes())
+                .unwrap()
+                .verify_for_chain(&c, &check_cobalt_coin_key),
+            Err(StartLedgerError::InvalidStartContent(Error::InvalidKey))
+        ));
+
+        // (d) COB-21 (7): on `postfiat-testnet-1`, a cryptographically valid 5-validator
+        //     `active` state MUST be rejected by `verify_for_chain`!
+        let testnet_chain = Chain::new("postfiat-testnet-1", [0x11; 48], 2).unwrap();
+        let sub5 = EssentialSubset::new(
+            {
+                let mut v = six().ids[..5].to_vec();
+                v.sort();
+                v
+            },
+            1,
+            4,
+        )
+        .unwrap();
+        let c5_0 = scalar(31);
+        let c5_1 = scalar(37);
+        let pk5 = CoinKey::new(c5_0.public_key().unwrap(), &check_cobalt_coin_key).unwrap();
+        let p5_1 = CoinKey::new(c5_1.public_key().unwrap(), &check_cobalt_coin_key).unwrap();
+        let mut active5_vals = Vec::new();
+        for i in 0..5 {
+            let tv = TrustView::new(
+                testnet_chain.clone(),
+                six().ids[i],
+                1,
+                1,
+                vec![sub5.clone()],
+            )
+            .unwrap();
+            active5_vals.push(StartValidator {
+                cobalt_public_key: six().public[i],
+                public_key_for_blocks: six().public[i],
+                bridge_public_key: [i as u8 + 50; 64],
+                ledger_name: format!("t5_{i}"),
+                first_view: tv.sign(&six().keys[i]).unwrap(),
+            });
+        }
+        active5_vals.sort_by_key(StartValidator::validator_id);
+        let tn_content = StartContent {
+            chain: testnet_chain.clone(),
+            validators: active5_vals,
+            coin_keys: vec![StartCoinKey {
+                dealer: six().ids[0],
+                public_key: pk5.clone(),
+                subsets: vec![StartCoinSubset {
+                    subset: sub5.clone(),
+                    commitment: vec![pk5.clone(), p5_1.clone()],
+                }],
+            }],
+            w_ms: W,
+            d_ms: D,
+        };
+        let mut vals_json = String::from("[");
+        for (idx, v) in tn_content.validators.iter().enumerate() {
+            if idx > 0 {
+                vals_json.push(',');
+            }
+            vals_json.push_str(&format!(
+                r#"["{}",{{"name":"{}","cobalt":"{}","block":"{}","bridge":"{}","view":"{}"}}]"#,
+                bytes_to_hex(&v.validator_id().0),
+                v.ledger_name,
+                bytes_to_hex(&v.cobalt_public_key),
+                bytes_to_hex(&v.public_key_for_blocks),
+                bytes_to_hex(&v.bridge_public_key),
+                bytes_to_hex(&v.first_view.encode()),
+            ));
+        }
+        vals_json.push(']');
+        let sd5_hex = bytes_to_hex(&sub5.digest(&testnet_chain).0);
+        let tn5_active_json = format!(
+            r#"{{"named":null,"parts":[],"complete":[],"next":null,"deferred":null,"active":{{"start_height":140,"first_time":{},"W":{W},"D":{D},"Z":{},"last_slot":0,"predecessor":null,"pending":[],"switches":[],"settings":[],"coins":[["{}",{{"dealer":"{}","subsets":[["{}",{{"body":"{}","points":["{}","{}"]}}]]}}]],"validators":{vals_json}}}}}"#,
+            NOON + STEP,
+            NOON - W,
+            bytes_to_hex(pk5.as_bytes()),
+            bytes_to_hex(&six().ids[0].0),
+            sd5_hex,
+            bytes_to_hex(&sub5.encode()),
+            bytes_to_hex(pk5.as_bytes()),
+            bytes_to_hex(p5_1.as_bytes()),
+        );
+        let loaded_tn5 = CobaltState::from_labelled_json(tn5_active_json.as_bytes()).unwrap();
+        assert_eq!(
+            loaded_tn5.verify_for_chain(&testnet_chain, &check_cobalt_coin_key),
+            Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis))
+        );
+    }
 
     // 7. Apply an EMPTY post-C block that advances Z while last_slot remains 0,
     //    and confirm rebuild_start_block still succeeds after restart!
@@ -1270,9 +1578,92 @@ fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and
         .unwrap();
     assert_eq!(state.active().unwrap().last_slot, 0);
     assert_eq!(state.active().unwrap().z_ms, t1);
-    let rebuilt_after_empty = state.rebuild_start_block(&c, x_c, block_c_id).unwrap();
+    let rebuilt_after_empty = state
+        .rebuild_start_block(&c, x_c, block_c_id, digest, &raw, &check_cobalt_coin_key)
+        .unwrap();
     assert_eq!(rebuilt_after_empty.id, block_c_id);
     assert_eq!(rebuilt_after_empty.z_ms, start_block.z_ms);
+
+    // Point 5: apply_post_c_block MUST refuse:
+    // (a) Z going backwards (t1 - STEP < active.z_ms)
+    let state_before_bad = state.clone();
+    let z_back = CobaltBlock {
+        height: 2,
+        x_ms: t1 + W,
+        fields: CobaltBlockFields {
+            z_ms: t1 - STEP,
+            listed: vec![],
+        },
+    };
+    assert_eq!(
+        state.apply_post_c_block(&z_back, &AppliedBlockEffects::default(), &[]),
+        Err(StartLedgerError::InvalidTime)
+    );
+    // (b) Z off the 15 s grid
+    let z_off_grid = CobaltBlock {
+        height: 2,
+        x_ms: t1 + W + 1,
+        fields: CobaltBlockFields {
+            z_ms: t1 + 1,
+            listed: vec![],
+        },
+    };
+    assert_eq!(
+        state.apply_post_c_block(&z_off_grid, &AppliedBlockEffects::default(), &[]),
+        Err(StartLedgerError::InvalidTime)
+    );
+    // (c) Slot gap (jumping straight to slot 2 when last_slot == 0)
+    let gap_block = CobaltBlock {
+        height: 2,
+        x_ms: t1 + W,
+        fields: CobaltBlockFields {
+            z_ms: t1,
+            listed: vec![ListedAmendment {
+                time_ms: t1,
+                amendment: Amendment {
+                    chain: c.clone(),
+                    slot: 2,
+                    previous: block_c_id,
+                    body: AmendmentBody::Setting {
+                        name: "storage_price".into(),
+                        value: 200,
+                    },
+                },
+            }],
+        },
+    };
+    assert_eq!(
+        state.apply_post_c_block(&gap_block, &AppliedBlockEffects::default(), &[]),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongSlot))
+    );
+    // (d) Wrong predecessor digest on slot 1
+    let bad_pred_block = CobaltBlock {
+        height: 2,
+        x_ms: t1 + W,
+        fields: CobaltBlockFields {
+            z_ms: t1,
+            listed: vec![ListedAmendment {
+                time_ms: t1,
+                amendment: Amendment {
+                    chain: c.clone(),
+                    slot: 1,
+                    previous: Digest([0xee; 48]),
+                    body: AmendmentBody::Setting {
+                        name: "storage_price".into(),
+                        value: 200,
+                    },
+                },
+            }],
+        },
+    };
+    assert_eq!(
+        state.apply_post_c_block(&bad_pred_block, &AppliedBlockEffects::default(), &[]),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongSlot))
+    );
+    assert_eq!(
+        state, state_before_bad,
+        "failed apply_post_c_block must leave state unchanged"
+    );
 
     // 8. Apply a real post-C block (`apply_post_c_block`) with a held RuleSwitch (waiting),
     // an immediate Setting, a FastPay setting, and a RemoveCoinKey!
@@ -1313,7 +1704,7 @@ fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and
             listed: vec![
                 ListedAmendment {
                     time_ms: t1,
-                    amendment: a1,
+                    amendment: a1.clone(),
                 },
                 ListedAmendment {
                     time_ms: t1,
@@ -1358,20 +1749,108 @@ fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and
     assert_eq!(active2.switches.get("enable_feature_x"), Some(&1));
     assert!(active2.pending.is_empty());
 
-    // Round-trip post-C state through SBK1 & labelled JSON, and rebuild StartBlock past C!
+    // Point 2: Round-trip post-C state AFTER `RemoveCoinKey(K1)` through SBK1 & labelled JSON,
+    // rebuild `StartBlock` from the stored original Block C start content (still carrying BOTH
+    // K1 and K2!), and prove BOTH `BlockReplayState` replay of `C + 2` (`RemoveCoinKey(K1)`)
+    // AND `SlotsEngine::from_stored_state` succeed cleanly!
     let post_sbk1 = state.to_sbk1_rows();
-    let restarted_post = CobaltState::from_sbk1_rows(&post_sbk1).unwrap();
+    let restarted_post = CobaltState::from_sbk1_rows(&post_sbk1)
+        .unwrap()
+        .verify_for_chain(&c, &check_cobalt_coin_key)
+        .unwrap();
     assert_eq!(restarted_post, state);
     assert_eq!(
-        CobaltState::from_labelled_json(&state.to_labelled_json().unwrap()).unwrap(),
+        CobaltState::from_labelled_json(&state.to_labelled_json().unwrap())
+            .unwrap()
+            .verify_for_chain(&c, &check_cobalt_coin_key)
+            .unwrap(),
         state
     );
+    let _ = take_coin_pairings();
     let rebuilt_post = restarted_post
-        .rebuild_start_block(&c, x_c, block_c_id)
+        .rebuild_start_block(&c, x_c, block_c_id, digest, &raw, &check_cobalt_coin_key)
         .unwrap();
+    assert_eq!(take_coin_pairings(), 0);
     assert_eq!(rebuilt_post.id, block_c_id);
-    assert_eq!(rebuilt_post.content.coin_keys.len(), 1);
+    assert_eq!(rebuilt_post.content.coin_keys.len(), 2);
     assert_eq!(rebuilt_post.content.validators.len(), 6);
+
+    // Replay all post-C blocks (including C + 2 `RemoveCoinKey(K1)`) from `rebuilt_post`:
+    let mut replay_rebuilt = BlockReplayState::new(
+        rebuilt_post.clone(),
+        BTreeMap::from([("enable_feature_x".into(), false)]),
+        BTreeMap::from([("max_memo".into(), 64), ("storage_price".into(), 100)]),
+    )
+    .unwrap();
+    replay_rebuilt.apply_block(&empty_post_c).unwrap();
+    replay_rebuilt.apply_block(&post_c_1).unwrap();
+    replay_rebuilt.apply_block(&post_c_2).unwrap();
+    assert_eq!(replay_rebuilt.coin_keys.len(), 1);
+    assert!(!replay_rebuilt.coin_keys.contains(&removed_key));
+
+    // Also prove `SlotsEngine::from_stored_state` succeeds with slot 1 (`RemoveCoinKey(K1)`)
+    // ratified & applied against `rebuilt_post.genesis(...)`:
+    let owner_view = rebuilt_post.content.validators[0].first_view.view().clone();
+    let owner_idx = six()
+        .ids
+        .iter()
+        .position(|id| *id == owner_view.owner)
+        .unwrap();
+    let mut eng = SlotsEngine::new(
+        owner_view,
+        &six().keys[owner_idx],
+        &six().public,
+        rebuilt_post.genesis(RuleCatalog::default()),
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+    let v1 = Value {
+        amendment_digest: a1.digest().unwrap(),
+        time: t1,
+    };
+    eng.propose(a1.clone()).unwrap();
+    eng.operator_yes(a1).unwrap();
+    for peer in (0..6).filter(|&i| i != owner_idx) {
+        eng.receive(&frame(
+            peer,
+            1,
+            MessageBody::Accept {
+                amendment_digest: v1.amendment_digest,
+                time: v1.time,
+            },
+        ))
+        .unwrap();
+        eng.receive(&frame(
+            peer,
+            1,
+            MessageBody::ValueFinish {
+                round: 0,
+                value: v1,
+            },
+        ))
+        .unwrap();
+        eng.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Finish { bit: true }.into_body(0),
+        ))
+        .unwrap();
+    }
+    assert_eq!(eng.slot_state().applied_through, 1);
+    assert!(!eng
+        .slot_state()
+        .coin_keys
+        .contains(&(removed_dealer, removed_key)));
+    let (restored_eng, _) = SlotsEngine::from_stored_state(
+        rebuilt_post.genesis(RuleCatalog::default()),
+        &six().keys[owner_idx],
+        &six().public,
+        &eng.stored_state(),
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+    assert_eq!(restored_eng.slot_state().applied_through, 1);
+    assert_eq!(restored_eng.slot_state().coin_keys.len(), 1);
 
     // Carry over FPAY-4 quotes from former IDs to Cobalt IDs, leaving unrelated entries intact.
     let mut quotes = BTreeMap::new();
@@ -1521,6 +2000,59 @@ fn cob21_start_share_exact_2t_plus_1_mldsa_bls_duplicates_other_sizes_and_testne
         Err(StartShareError::InsufficientShares { .. })
     ));
 
+    // Point 3: `verify_start_shares` runs `check_content` (not just `check_layout`) so
+    // a zero block key, an unknown dealer, or a forged `first_view` signature is rejected!
+    {
+        let valid_three = take_k(&other_by_pos, 3);
+        // (a) Zero block key:
+        let mut zero_bk = other_content.clone();
+        zero_bk.validators[0].public_key_for_blocks = [0u8; 2592];
+        assert!(matches!(
+            verify_start_shares(&zero_bk, &valid_three),
+            Err(StartShareError::InvalidContent(_))
+        ));
+        // (b) Unknown dealer:
+        let mut bad_dealer = other_content.clone();
+        bad_dealer.coin_keys[0].dealer = ValidatorId([0xee; 32]);
+        assert!(matches!(
+            verify_start_shares(&bad_dealer, &valid_three),
+            Err(StartShareError::InvalidContent(_))
+        ));
+        // (c) Forged `first_view` signature:
+        let mut forged_view = other_content.clone();
+        let mut vbytes = forged_view.validators[0].first_view.encode();
+        let last = vbytes.len() - 1;
+        vbytes[last] ^= 0x01;
+        forged_view.validators[0].first_view =
+            SignedTrustView::decode_approved_unchecked(&vbytes).unwrap();
+        assert!(matches!(
+            verify_start_shares(&forged_view, &valid_three),
+            Err(StartShareError::InvalidContent(_))
+        ));
+
+        // Raw-header pre-filter skips invalid slot, wrong tag, unknown sender, and duplicate
+        // frames BEFORE BLS G1 parsing (even when share bytes are invalid BLS G1 `[0xff; 48]`):
+        let mut bad_slot_frame = valid_three[0].clone();
+        let chain_len = other_chain.encode().len();
+        bad_slot_frame[4 + chain_len + 32..4 + chain_len + 40].copy_from_slice(&1u64.to_be_bytes());
+        bad_slot_frame[4 + chain_len + 235..4 + chain_len + 283].fill(0xff);
+        let mut bad_tag_frame = valid_three[0].clone();
+        bad_tag_frame[4 + chain_len + 41] ^= 0x01;
+        bad_tag_frame[4 + chain_len + 235..4 + chain_len + 283].fill(0xff);
+        let mut bad_sender_frame = valid_three[0].clone();
+        bad_sender_frame[4 + chain_len..4 + chain_len + 32].fill(0xee);
+        bad_sender_frame[4 + chain_len + 235..4 + chain_len + 283].fill(0xff);
+        let mut dup_corrupt_g1 = valid_three[0].clone();
+        dup_corrupt_g1[4 + chain_len + 235..4 + chain_len + 283].fill(0xff);
+        let mut mixed = vec![bad_slot_frame, bad_tag_frame, bad_sender_frame];
+        mixed.extend(valid_three);
+        mixed.push(dup_corrupt_g1);
+        let _ = take_coin_pairings();
+        let ok = verify_start_shares(&other_content, &mixed).unwrap();
+        assert!(ok.verified_counts.values().all(|&n| n == 3));
+        assert_eq!(take_coin_pairings(), 6);
+    }
+
     // 4. Other committee size: 7 validators, t = 2, q = 6 => 2t + 1 = 5 (4 fails, 5 passes)!
     let mut kps7 = Vec::new();
     let mut ids7 = Vec::new();
@@ -1535,8 +2067,7 @@ fn cob21_start_share_exact_2t_plus_1_mldsa_bls_duplicates_other_sizes_and_testne
     let mut vals7 = Vec::new();
     for (i, (id, kp)) in kps7.iter().enumerate() {
         let pk: PublicKey = kp.public_key.as_slice().try_into().unwrap();
-        let mut tv = TrustView::new(other_chain.clone(), *id, 4, 1, vec![sub7.clone()]).unwrap();
-        tv.first_slot = 1;
+        let tv = TrustView::new(other_chain.clone(), *id, 1, 1, vec![sub7.clone()]).unwrap();
         vals7.push(StartValidator {
             cobalt_public_key: pk,
             public_key_for_blocks: pk,
@@ -1987,11 +2518,109 @@ fn blk8_three_block_handover_replay_phase_retired_member_filled_h1_committee_siz
         Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &h1_votes_5).unwrap(),
         h1_id
     );
+    // Point 4: Comprehensive negative checks on `verify_finality_quorum` (removing
+    // `signature::verify` or any vote/header check above it MUST fail these tests!):
+    // (a) height 0 refused in BOTH verify_finality_quorum and validate_blk3_blk8_block:
+    let mut h0_header = header_h1.clone();
+    h0_header.height = 0;
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &h0_header, 7, 0, &h1_votes_5),
+        Err(HandoverError::WrongBlockHeight)
+    );
+    assert_eq!(
+        validate_blk3_blk8_block(
+            &handover,
+            0,
+            &p_h1,
+            CobaltBlockPayload::BeforeCobalt,
+            false,
+            GovernanceHashAlgorithm::Sha3_384,
+        ),
+        Err(HandoverError::WrongBlockHeight)
+    );
+    // (b) bad ML-DSA signature (valid length 4,627, 1 flipped bit):
+    let mut bad_sig_votes = h1_votes_5.clone();
+    bad_sig_votes[0].signature[0] ^= 0x01;
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &bad_sig_votes),
+        Err(HandoverError::InvalidSignature)
+    );
+    // (c) wrong signature length:
+    let mut short_sig_votes = h1_votes_5.clone();
+    short_sig_votes[0].signature.pop();
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &short_sig_votes),
+        Err(HandoverError::InvalidSignature)
+    );
+    // (d) too few votes (4 < 5):
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &h1_votes_5[..4]),
+        Err(HandoverError::InsufficientVotes { have: 4, need: 5 })
+    );
+    // (e) double signer (same validator twice with 5 total votes):
+    let mut dup_votes = h1_votes_5[..4].to_vec();
+    dup_votes.push(h1_votes_5[0].clone());
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &dup_votes),
+        Err(HandoverError::DuplicateSigner)
+    );
+    // (f) wrong vote height / view:
+    let mut wrong_view_votes = h1_votes_5.clone();
+    wrong_view_votes[0].view = 1;
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &wrong_view_votes),
+        Err(HandoverError::WrongVoteHeight)
+    );
+    // (g) wrong vote phase (`Prepare` instead of `Precommit`):
+    let mut wrong_phase_votes = h1_votes_5.clone();
+    wrong_phase_votes[0].phase = Blk3VotePhase::Prepare;
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &wrong_phase_votes),
+        Err(HandoverError::WrongVotePhase)
+    );
+    // (h) wrong scheme tag (`0x01` instead of `0x02`):
+    let mut wrong_tag_votes = h1_votes_5.clone();
+    wrong_tag_votes[0].scheme_tag = 0x01;
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &wrong_tag_votes),
+        Err(HandoverError::WrongSchemeTag)
+    );
+    // (i) wrong signing domain & missing clock root & wrong committee root:
+    let mut bad_dom_header = header_h1.clone();
+    bad_dom_header.domain.chain_id = "other-chain".into();
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &bad_dom_header, 7, 0, &h1_votes_5),
+        Err(HandoverError::WrongSigningDomain)
+    );
+    let mut no_clock_header = header_h1.clone();
+    no_clock_header.time_and_late_votes_root = None;
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &no_clock_header, 7, 0, &h1_votes_5),
+        Err(HandoverError::MissingClockRoot)
+    );
+    let mut bad_root_header = header_h1.clone();
+    bad_root_header.domain.committee_root = Digest([0xaa; 48]);
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &bad_root_header, 7, 0, &h1_votes_5),
+        Err(HandoverError::WrongSigningCommitteeRoot)
+    );
     // Asking for the wrong expected_epoch (e.g., 8 instead of 7) MUST be rejected!
     assert_eq!(
         Blk3Vote::verify_finality_quorum(&handover, &header_h1, 8, 0, &h1_votes_5),
         Err(HandoverError::WrongSigningEpoch)
     );
+    // Small item: exercise `CommitteeInfo::with_cobalt_ids` and `CommitteeInfo::with_former_ids`!
+    let epoch7_cobalt = epoch7
+        .with_cobalt_ids(block_c_inst.former_to_cobalt())
+        .unwrap();
+    assert_ne!(epoch7_cobalt.root().unwrap(), epoch7_root);
+    for (former, cobalt) in block_c_inst.former_to_cobalt() {
+        assert!(epoch7_cobalt.member_by_id(&cobalt.0).is_some());
+        assert!(epoch7.member_by_id(former).is_some());
+    }
+    let epoch7_restored = epoch7_cobalt.with_former_ids().unwrap();
+    assert_eq!(epoch7_restored.root().unwrap(), epoch7_root);
+    assert_eq!(epoch7_restored, epoch7);
     // Incoming member v7 CANNOT sign H + 1!
     let mut h1_with_v7 = sign_committee(&header_h1, &epoch7, 4);
     h1_with_v7.push(sign_one(&header_h1, v7_id.0, &v7_kp));

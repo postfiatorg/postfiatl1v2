@@ -12,10 +12,10 @@ use postfiat_types::root_accounts::ChainHash;
 use super::blocks::{AppliedBlockEffects, CobaltBlock, StartBlock};
 use super::slots::CHECK_INTERVAL_MS as STEP;
 use super::wire::{
-    start_coin_tag, validate_block_key, validate_bridge_key, AmendmentBody, BridgeKey, Chain,
-    CheckCoinKey, CoinKey, Digest, Error, EssentialSubset, ListedAmendment, MessageBody,
-    ParsedFrame, PublicKey, SignedTrustView, StartCoinKey, StartCoinSubset, StartContent,
-    StartValidator, ValidatorId, START_CONTENT_TAG,
+    start_coin_tag, validate_block_key, validate_bridge_key, Amendment, AmendmentBody, BridgeKey,
+    Chain, CheckCoinKey, CoinKey, Digest, Error, EssentialSubset, ListedAmendment, MessageBody,
+    ParsedFrame, PublicKey, SignedTrustView, StartContent, StartValidator, ValidatorId,
+    MAX_MEMBERS, START_CONTENT_TAG,
 };
 
 pub const COBALT_STATE_TAG: u8 = 0x43;
@@ -191,88 +191,98 @@ pub fn verify_start_shares(
     share_frames: &[Vec<u8>],
 ) -> Result<StartShareSummary, StartShareError> {
     content
-        .check_layout()
+        .check_content()
         .map_err(StartShareError::InvalidContent)?;
     validate_testnet_start_layout(content).map_err(StartShareError::InvalidContent)?;
     let require_all_members = require_all_start_shares(&content.chain);
+    let chain_bytes = content.chain.encode();
+    let expected_frame_len = 4 + chain_bytes.len() + 283 + ML_DSA_87_SIGNATURE_BYTES;
     let mut cobalt_keys = BTreeMap::new();
     for v in &content.validators {
         cobalt_keys.insert(v.validator_id(), v.cobalt_public_key);
     }
 
-    let mut verifiers: BTreeMap<(CoinKey, Digest), (EssentialSubset, crypto::PreparedCoinSubset)> =
+    let mut expected_tags: BTreeMap<[u8; 96], Digest> = BTreeMap::new();
+    let mut verifiers: BTreeMap<([u8; 96], Digest), (EssentialSubset, crypto::PreparedCoinSubset)> =
         BTreeMap::new();
     for key in &content.coin_keys {
+        let pk_bytes = *key.public_key.as_bytes();
+        expected_tags.insert(pk_bytes, start_coin_tag(&content.chain, &key.public_key));
         for sharing in &key.subsets {
             let points: Vec<[u8; 96]> = sharing.commitment.iter().map(|p| *p.as_bytes()).collect();
             let prepared = crypto::PreparedCoinSubset::new(&points, sharing.subset.members().len())
                 .map_err(|_| StartShareError::InvalidCommitment)?;
             verifiers.insert(
-                (
-                    key.public_key.clone(),
-                    sharing.subset.digest(&content.chain),
-                ),
+                (pk_bytes, sharing.subset.digest(&content.chain)),
                 (sharing.subset.clone(), prepared),
             );
         }
     }
 
-    let mut proven: BTreeMap<(CoinKey, Digest), BTreeSet<ValidatorId>> = BTreeMap::new();
+    let mut proven: BTreeMap<([u8; 96], Digest), BTreeSet<ValidatorId>> = BTreeMap::new();
     for frame in share_frames {
-        let Ok(parsed) = ParsedFrame::parse(frame, &|bytes| {
-            content
-                .coin_keys
-                .iter()
-                .any(|k| k.public_key.as_bytes() == bytes)
-        }) else {
-            continue;
-        };
-        let msg = &parsed.message;
-        if msg.chain != content.chain || msg.slot != 0 {
+        // Cheap raw-header checks BEFORE ParsedFrame::parse (which validates BLS G1 share points),
+        // ML-DSA verification, or pairing checks.
+        if frame.len() != expected_frame_len {
             continue;
         }
-        let MessageBody::Share {
-            tag,
-            public_key,
-            subset_digest,
-            place,
-            share,
-        } = &msg.body
-        else {
-            continue;
-        };
-        if *tag != start_coin_tag(&content.chain, public_key) {
+        let declared_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        if declared_len != frame.len() - 4 {
             continue;
         }
-        let Some(cobalt_pk) = cobalt_keys.get(&msg.sender) else {
+        let Some(hdr_and_body) = frame[4..].strip_prefix(chain_bytes.as_slice()) else {
             continue;
         };
-        let Some((subset, verifier)) = verifiers.get(&(public_key.clone(), *subset_digest)) else {
-            continue;
-        };
-        if *place == 0 || subset.members().get(usize::from(*place) - 1) != Some(&msg.sender) {
+        let sender = ValidatorId(hdr_and_body[..32].try_into().unwrap());
+        let slot = u64::from_be_bytes(hdr_and_body[32..40].try_into().unwrap());
+        if slot != 0 || hdr_and_body[40] != 15 {
             continue;
         }
-        // Skip duplicate shares from an already-verified sender before running ML-DSA or BLS.
+        let tag = Digest(hdr_and_body[41..89].try_into().unwrap());
+        let pk_bytes: [u8; 96] = hdr_and_body[89..185].try_into().unwrap();
+        let subset_digest = Digest(hdr_and_body[185..233].try_into().unwrap());
+        let place = u16::from_be_bytes(hdr_and_body[233..235].try_into().unwrap());
+
+        if expected_tags.get(&pk_bytes) != Some(&tag) {
+            continue;
+        }
+        let Some(cobalt_pk) = cobalt_keys.get(&sender) else {
+            continue;
+        };
+        let Some((subset, verifier)) = verifiers.get(&(pk_bytes, subset_digest)) else {
+            continue;
+        };
+        if place == 0 || subset.members().get(usize::from(place) - 1) != Some(&sender) {
+            continue;
+        }
+        // Skip duplicate shares from an already-verified sender before BLS parse or ML-DSA verify.
         if proven
-            .get(&(public_key.clone(), *subset_digest))
-            .is_some_and(|holders| holders.contains(&msg.sender))
+            .get(&(pk_bytes, subset_digest))
+            .is_some_and(|holders| holders.contains(&sender))
         {
             continue;
         }
+
+        let Ok(parsed) = ParsedFrame::parse(frame, &|bytes| bytes == &pk_bytes) else {
+            continue;
+        };
+        let MessageBody::Share { share, .. } = &parsed.message.body else {
+            continue;
+        };
         if parsed.verify(cobalt_pk).is_err() {
             continue;
         }
-        if verifier.verify_share(*place, &tag.0, share).is_err() {
+        if verifier.verify_share(place, &tag.0, share).is_err() {
             continue;
         }
         proven
-            .entry((public_key.clone(), *subset_digest))
+            .entry((pk_bytes, subset_digest))
             .or_default()
-            .insert(msg.sender);
+            .insert(sender);
     }
 
     for key in &content.coin_keys {
+        let pk_bytes = *key.public_key.as_bytes();
         let key_subsets: BTreeMap<Digest, &EssentialSubset> = key
             .subsets
             .iter()
@@ -290,7 +300,7 @@ pub fn verify_start_shares(
                     2 * sharing_subset.t() + 1
                 };
                 proven
-                    .get(&(key.public_key.clone(), d))
+                    .get(&(pk_bytes, d))
                     .is_some_and(|holders| holders.len() >= needed)
             });
             if !satisfied {
@@ -304,7 +314,13 @@ pub fn verify_start_shares(
 
     let verified_counts = proven
         .into_iter()
-        .map(|(k, holders)| (k, holders.len()))
+        .filter_map(|((pk_bytes, d), holders)| {
+            content
+                .coin_keys
+                .iter()
+                .find(|k| *k.public_key.as_bytes() == pk_bytes)
+                .map(|k| ((k.public_key.clone(), d), holders.len()))
+        })
         .collect();
     Ok(StartShareSummary { verified_counts })
 }
@@ -748,8 +764,8 @@ pub struct CobaltActiveState {
 
 /// Complete `cobalt.state` row 67 (`0x43`) as specified in `chain-state-v1.md` Appendix A.
 /// Fields are private so approved start digests and active state can only enter via
-/// checked transitions (`apply_start_decision`, `advance_handover`, ...) or rows read
-/// back from a caller-verified state root (`from_sbk1_rows`, `from_labelled_json`).
+/// checked transitions (`apply_start_decision`, `advance_handover`, ...) or an explicit
+/// `LoadedCobaltState::verify_for_chain` promotion step.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CobaltState {
     named: Option<CobaltNaming>,
@@ -758,6 +774,237 @@ pub struct CobaltState {
     next: Option<Digest>,
     deferred: Option<Digest>,
     active: Option<CobaltActiveState>,
+}
+
+/// Unverified `cobalt.state` read back from SBK1 rows or canonical labelled JSON.
+/// Cannot be advanced or turned into a `StartBlock` until promoted via
+/// `LoadedCobaltState::verify_for_chain`, which validates every referenced start
+/// content and active state field once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedCobaltState(CobaltState);
+
+impl LoadedCobaltState {
+    pub fn named(&self) -> Option<&CobaltNaming> {
+        self.0.named()
+    }
+
+    pub fn parts(&self) -> &BTreeMap<([u8; 32], Digest), CobaltUpload> {
+        self.0.parts()
+    }
+
+    pub fn complete(&self) -> &BTreeMap<Digest, Vec<u8>> {
+        self.0.complete()
+    }
+
+    pub fn next(&self) -> Option<Digest> {
+        self.0.next()
+    }
+
+    pub fn deferred(&self) -> Option<Digest> {
+        self.0.deferred()
+    }
+
+    pub fn active(&self) -> Option<&CobaltActiveState> {
+        self.0.active()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn sbk1_base_is_empty(&self) -> bool {
+        self.0.sbk1_base_is_empty()
+    }
+
+    pub fn is_cobalt_running(&self) -> bool {
+        self.0.is_cobalt_running()
+    }
+
+    pub fn to_labelled_json(&self) -> Option<Vec<u8>> {
+        self.0.to_labelled_json()
+    }
+
+    pub fn to_sbk1_rows(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.0.to_sbk1_rows()
+    }
+
+    /// Promote loaded `cobalt.state` rows into a live `CobaltState` after verifying
+    /// their state root: cryptographically checks every `complete` entry referenced
+    /// by `next` / `deferred` (via `StartContent::decode` + `check_content`), and
+    /// validates every field of `active` when Cobalt is running.
+    pub fn verify_for_chain(
+        self,
+        chain: &Chain,
+        check_coin_key: CheckCoinKey<'_>,
+    ) -> Result<CobaltState, StartLedgerError> {
+        if let Some(active) = &self.0.active {
+            if active.start_height == 0 {
+                return Err(StartLedgerError::InvalidTime);
+            }
+            StartContent::check_window_bounds(active.w_ms, active.d_ms)
+                .map_err(StartLedgerError::InvalidStartContent)?;
+            if active.first_time == 0
+                || !active.first_time.is_multiple_of(STEP)
+                || !active.z_ms.is_multiple_of(STEP)
+            {
+                return Err(StartLedgerError::InvalidTime);
+            }
+            if active.last_slot > 0 && active.predecessor.is_none() {
+                return Err(StartLedgerError::Encoding(
+                    "active cobalt state with last_slot > 0 must carry predecessor".into(),
+                ));
+            }
+            if active.validators.is_empty() || active.validators.len() > 255 {
+                return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+            }
+            let ids: BTreeSet<ValidatorId> = active.validators.keys().copied().collect();
+            let mut names = BTreeSet::new();
+            let mut block_keys = BTreeSet::new();
+            let mut bridge_keys = BTreeSet::new();
+            let mut view_subset_sets = Vec::with_capacity(active.validators.len());
+            for (&vid, v) in &active.validators {
+                if v.name.is_empty() || v.name.len() > u8::MAX as usize || !v.name.is_ascii() {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidAscii));
+                }
+                let derived = ValidatorId::from_public_key(v.cobalt.as_ref())
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                if derived != vid {
+                    return Err(StartLedgerError::InvalidStartContent(Error::WrongSigner));
+                }
+                validate_block_key(v.block.as_ref())
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                validate_bridge_key(&v.bridge).map_err(StartLedgerError::InvalidStartContent)?;
+                if !names.insert(v.name.as_str())
+                    || !block_keys.insert(v.block.as_ref())
+                    || !bridge_keys.insert(&v.bridge)
+                {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                }
+                let signed_view = SignedTrustView::decode(&v.view, v.cobalt.as_ref())
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                let view = signed_view.view();
+                if view.chain != *chain || view.owner != vid || view.first_slot != 1 {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidView));
+                }
+                if require_all_start_shares(chain) && view.subsets().len() != 1 {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                }
+                let mut vs_digests = BTreeSet::new();
+                for s in view.subsets() {
+                    if s.members().iter().any(|m| !ids.contains(m)) {
+                        return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                    }
+                    vs_digests.insert(s.digest(chain));
+                }
+                view_subset_sets.push(vs_digests);
+            }
+            if active.coins.is_empty() {
+                return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+            }
+            let mut total_members = 0usize;
+            let mut required = Vec::with_capacity(active.coins.len());
+            for (pk, coin) in &active.coins {
+                CoinKey::new(*pk.as_bytes(), check_coin_key)
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                if !ids.contains(&coin.dealer) || coin.subsets.is_empty() {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                }
+                let mut key_subsets = BTreeSet::new();
+                for (&sd, sub) in &coin.subsets {
+                    let subset = EssentialSubset::decode(&sub.body)
+                        .map_err(StartLedgerError::InvalidStartContent)?;
+                    if subset.digest(chain) != sd {
+                        return Err(StartLedgerError::InvalidStartContent(Error::InvalidSubset));
+                    }
+                    total_members = total_members.saturating_add(subset.members().len());
+                    if total_members > MAX_MEMBERS
+                        || subset.members().iter().any(|m| !ids.contains(m))
+                    {
+                        return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                    }
+                    if sub.points.len() != subset.t() + 1 || sub.points[0] != *pk.as_bytes() {
+                        return Err(StartLedgerError::InvalidStartContent(Error::InvalidKey));
+                    }
+                    for &pt in &sub.points[1..] {
+                        CoinKey::checked_coefficient(pt, check_coin_key)
+                            .map_err(StartLedgerError::InvalidStartContent)?;
+                    }
+                    key_subsets.insert(sd);
+                }
+                required.push(key_subsets);
+            }
+            for vs_digests in &view_subset_sets {
+                if required.iter().any(|key| key.is_disjoint(vs_digests)) {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                }
+            }
+            if require_all_start_shares(chain) {
+                if active.validators.len() != 6 {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                }
+                let all_six: Vec<ValidatorId> = ids.iter().copied().collect();
+                let expected = EssentialSubset::new(all_six, 1, 5)
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                let expected_digest = expected.digest(chain);
+                if view_subset_sets
+                    .iter()
+                    .any(|vs| vs.len() != 1 || !vs.contains(&expected_digest))
+                    || required
+                        .iter()
+                        .any(|ks| ks.len() != 1 || !ks.contains(&expected_digest))
+                {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+                }
+            }
+            for (&slot, (time_ms, bytes)) in &active.pending {
+                if slot == 0
+                    || slot > active.last_slot
+                    || !time_ms.is_multiple_of(STEP)
+                    || *time_ms > active.z_ms
+                {
+                    return Err(StartLedgerError::InvalidTime);
+                }
+                let amendment = Amendment::decode(bytes, check_coin_key)
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                if amendment.chain != *chain || amendment.slot != slot {
+                    return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
+                }
+            }
+            if active.switches.values().any(|&v| v > 1) {
+                return Err(StartLedgerError::Encoding(
+                    "active switch values must be 0 or 1".into(),
+                ));
+            }
+            return Ok(self.0);
+        }
+
+        for (&digest, raw) in &self.0.complete {
+            if raw.len() > MAX_START_CONTENT_BYTES {
+                return Err(StartLedgerError::ContentTooLarge);
+            }
+            if tagged_sha3_384(START_CONTENT_TAG, raw) != digest {
+                return Err(StartLedgerError::ContentDigestMismatch);
+            }
+        }
+        for digest in [self.0.next, self.0.deferred].into_iter().flatten() {
+            let raw = self
+                .0
+                .complete
+                .get(&digest)
+                .ok_or(StartLedgerError::ContentNotFound)?;
+            let content = StartContent::decode(raw, check_coin_key)
+                .map_err(StartLedgerError::InvalidStartContent)?;
+            if content.chain != *chain {
+                return Err(StartLedgerError::InvalidStartContent(Error::WrongChain));
+            }
+            content
+                .check_content()
+                .map_err(StartLedgerError::InvalidStartContent)?;
+            validate_testnet_start_layout(&content)
+                .map_err(StartLedgerError::InvalidStartContent)?;
+        }
+        Ok(self.0)
+    }
 }
 
 /// Result of `apply_start_decision`: maps each target member's former ID to
@@ -1309,16 +1556,37 @@ impl CobaltState {
         waiting: &[ListedAmendment],
     ) -> Result<(), StartLedgerError> {
         let active = self.active.as_mut().ok_or(StartLedgerError::NotActive)?;
-        // Compute all fallible values before mutating `active` so errors leave state unchanged.
-        let last_update = match block.fields.listed.last() {
-            Some(last) => Some((
-                last.amendment.slot,
-                last.amendment
-                    .digest()
-                    .map_err(StartLedgerError::InvalidStartContent)?,
-            )),
-            None => None,
-        };
+        let expected_pred = active.predecessor.ok_or_else(|| {
+            StartLedgerError::Encoding(
+                "block C predecessor ID must be set before applying post-C blocks".into(),
+            )
+        })?;
+        if block.fields.z_ms < active.z_ms || !block.fields.z_ms.is_multiple_of(STEP) {
+            return Err(StartLedgerError::InvalidTime);
+        }
+        // Compute all fallible checks and values before mutating `active` so errors leave state unchanged.
+        let mut expected_slot = active
+            .last_slot
+            .checked_add(1)
+            .ok_or(StartLedgerError::InvalidStartContent(Error::WrongSlot))?;
+        let mut running_pred = expected_pred;
+        let mut last_update = None;
+        for entry in &block.fields.listed {
+            if entry.amendment.slot != expected_slot || entry.amendment.previous != running_pred {
+                return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
+            }
+            if !entry.time_ms.is_multiple_of(STEP) || entry.time_ms > block.fields.z_ms {
+                return Err(StartLedgerError::InvalidTime);
+            }
+            running_pred = entry
+                .amendment
+                .digest()
+                .map_err(StartLedgerError::InvalidStartContent)?;
+            last_update = Some((entry.amendment.slot, running_pred));
+            expected_slot = expected_slot
+                .checked_add(1)
+                .ok_or(StartLedgerError::InvalidStartContent(Error::WrongSlot))?;
+        }
         let mut encoded_pending = BTreeMap::new();
         for entry in waiting {
             let bytes = entry
@@ -1364,16 +1632,30 @@ impl CobaltState {
         StartBlock::from_approved(installation.x_ms, block_c_id, installation.content.clone())
     }
 
-    /// Rebuild a `StartBlock` after a restart past Block C from `cobalt.state.active`
-    /// (verified via state root) plus Block C's header time `block_c_x_ms` and `block_c_id`,
-    /// without repeating BLS subgroup checks or ML-DSA view signature verifications.
+    /// Rebuild a `StartBlock` after a restart past Block C from the stored original
+    /// start content (whose digest is Block C's `cobalt_digest`) plus Block C's
+    /// header time `block_c_x_ms` and `block_c_id`.
+    ///
+    /// Uses the stored original start content rather than today's `active.coins` so
+    /// coin keys removed by post-C `RemoveCoinKey` amendments remain present in the
+    /// Block C genesis for replay and `SlotsEngine::from_stored_state`, and validates
+    /// the content once with `StartContent::decode` (zero BLS pairings) against `active`.
     pub fn rebuild_start_block(
         &self,
         chain: &Chain,
         block_c_x_ms: u64,
         block_c_id: Digest,
+        block_c_start_digest: Digest,
+        original_start_content: &[u8],
+        check_coin_key: CheckCoinKey<'_>,
     ) -> Result<StartBlock, StartLedgerError> {
         let active = self.active.as_ref().ok_or(StartLedgerError::NotActive)?;
+        if original_start_content.len() > MAX_START_CONTENT_BYTES {
+            return Err(StartLedgerError::ContentTooLarge);
+        }
+        if tagged_sha3_384(START_CONTENT_TAG, original_start_content) != block_c_start_digest {
+            return Err(StartLedgerError::ContentDigestMismatch);
+        }
         if active
             .w_ms
             .checked_add(active.d_ms)
@@ -1397,60 +1679,65 @@ impl CobaltState {
             ));
         }
 
-        let mut validators = Vec::with_capacity(active.validators.len());
-        for (&vid, v) in &active.validators {
-            let derived = ValidatorId::from_public_key(v.cobalt.as_ref())
-                .map_err(StartLedgerError::InvalidStartContent)?;
-            if derived != vid {
-                return Err(StartLedgerError::InvalidStartContent(Error::WrongSigner));
+        let content = StartContent::decode(original_start_content, check_coin_key)
+            .map_err(StartLedgerError::InvalidStartContent)?;
+        if content.chain != *chain {
+            return Err(StartLedgerError::InvalidStartContent(Error::WrongChain));
+        }
+        if content.w_ms != active.w_ms || content.d_ms != active.d_ms {
+            return Err(StartLedgerError::InvalidTime);
+        }
+        content
+            .check_content()
+            .map_err(StartLedgerError::InvalidStartContent)?;
+        validate_testnet_start_layout(&content).map_err(StartLedgerError::InvalidStartContent)?;
+
+        // Verify original start validators match the fixed `active.validators` map.
+        if content.validators.len() != active.validators.len() {
+            return Err(StartLedgerError::CommitteeMismatch);
+        }
+        for v in &content.validators {
+            let Some(av) = active.validators.get(&v.validator_id()) else {
+                return Err(StartLedgerError::CommitteeMismatch);
+            };
+            if av.name != v.ledger_name
+                || av.cobalt.as_ref() != &v.cobalt_public_key
+                || av.block.as_ref() != &v.public_key_for_blocks
+                || av.bridge != v.bridge_public_key
+                || av.view != v.first_view.encode()
+            {
+                return Err(StartLedgerError::CommitteeMismatch);
             }
-            let first_view = SignedTrustView::decode_approved_unchecked(&v.view)
-                .map_err(StartLedgerError::InvalidStartContent)?;
-            validators.push(StartValidator {
-                cobalt_public_key: *v.cobalt,
-                public_key_for_blocks: *v.block,
-                bridge_public_key: v.bridge,
-                ledger_name: v.name.clone(),
-                first_view,
-            });
         }
 
-        let mut coin_keys = Vec::with_capacity(active.coins.len());
-        for (pk, coin) in &active.coins {
-            let public_key = CoinKey::from_approved_bytes(*pk.as_bytes(), false)
-                .map_err(StartLedgerError::InvalidStartContent)?;
-            let mut subsets = Vec::with_capacity(coin.subsets.len());
-            for (&sd, sub) in &coin.subsets {
-                let subset = EssentialSubset::decode(&sub.body)
-                    .map_err(StartLedgerError::InvalidStartContent)?;
-                if subset.digest(chain) != sd {
+        // Every coin key still live in `active.coins` must match the original Block C
+        // start content (removed coin keys remain in `content.coin_keys` for replay).
+        let orig_coins: BTreeMap<&CoinKey, _> = content
+            .coin_keys
+            .iter()
+            .map(|k| (&k.public_key, k))
+            .collect();
+        for (pk, active_coin) in &active.coins {
+            let Some(orig) = orig_coins.get(pk) else {
+                return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+            };
+            if orig.dealer != active_coin.dealer || orig.subsets.len() != active_coin.subsets.len()
+            {
+                return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+            }
+            for s in &orig.subsets {
+                let sd = s.subset.digest(chain);
+                let Some(asub) = active_coin.subsets.get(&sd) else {
                     return Err(StartLedgerError::InvalidStartContent(Error::InvalidSubset));
+                };
+                let orig_points: Vec<[u8; 96]> =
+                    s.commitment.iter().map(|p| *p.as_bytes()).collect();
+                if asub.body != s.subset.encode() || asub.points != orig_points {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidKey));
                 }
-                let commitment = sub
-                    .points
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &pt)| CoinKey::from_approved_bytes(pt, i != 0))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(StartLedgerError::InvalidStartContent)?;
-                subsets.push(StartCoinSubset { subset, commitment });
             }
-            subsets.sort_by_key(|s| s.subset.digest(chain));
-            coin_keys.push(StartCoinKey {
-                dealer: coin.dealer,
-                public_key,
-                subsets,
-            });
         }
 
-        let content = StartContent::from_approved_parts(
-            chain.clone(),
-            validators,
-            coin_keys,
-            active.w_ms,
-            active.d_ms,
-        )
-        .map_err(StartLedgerError::InvalidStartContent)?;
         StartBlock::from_approved(block_c_x_ms, block_c_id, content)
             .map_err(StartLedgerError::InvalidStartContent)
     }
@@ -1496,7 +1783,9 @@ impl CobaltState {
             }
             (Some(n), Some(((payer, digest), upload))) => {
                 if self.complete.contains_key(&n.digest) {
-                    return Err(StartLedgerError::AlreadyCompleted);
+                    return Err(StartLedgerError::Encoding(
+                        "named digest already present in complete".into(),
+                    ));
                 }
                 if *payer != n.payer || *digest != n.digest {
                     return Err(StartLedgerError::Encoding(
@@ -1530,7 +1819,9 @@ impl CobaltState {
             }
             (Some(n), None) => {
                 if self.complete.contains_key(&n.digest) {
-                    return Err(StartLedgerError::AlreadyCompleted);
+                    return Err(StartLedgerError::Encoding(
+                        "named digest already present in complete".into(),
+                    ));
                 }
                 if n.maximum != 0 {
                     return Err(StartLedgerError::Encoding(
@@ -1552,9 +1843,10 @@ impl CobaltState {
         Some(self.encode_json_internal(true).into_bytes())
     }
 
-    /// Decode `cobalt.state` from strict BLK-4 canonical labelled JSON read back
-    /// from a state whose root the caller has verified.
-    pub fn from_labelled_json(bytes: &[u8]) -> Result<Self, StartLedgerError> {
+    /// Decode `cobalt.state` from strict BLK-4 canonical labelled JSON.
+    /// Returns `LoadedCobaltState`; call `verify_for_chain` before advancing or
+    /// turning loaded content into a `StartBlock`.
+    pub fn from_labelled_json(bytes: &[u8]) -> Result<LoadedCobaltState, StartLedgerError> {
         let state = parse_cobalt_state_json(bytes)?;
         state.validate_loaded_invariants()?;
         let expected = state
@@ -1565,7 +1857,7 @@ impl CobaltState {
                 "non-canonical cobalt.state JSON".into(),
             ));
         }
-        Ok(state)
+        Ok(LoadedCobaltState(state))
     }
 
     /// Emit all tag-67 (`0x43`) SBK1 rows (`chain-state-v1.md` Appendix A):
@@ -1605,8 +1897,11 @@ impl CobaltState {
         rows
     }
 
-    /// Reconstruct `CobaltState` strictly from tag-67 (`0x43`) SBK1 rows.
-    pub fn from_sbk1_rows(rows: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Self, StartLedgerError> {
+    /// Reconstruct `LoadedCobaltState` strictly from tag-67 (`0x43`) SBK1 rows.
+    /// Call `verify_for_chain` before advancing or turning loaded content into a `StartBlock`.
+    pub fn from_sbk1_rows(
+        rows: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<LoadedCobaltState, StartLedgerError> {
         let mut state = CobaltState::default();
         let mut staged_chunks: BTreeMap<([u8; 32], Digest), BTreeMap<u16, Vec<u8>>> =
             BTreeMap::new();
@@ -1695,7 +1990,7 @@ impl CobaltState {
             ));
         }
 
-        Ok(state)
+        Ok(LoadedCobaltState(state))
     }
 
     fn encode_json_internal(&self, include_inline_blobs: bool) -> String {

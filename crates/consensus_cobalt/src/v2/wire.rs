@@ -24,7 +24,7 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CHECK_BYTES: usize = 4_795 + 56 * (u16::MAX as usize);
 /// COB-17 (6): largest validator amendment with the longest chain ID (64 ASCII bytes).
 pub const MAX_AMENDMENT_BYTES: usize = 2_863;
-const MAX_MEMBERS: usize = 1_000;
+pub(super) const MAX_MEMBERS: usize = 1_000;
 pub type PublicKey = [u8; ML_DSA_87_PUBLIC_KEY_BYTES];
 pub type BridgeKey = [u8; SLH_DSA_256S_PUBLIC_KEY_BYTES];
 
@@ -599,6 +599,7 @@ impl SignedTrustView {
     /// Structural decode of an already-approved start view from state without
     /// repeating ML-DSA verification (COB-21 (5)). Keeps `verified = false` so
     /// `StartContent::validate` will never treat it as freshly verified.
+    #[cfg(test)]
     pub(super) fn decode_approved_unchecked(bytes: &[u8]) -> Result<Self, Error> {
         let (payload, sig) = split_signature(bytes)?;
         let view = TrustView::decode(payload)?;
@@ -682,32 +683,15 @@ impl CoinKey {
         Ok(Self(bytes))
     }
 
-    /// Structural check on G2 header bits for already-approved coin points
-    /// stored in `cobalt.state.active` without re-running BLS subgroup checks.
-    pub(super) fn from_approved_bytes(
-        bytes: [u8; 96],
-        allow_identity: bool,
-    ) -> Result<Self, Error> {
-        let is_identity = bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0);
-        if is_identity {
-            return if allow_identity {
-                Ok(Self(bytes))
-            } else {
-                Err(Error::InvalidKey)
-            };
-        }
-        if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 {
-            return Err(Error::InvalidKey);
-        }
-        Ok(Self(bytes))
-    }
-
     /// Higher coefficients, unlike keys, may be the identity.
     pub fn coefficient(bytes: [u8; 96]) -> Result<Self, Error> {
         Self::checked_coefficient(bytes, &check_cobalt_coin_key)
     }
 
-    fn checked_coefficient(bytes: [u8; 96], check: CheckCoinKey<'_>) -> Result<Self, Error> {
+    pub(super) fn checked_coefficient(
+        bytes: [u8; 96],
+        check: CheckCoinKey<'_>,
+    ) -> Result<Self, Error> {
         if bytes[0] == 0xc0 && bytes[1..].iter().all(|b| *b == 0) {
             return Ok(Self(bytes));
         }
@@ -1073,7 +1057,7 @@ impl StartContent {
         Ok(())
     }
 
-    fn check_content(&self) -> Result<(), Error> {
+    pub(super) fn check_content(&self) -> Result<(), Error> {
         Self::check_window_bounds(self.w_ms, self.d_ms)?;
         self.check_layout()?;
         let ids = Self::check_validator_identities(&self.chain, &self.validators)?;
@@ -1200,14 +1184,6 @@ impl StartContent {
                 subsets,
             });
         }
-        let total_members: usize = raw_coin_keys
-            .iter()
-            .flat_map(|k| &k.subsets)
-            .map(|s| s.subset.members.len())
-            .sum();
-        if total_members > MAX_MEMBERS {
-            return Err(Error::InvalidGenesis);
-        }
         let w_ms = r.u64()?;
         let d_ms = r.u64()?;
         r.finish()?;
@@ -1317,10 +1293,10 @@ impl StartContent {
         })
     }
 
-    /// Construct `StartContent` from already-approved parts stored in
-    /// `cobalt.state.active` (COB-21 (5)), checking structural invariants
+    /// Construct `StartContent` from already-approved parts decoded from
+    /// verified `cobalt.state` (COB-21 (5)), checking structural invariants
     /// without repeating BLS point checks or ML-DSA view verifications.
-    pub(super) fn from_approved_parts(
+    fn from_approved_parts(
         chain: Chain,
         validators: Vec<StartValidator>,
         coin_keys: Vec<StartCoinKey>,
@@ -1986,9 +1962,6 @@ impl Message {
         } else {
             bytes.len()
         };
-        if matches!(self.body, MessageBody::Check { .. }) && signed_len > MAX_CHECK_BYTES {
-            return Err(Error::MessageTooLarge);
-        }
         if signed_len > MAX_MESSAGE_BYTES {
             return Err(Error::Length);
         }

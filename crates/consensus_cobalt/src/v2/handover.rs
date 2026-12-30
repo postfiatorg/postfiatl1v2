@@ -623,6 +623,9 @@ impl Blk3Vote {
         view: u64,
         votes: &[Blk3Vote],
     ) -> Result<Digest, HandoverError> {
+        if header.height == 0 {
+            return Err(HandoverError::WrongBlockHeight);
+        }
         let (handover_epoch, committee) = handover.epoch_and_committee_at(header.height).ok_or(
             HandoverError::MissingCommittee {
                 height: header.height,
@@ -753,6 +756,9 @@ pub fn validate_blk3_blk8_block(
     has_other_transactions: bool,
     hash_alg: GovernanceHashAlgorithm,
 ) -> Result<Blk8ValidationSummary, HandoverError> {
+    if height == 0 {
+        return Err(HandoverError::WrongBlockHeight);
+    }
     let (signing_epoch, running_committee) = handover
         .epoch_and_committee_at(height)
         .ok_or(HandoverError::MissingCommittee { height })?;
