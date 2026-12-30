@@ -525,7 +525,7 @@ Constant-time WASM32 model (*projected*, throughputs unmeasured). PFSH03 proving
 
 Even ideal four-worker scaling misses the 10 s target.
 
-**Prover memory.** At commit `9a6dbaed1`, the two-pass PFSH04 circuit prover measured `215.7 MiB` peak process RSS across 20 runs on box c (128 cores, 16 threads, Rust 1.95 release build). Browser qualification remains open. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
+**Prover memory.** The first two-pass PFSH04 circuit prover measured `215.7 MiB` peak process RSS across 20 runs on a 128-core server (16 threads, Rust 1.95 release build). Browser qualification remains open. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
 
 ### 7.2 Transport and DoS posture
 
