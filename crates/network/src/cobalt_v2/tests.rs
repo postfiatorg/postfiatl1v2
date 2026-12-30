@@ -2258,3 +2258,45 @@ fn first_live_check_batch_after_catch_up_is_ordinary_but_repeats_are_penalized()
     }
     assert_eq!(a.charge_drops(), 1);
 }
+
+#[test]
+fn anonymous_reverse_dial_cannot_evict_a_confirmed_higher_id_listener() {
+    assert!(id(0) < id(1));
+    let mut lower = server(0, TransportConfig::default());
+    let mut higher = server(1, TransportConfig::default());
+    let (_, inbound) = connect(&mut higher, &mut lower);
+    lower.connect(higher.local_addr().unwrap()).unwrap();
+    until(|| {
+        higher.poll().unwrap();
+        lower.poll().unwrap();
+        lower.dials.is_empty() && lower.pending.is_empty()
+    });
+    assert_eq!(lower.peers().collect::<Vec<_>>(), [inbound]);
+    deliver_at(
+        &mut higher,
+        &mut lower,
+        inbound,
+        &vote(0, 1),
+        Instant::now(),
+    );
+}
+
+#[test]
+fn closed_socket_is_retired_before_a_ready_dial_is_admitted() {
+    let mut lower = server(0, TransportConfig::default());
+    let mut higher = server(1, TransportConfig::default());
+    let (old, _) = connect(&mut lower, &mut higher);
+    let target = lower.local_addr().unwrap();
+    higher.connect(target).unwrap();
+    until(|| {
+        lower.poll().unwrap();
+        higher.poll().unwrap();
+        higher
+            .pending
+            .get(&target)
+            .is_some_and(|h| h.progress_stage() == 1)
+    });
+    lower.disconnect(old);
+    higher.poll().unwrap();
+    assert_eq!(higher.peer_id(target), Some(id(0)));
+}

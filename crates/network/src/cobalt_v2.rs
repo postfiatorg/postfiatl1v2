@@ -691,20 +691,14 @@ impl<'a> CobaltV2Transport<'a> {
                 }
             }
             if let Some((&old_addr, old)) = self.peers.iter().find(|(_, p)| p.id == id) {
-                // A dial without a pinned ID can discover the collision only
-                // now. Keep the lower ID's confirmed inbound connection: the
-                // other end may still be waiting for our first frame on it.
-                if h.client && !old.client && id < self.local.id {
+                // COB-5 (1): our outbound handshake has no protected
+                // confirmation yet. Only a confirmed inbound may replace.
+                if h.client {
                     continue;
                 }
-                // COB-5 (1): only a confirmed handshake reaches here on the listener.
-                // If an inbound dial began before we received a frame on our outbound
-                // connection, treat it as simultaneous and keep the lower ID's dial;
-                // otherwise close the older connection.
-                let simultaneous = old.client != h.client
-                    && (h.start <= old.confirmed
-                        || (old.client && old.first_received.is_none_or(|t| h.start < t)));
-                if simultaneous && h.client != (self.local.id < id) {
+                let simultaneous = old.client
+                    && (h.start <= old.confirmed || old.first_received.is_none_or(|t| h.start < t));
+                if simultaneous && self.local.id < id {
                     continue;
                 }
                 self.remove_peer(old_addr, now);
@@ -917,7 +911,6 @@ impl<'a> CobaltV2Transport<'a> {
         self.stranger_charges
             .retain(|_, (_, seen)| now.duration_since(*seen) < STRANGER_MEMORY);
         self.accept(now)?;
-        self.authenticate(now);
         let ms = now.duration_since(self.start).as_millis() as u64;
         let mut received = Vec::new();
         let mut disconnected = Vec::new();
@@ -1075,6 +1068,9 @@ impl<'a> CobaltV2Transport<'a> {
         for addr in disconnected {
             self.remove_peer(addr, now);
         }
+        // Retire closed sockets before deciding whether a newly
+        // authenticated dial would displace a standing connection.
+        self.authenticate(now);
         Ok(received)
     }
 }
