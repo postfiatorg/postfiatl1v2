@@ -45,7 +45,7 @@ PFSH04 retains PFSH03 settlement and initially uses binary-tower Binius over a f
 | Exit liveness | Blocked by NAV halt, route expiry or non-`ACTIVE` bucket | Never depends on route, NAV or bucket liveness |
 | Impaired bucket | Shielded holders trapped | Exit credits the public trustline 1:1; impairment shared pari passu |
 | Freeze | Quorum `min(n, floor(5n/6)+1)` (6 of 6); renewable without limit | Quorum `ceil(5n/6)` (5 of 6); ≤ `604,800` blocks; 1 renewal; equal cooldown |
-| Blast radius | Reserve bound only | Shared 14,400-block limit with a wind-down allowance for fees (§5.6) and a launch reserve ceiling |
+| Blast radius | Reserve bound only | Shared 14,400-block limit with a per-Exit fee allowance (§5.6) and a launch reserve ceiling |
 | Hash/KDF boundary | SHA-512 (compiler) + SHA-384 (`tx_ctx`, auth digests, KDFs) + SHAKE256 (notes) | SHA-512 (compiler only) + SHAKE256/KMAC256 (pool) |
 | Envelope KDF | Two truncated HMAC-SHA-384 calls | One KMAC256 SP 800-227 combiner, ACVP vectors |
 | Viewing keys | None; all secrets from one spend seed | `ivk = dk`, `fvk = (A, dk, nk)`, independent `ovk` |
@@ -433,7 +433,7 @@ The two quorum formulas differ only when 6 divides `n` (`n = 25 → 21`, `n = 35
 
 ### 5.6 Automatic exit-outflow limiter and launch ceiling
 
-Both versions share one counter per series. For an Exit from version `v`, let `F` be the actual fee. At the candidate height, `F_min` is the lowest accepted issued Exit fee or the minimum PFT Exit fee for an existing destination. Use the actual payment size when computing the minimum. Exclude optional overpayment and account creation charges from `F_min`. Reject if no fee is admissible.
+Both versions share one counter per series. For an Exit from version `v`, let `F` be the actual fee. For issued Exits, `F_min` is the lowest fee that passes both the issued schedule and any active `fee_schedule_v1` minimum at the candidate height. For PFT, use the minimum Exit fee for an existing destination at that height. Compute `pq_minimum_v1` from the raw serialized payment length in bytes, excluding archive framing. Exclude optional overpayment and account creation charges from `F_min`. Reject if no fee is admissible.
 
 ```
 w                 = floor(height / 14,400)
@@ -441,14 +441,14 @@ R_w               = R_03_w + R_04_w
 effective_floor_w = max(floor_w, 1) if R_w > 0 in EXIT_ONLY/DRAINING, else floor_w
 cap_w             = max(floor(R_w × 5 / 100), effective_floor_w)
 limit             = cap_w
-if in EXIT_ONLY/DRAINING and F_min > 0:
+if F_min > 0:
     limit         = max(cap_w, min(R_v_w, 2 × F_min + 1))
 pass outflow check iff consumed_w + X + F ≤ limit
 ```
 
 - Consensus MUST authenticate `(w, R_03_w, R_04_w, floor_w, consumed_w)`. At the first block of every window, even an empty block, snapshot each version’s reserve `R_v_w` and the governance floor from its parent. At mid-window activation use the activation block’s parent. At genesis or series creation start with zero reserves and the configured initial floor (default zero).
 - Start consumption at zero. Add `X + F` for every admitted Exit in execution order. Use checked `u128` for the cap and limit calculations and checked `u64` for consumption. Reject overflow. Collector withdrawals do not count. Only a new window resets consumption. Neither freezes nor lifecycle changes reset it. Floor changes take effect next window.
-- A zero-fee Exit always uses `cap_w`. Extra room for a fee applies only to that Exit. During wind-down, assume an eligible existing recipient, a fixed fee at the minimum `f` and a fresh window. A wallet can spend a note of value `V > f` in full if `V ≤ 2f + 1`. Otherwise it can debit `f + 1` and retain more than `f`. Repeat in later windows (§5.2).
+- A zero-fee Exit always uses `cap_w`. Extra room for a fee applies only to that Exit. Assume an eligible existing recipient, a fixed fee at the minimum `f` and a fresh window. A wallet can spend a note of value `V > f` in full if `V ≤ 2f + 1`. Otherwise it can debit `f + 1` and retain more than `f`. Repeat in later windows (§5.2).
 - With no inflows and only the 5% term binding, two aligned windows allow at most 9.75% outflow. An unaligned 28,800-block interval can touch three windows and allow up to 14.2625%. These percentages exclude floor and fee allowances.
 - **Launch ceiling.** Shield MUST be rejected when `R + v_mint` would exceed the per-asset governance reserve ceiling.
 
@@ -573,7 +573,7 @@ byte-for-byte replay across every client.
 - [ ] Lifecycle, Shield health checks and paused collector withdrawal (§§5.2–5.4), with an archived-chain replay test. Keep the legacy rule below for all PFSH03 notes.
 - [ ] Live `PqFrame` transport wiring (§7.2).
 
-**PFSH03 wind-down.** Close Shield and Internal. Old notes MUST retain PFSH03 proof, anchor, fee, disclosure and `enabled_issue` eligibility checks. At PFSH04 activation, the per-series freeze (§5.5) and shared outflow limit (§5.6) also apply.
+**PFSH03 lifecycle and wind-down.** Before PFSH04 activation, PFSH03 Shield, Internal and Exit remain open in `ACTIVE`. Only Exit remains open in `EXIT_ONLY` and `DRAINING`. From the PFSH04 activation height onward, consensus MUST reject PFSH03 Shield and Internal in every state. Only PFSH03 Exit is permitted until `CLOSED`. Old notes MUST retain PFSH03 proof, anchor, fee, disclosure and `enabled_issue` eligibility checks. At PFSH04 activation, the per-series freeze (§5.5) and shared outflow limit (§5.6) also apply.
 
 A positive PFSH03 note at or below the required fee cannot exit alone. Wallets MUST combine such notes before Shield and Internal close where possible. PFSH03 allows at most two inputs from one epoch. Any stranded value stays backed in reserve and prevents closure and route retirement. Claim a complete PFSH03 drain only when its reserve is zero.
 
