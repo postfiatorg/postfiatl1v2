@@ -3782,19 +3782,113 @@ fn watched_speculation_index_matches_full_reclassification_across_all_families()
         .unwrap();
         n.assert_speculation_consistent();
     }
+    // Also test Point 2: binary frames for a LATER value round (cob10_round = 1 while
+    // current == 0) MUST file under ValueRound(1) and wake when current reaches 1,
+    // matching a fresh restart from snapshot. Deliver INIT, AUX, and CONF BEFORE
+    // closing question 1 so BinaryRun::would_ignore does not drop them; assert each
+    // family actually enters storage and increases speculative_bytes!
+    let mut prev_p1 = n.speculative_bytes(six().ids[1]);
+    for body in [
+        BinaryMessage::Init {
+            round: 0,
+            bit: false,
+        }
+        .into_body(1),
+        BinaryMessage::Aux {
+            round: 0,
+            bit: false,
+        }
+        .into_body(1),
+        BinaryMessage::Conf {
+            round: 0,
+            set: BitSet::Zero,
+        }
+        .into_body(1),
+    ] {
+        n.receive(&frame(1, 1, body)).unwrap();
+        let now_p1 = n.speculative_bytes(six().ids[1]);
+        assert!(
+            now_p1 > prev_p1,
+            "future-round binary frame must enter storage and be charged while cob10_round > current"
+        );
+        prev_p1 = now_p1;
+    }
+    n.receive(&frame(
+        2,
+        1,
+        BinaryMessage::Init {
+            round: 0,
+            bit: false,
+        }
+        .into_body(1),
+    ))
+    .unwrap();
+    // Now send 5 BinaryFinish(1, true) AFTER INIT/AUX/CONF were stored so q(1).output
+    // becomes Some(true) while current == 0 (still charged because 1 > current).
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Finish { bit: true }.into_body(1),
+        ))
+        .unwrap();
+    }
+    assert!(n.speculative_bytes(six().ids[1]) > prev_p1);
+    n.assert_speculation_consistent();
+
     // Deliver binary coin = true (conflicts with Zero -> moves binary to round 1!),
     // waking BinaryAux(0, 1), BinaryConf(0, 1), BinaryInit(0, 2)!
     n.deliver_binary_coin(1, 0, 0, true).unwrap();
     n.assert_speculation_consistent();
 
     // Finish binary round 0 with false via FINISH votes, then deliver value coin
-    // to enter value round 1 (waking ValueElect(1, va) & ValueInit(2, va))!
+    // to enter value round 1 (waking ValueElect(1, va), ValueInit(2, va), AND the
+    // future-round binary frames for cob10_round = 1: BinaryFinish(1) has weak support
+    // and uncharges immediately, matching a fresh from_stored_state restart!).
     for peer in 1..=5 {
         n.receive(&frame(peer, 1, finish(false))).unwrap();
         n.assert_speculation_consistent();
     }
+    let peer1_before_r1 = n.speculative_bytes(six().ids[1]);
     n.deliver_value_coin(1, 0, [0; 48]).unwrap();
     n.assert_speculation_consistent();
+    // Entering value round 1 (strong ValueInit(1, va)) moves current 0 -> 1, waking
+    // ValueElect(1, va), ValueInit(2, va), AND the future-round BinaryFinish(1, true)
+    // frames filed under WaitKey::ValueRound(1)!
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            ValueInit {
+                round: 1,
+                value: va,
+            },
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+    }
+    assert!(
+        n.speculative_bytes(six().ids[1]) < peer1_before_r1,
+        "entering value round 1 must wake and uncharge supported BinaryFinish(1)"
+    );
+    n.assert_speculation_consistent();
+    let restarted = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &six().public,
+        &n.stored_state(),
+        &|_| true,
+        STEP * 100,
+    )
+    .unwrap()
+    .0;
+    for peer in 1..=5 {
+        assert_eq!(
+            n.speculative_bytes(six().ids[peer]),
+            restarted.speculative_bytes(six().ids[peer]),
+            "running engine and restarted engine must agree on speculative bytes for peer {peer}"
+        );
+    }
 
     // Also test ratification (`advanced == true`) with buffered slot-2 speculative votes!
     let slot2_echo = frame(
@@ -3847,4 +3941,379 @@ fn watched_speculation_index_matches_full_reclassification_across_all_families()
     n.assert_speculation_consistent();
     // Ensure unrelated digests remain distinct and clean.
     assert_ne!(bd, cd);
+}
+
+#[test]
+fn far_round_jump_collect_wakes_uses_range_query_and_wakes_distant_waiters() {
+    let mut n = node(0, uniform(0));
+    n.advance_time(STEP * 20);
+    let a = fee(1, START, 1);
+    let va = val(&a, STEP);
+    for peer in 1..=5 {
+        n.receive(&frame(peer, 1, accept(va))).unwrap();
+    }
+    // Park future-round ValueElect, BinaryInit, BinaryAux, BinaryConf, and BinaryFinish
+    // at a very large round (1 billion). Deliver INIT/AUX/CONF BEFORE FINISH so none
+    // are dropped by would_ignore, and assert each increases peer 1's speculative bytes!
+    let far_round: u32 = 1_000_000_000;
+    let mut prev = 0usize;
+    for body in [
+        ValueElect {
+            round: far_round,
+            value: va,
+        },
+        BinaryMessage::Init {
+            round: 0,
+            bit: true,
+        }
+        .into_body(far_round),
+        BinaryMessage::Aux {
+            round: 0,
+            bit: true,
+        }
+        .into_body(far_round),
+        BinaryMessage::Conf {
+            round: 0,
+            set: BitSet::One,
+        }
+        .into_body(far_round),
+    ] {
+        n.receive(&frame(1, 1, body)).unwrap();
+        let now = n.speculative_bytes(six().ids[1]);
+        assert!(now > prev);
+        prev = now;
+    }
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Finish { bit: true }.into_body(far_round),
+        ))
+        .unwrap();
+    }
+    assert!(n.speculative_bytes(six().ids[1]) > prev);
+    n.assert_speculation_consistent();
+
+    // A strong quorum of ValueInit(far_round, va) jumps `current` from 0 to 1_000_000_000
+    // in one step. Range query must complete immediately, wake ValueRound(far_round),
+    // uncharge ValueElect and BinaryFinish, and match a fresh restart from snapshot!
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            ValueInit {
+                round: far_round,
+                value: va,
+            },
+        ))
+        .unwrap();
+    }
+    assert!(n.speculative_bytes(six().ids[1]) < prev);
+    n.assert_speculation_consistent();
+    let restarted = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &six().public,
+        &n.stored_state(),
+        &|_| true,
+        STEP * 20,
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        n.speculative_bytes(six().ids[1]),
+        restarted.speculative_bytes(six().ids[1])
+    );
+}
+
+#[test]
+fn stage_rollback_fails_and_panics_after_every_nth_op_across_all_transitions() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let verify_all_n_ops =
+        |base: &SlotsEngine<'static>,
+         label: &str,
+         run_step: &dyn Fn(&mut SlotsEngine<'static>) -> Result<(), Error>| {
+            // Clone engine by reconstructing from exact stored state at the same clock.
+            let clone_engine = |src: &SlotsEngine<'static>| {
+                let copy = SlotsEngine::from_stored_state_at(
+                    genesis(),
+                    &six().keys[0],
+                    &six().public,
+                    &src.stored_state(),
+                    &|_| true,
+                    STEP * 50,
+                )
+                .unwrap()
+                .0;
+                copy.assert_speculation_consistent();
+                copy
+            };
+
+            // 1. Measure exact total ops by stepping n = 1, 2, ... until the step no longer panics.
+            let mut total_ops = 0usize;
+            for n in 1..=256 {
+                let mut copy = clone_engine(base);
+                let before_stored = copy.stored_state();
+                let before_spec = copy.speculation_snapshot();
+                copy.set_panic_after_stage_ops(Some(n));
+                let res = catch_unwind(AssertUnwindSafe(|| run_step(&mut copy)));
+                match res {
+                    Err(_) => {
+                        total_ops = n;
+                        assert_eq!(
+                            copy.stored_state(),
+                            before_stored,
+                            "{label}: panic after op {n} left stored_state mutated"
+                        );
+                        assert_eq!(
+                            copy.speculation_snapshot(),
+                            before_spec,
+                            "{label}: panic after op {n} left speculation indexes mutated"
+                        );
+                        copy.assert_speculation_consistent();
+                    }
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) => panic!("{label}: unexpected error on probe {n}: {e:?}"),
+                }
+            }
+            assert!(
+                total_ops > 0,
+                "{label}: transition must perform at least one StageOp write"
+            );
+
+            // 2. Also test Err rollback after all writes complete (`fail_after_stage_ops`).
+            let mut copy = clone_engine(base);
+            let before_stored = copy.stored_state();
+            let before_spec = copy.speculation_snapshot();
+            copy.set_fail_after_stage_ops(Some(total_ops));
+            assert_eq!(run_step(&mut copy), Err(Error::InvalidSignature));
+            assert_eq!(
+                copy.stored_state(),
+                before_stored,
+                "{label}: Err rollback after {total_ops} ops left stored_state mutated"
+            );
+            assert_eq!(
+                copy.speculation_snapshot(),
+                before_spec,
+                "{label}: Err rollback after {total_ops} ops left speculation indexes mutated"
+            );
+            copy.assert_speculation_consistent();
+        };
+
+    let a = fee(1, START, 1);
+    let b = fee(1, START, 2);
+    let ad = a.digest().unwrap();
+    let va = val(&a, STEP);
+    let vb = val(&b, STEP);
+
+    // Transition 1: Broadcast INIT + operator_yes -> ECHO, and 5th ECHO -> READY -> pending.
+    let mut eng = node(0, uniform(0));
+    eng.advance_time(STEP * 50);
+    let init_a = frame(1, 1, Init(a.clone()));
+    verify_all_n_ops(&eng, "broadcast INIT", &|e| e.receive(&init_a).map(|_| ()));
+    eng.receive(&init_a).unwrap();
+    verify_all_n_ops(&eng, "operator_yes -> ECHO", &|e| {
+        e.operator_yes(a.clone()).map(|_| ())
+    });
+    eng.operator_yes(a.clone()).unwrap();
+    for peer in [1, 2, 3] {
+        eng.receive(&frame(
+            peer,
+            1,
+            Echo {
+                proposer: six().ids[1],
+                amendment_digest: ad,
+            },
+        ))
+        .unwrap();
+    }
+    let echo4 = frame(
+        4,
+        1,
+        Echo {
+            proposer: six().ids[1],
+            amendment_digest: ad,
+        },
+    );
+    verify_all_n_ops(&eng, "ECHO quorum -> READY", &|e| {
+        e.receive(&echo4).map(|_| ())
+    });
+    eng.receive(&echo4).unwrap();
+    for peer in [1, 2, 3] {
+        eng.receive(&frame(
+            peer,
+            1,
+            Ready {
+                proposer: six().ids[1],
+                amendment_digest: ad,
+            },
+        ))
+        .unwrap();
+    }
+    let ready4 = frame(
+        4,
+        1,
+        Ready {
+            proposer: six().ids[1],
+            amendment_digest: ad,
+        },
+    );
+    verify_all_n_ops(&eng, "READY quorum -> pending", &|e| {
+        e.receive(&ready4).map(|_| ())
+    });
+    eng.receive(&ready4).unwrap();
+
+    // Transition 2: CHECK -> ACCEPT (own tick + peer CHECK quorum triggers ACCEPT!).
+    eng.tick(STEP).unwrap();
+    for peer in [1, 2, 3] {
+        eng.receive(&frame(
+            peer,
+            0,
+            Check {
+                time: STEP,
+                pairs: vec![(1, ad)],
+            },
+        ))
+        .unwrap();
+    }
+    let check4 = frame(
+        4,
+        0,
+        Check {
+            time: STEP,
+            pairs: vec![(1, ad)],
+        },
+    );
+    verify_all_n_ops(&eng, "CHECK -> ACCEPT", &|e| e.receive(&check4).map(|_| ()));
+    eng.receive(&check4).unwrap();
+
+    // Transition 3: ACCEPT -> ELECT (5th ACCEPT makes va valid and triggers ValueElect!).
+    for peer in [1, 2, 3] {
+        eng.receive(&frame(peer, 1, accept(va))).unwrap();
+    }
+    let accept4 = frame(4, 1, accept(va));
+    verify_all_n_ops(&eng, "ACCEPT -> ELECT", &|e| {
+        e.receive(&accept4).map(|_| ())
+    });
+    eng.receive(&accept4).unwrap();
+
+    // Also make vb valid so CONT has 2 values and triggers binary question & value coin.
+    for peer in 1..=5 {
+        eng.receive(&frame(peer, 1, accept(vb))).unwrap();
+    }
+    let mut both = vec![va, vb];
+    both.sort();
+    for peer in [1, 2, 3, 4] {
+        eng.receive(&frame(
+            peer,
+            1,
+            ValueElect {
+                round: 0,
+                value: both[0],
+            },
+        ))
+        .unwrap();
+    }
+    // Transition 4: CONT -> BinaryInit (5th peer CONT triggers binary question 0 INIT!).
+    for peer in [1, 2, 3, 4] {
+        eng.receive(&frame(
+            peer,
+            1,
+            ValueCont {
+                round: 0,
+                values: both.clone(),
+            },
+        ))
+        .unwrap();
+    }
+    let cont5 = frame(
+        5,
+        1,
+        ValueCont {
+            round: 0,
+            values: both.clone(),
+        },
+    );
+    verify_all_n_ops(&eng, "CONT -> BinaryInit", &|e| {
+        e.receive(&cont5).map(|_| ())
+    });
+    eng.receive(&cont5).unwrap();
+
+    // Transition 5: BinaryCoin (drive binary question 0 to coin wait, then test coin rollback).
+    for peer in 1..=5 {
+        eng.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Init {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        eng.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Aux {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        eng.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Conf {
+                round: 0,
+                set: BitSet::Zero,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+    }
+    assert_eq!(eng.awaiting_binary_coins(1), vec![(0, 0)]);
+    verify_all_n_ops(&eng, "deliver_binary_coin", &|e| {
+        e.deliver_binary_coin(1, 0, 0, false).map(|_| ())
+    });
+    eng.deliver_binary_coin(1, 0, 0, false).unwrap();
+    for peer in 1..=5 {
+        eng.receive(&frame(peer, 1, finish(false))).unwrap();
+    }
+
+    // Transition 6: ValueCoin (CONT -> ValueInit(round 1) via deliver_value_coin!).
+    assert_eq!(eng.awaiting_value_coins(1), vec![0]);
+    verify_all_n_ops(&eng, "deliver_value_coin -> ValueInit", &|e| {
+        e.deliver_value_coin(1, 0, [0x11; 48]).map(|_| ())
+    });
+    eng.deliver_value_coin(1, 0, [0x11; 48]).unwrap();
+
+    // Transition 7: Ratification (ValueFinish + 4th peer BinaryFinish(true) + own = 5 -> open=2!).
+    for peer in 1..=5 {
+        eng.receive(&frame(
+            peer,
+            1,
+            ValueFinish {
+                round: 1,
+                value: va,
+            },
+        ))
+        .unwrap();
+    }
+    for peer in 1..=3 {
+        eng.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Finish { bit: true }.into_body(1),
+        ))
+        .unwrap();
+    }
+    assert_eq!(eng.lowest_unratified_slot(), 1);
+    let final_bin_finish = frame(4, 1, BinaryMessage::Finish { bit: true }.into_body(1));
+    verify_all_n_ops(&eng, "ratification advancing open", &|e| {
+        e.receive(&final_bin_finish).map(|_| ())
+    });
+    eng.receive(&final_bin_finish).unwrap();
+    assert_eq!(eng.lowest_unratified_slot(), 2);
 }

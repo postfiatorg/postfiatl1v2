@@ -609,6 +609,73 @@ pub struct SlotsEngine<'a> {
     checks: BTreeMap<u64, Checks>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
     stage_undo: Option<StageUndo>,
+    #[cfg(test)]
+    panic_after_stage_ops: Option<usize>,
+    #[cfg(test)]
+    fail_after_stage_ops: Option<usize>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SpeculationSnapshot {
+    used: BTreeMap<ValidatorId, usize>,
+    votes: BTreeMap<u64, Vec<(usize, bool)>>,
+    waiting: BTreeMap<WaitKey, Vec<usize>>,
+    reclaimable_bytes: BTreeMap<ValidatorId, (usize, Vec<usize>)>,
+    exempt_coins: BTreeMap<Digest, Vec<usize>>,
+    checks: BTreeMap<u64, Checks>,
+    proof_senders: BTreeMap<(u64, u8, u32), Validators>,
+    ratified_prefixes: Vec<Digest>,
+    log_revision: u64,
+}
+
+struct StageGuard<'a, 'b> {
+    engine: &'b mut SlotsEngine<'a>,
+    active: bool,
+}
+
+impl<'a> std::ops::Deref for StageGuard<'a, '_> {
+    type Target = SlotsEngine<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.engine
+    }
+}
+
+impl std::ops::DerefMut for StageGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.engine
+    }
+}
+
+impl Drop for StageGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some(undo) = self.engine.stage_undo.take() {
+                undo.rollback(self.engine);
+            }
+        }
+    }
+}
+
+struct StageCommitGuard<'a, 'b> {
+    engine: &'b mut SlotsEngine<'a>,
+    undo: Option<StageUndo>,
+    prev_prefixes_len: usize,
+    speculation_mutated: bool,
+}
+
+impl Drop for StageCommitGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            undo.rollback(self.engine);
+            self.engine
+                .ratified_prefixes
+                .truncate(self.prev_prefixes_len);
+            if self.speculation_mutated {
+                self.engine.rebuild_speculation_from_frames();
+            }
+        }
+    }
 }
 
 // Local comparison index only. Neither the wire digests nor StoredState
@@ -683,6 +750,10 @@ impl<'a> SlotsEngine<'a> {
             checks: BTreeMap::new(),
             proof_senders: BTreeMap::new(),
             stage_undo: None,
+            #[cfg(test)]
+            panic_after_stage_ops: None,
+            #[cfg(test)]
+            fail_after_stage_ops: None,
         })
     }
 
@@ -693,6 +764,41 @@ impl<'a> SlotsEngine<'a> {
     fn push_undo(&mut self, op: StageOp) {
         if let Some(undo) = &mut self.stage_undo {
             undo.ops.push(op);
+            #[cfg(test)]
+            if self.panic_after_stage_ops == Some(undo.ops.len()) {
+                self.panic_after_stage_ops = None;
+                panic!("injected stage panic after op {}", undo.ops.len());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_panic_after_stage_ops(&mut self, n: Option<usize>) {
+        self.panic_after_stage_ops = n;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_after_stage_ops(&mut self, n: Option<usize>) {
+        self.fail_after_stage_ops = n;
+    }
+
+    #[cfg(test)]
+    pub(super) fn speculation_snapshot(&self) -> SpeculationSnapshot {
+        SpeculationSnapshot {
+            used: self.speculation.used.clone(),
+            votes: self.speculation.votes.clone(),
+            waiting: self.speculation.waiting.clone(),
+            reclaimable_bytes: self
+                .speculation
+                .reclaimable
+                .iter()
+                .map(|(&id, r)| (id, (r.bytes, r.indices.clone())))
+                .collect(),
+            exempt_coins: self.speculation.exempt_coins.clone(),
+            checks: self.checks.clone(),
+            proof_senders: self.proof_senders.clone(),
+            ratified_prefixes: self.ratified_prefixes.clone(),
+            log_revision: self.log_revision,
         }
     }
 
@@ -706,8 +812,8 @@ impl<'a> SlotsEngine<'a> {
         self.push_undo(StageOp::CoinBookAttached(prev_mail));
     }
 
-    // Mutate in place with an exact undo journal until all resulting sends
-    // have been signed. A failure rolls back completely without copying state.
+    // Mutate in place with a Drop-guarded exact undo journal until all resulting
+    // sends have been signed. Both Err and caught panics roll back completely.
     fn stage(
         &mut self,
         change: impl FnOnce(&mut Self) -> Result<Vec<Outbound>, Error>,
@@ -724,39 +830,76 @@ impl<'a> SlotsEngine<'a> {
             frames_len: before_frames_len,
             ops: Vec::new(),
         });
-        let result = (|| {
-            let mut out = change(self)?;
-            self.drive_coins(&mut out)?;
-            Ok(out)
-        })();
-        let undo = self.stage_undo.take().expect("stage undo active");
-        let mut out = match result {
-            Ok(out) => out,
-            Err(err) => {
-                undo.rollback(self);
-                return Err(err);
-            }
+        let mut guard = StageGuard {
+            engine: self,
+            active: true,
         };
-        if let Some(snapshot) =
-            self.update_speculation(before_open, before_applied, before_frames_len, &undo)
-        {
+        let mut out = change(&mut guard)?;
+        guard.drive_coins(&mut out)?;
+        #[cfg(test)]
+        if let Some(limit) = guard.fail_after_stage_ops {
+            if guard
+                .stage_undo
+                .as_ref()
+                .is_some_and(|u| u.ops.len() >= limit)
+            {
+                guard.fail_after_stage_ops = None;
+                return Err(Error::InvalidSignature);
+            }
+        }
+        guard.active = false;
+        drop(guard);
+        let undo = self.stage_undo.take().expect("stage undo active");
+        let prev_prefixes_len = self.ratified_prefixes.len();
+        let mut commit_guard = StageCommitGuard {
+            engine: self,
+            undo: Some(undo),
+            prev_prefixes_len,
+            speculation_mutated: false,
+        };
+        let snapshot = {
+            let undo_ref = commit_guard.undo.as_ref().unwrap();
+            commit_guard.engine.update_speculation(
+                before_open,
+                before_applied,
+                before_frames_len,
+                undo_ref,
+                &mut commit_guard.speculation_mutated,
+            )
+        };
+        if let Some(snapshot) = snapshot {
             // Rebuild without invalidated or excess mail before committing any
             // part of this transition, including its secondary indexes.
-            let (mut restored, due) = match self.rebuild_from_snapshot(&snapshot) {
-                Ok(res) => res,
-                Err(err) => {
-                    undo.rollback(self);
-                    return Err(err);
-                }
-            };
+            let (mut restored, due) = commit_guard.engine.rebuild_from_snapshot(&snapshot)?;
             out.extend(due);
-            restored.requested_keys = std::mem::take(&mut self.requested_keys);
-            restored.log_revision = self.log_revision.wrapping_add(1);
-            *self = restored;
+            restored.requested_keys = std::mem::take(&mut commit_guard.engine.requested_keys);
+            restored.log_revision = commit_guard.engine.log_revision.wrapping_add(1);
+            let _ = commit_guard.undo.take();
+            *commit_guard.engine = restored;
             return Ok(out);
         }
-        self.index_ratifications();
+        commit_guard.engine.index_ratifications();
+        let _ = commit_guard.undo.take();
         Ok(out)
+    }
+
+    // Cold unwind-only repair if a panic happens mid-speculation update.
+    fn rebuild_speculation_from_frames(&mut self) {
+        let open = self.lowest_unratified_slot();
+        self.speculation = Speculation::default();
+        for index in 0..self.frames.len() {
+            let (slot, sender, class) = self.classify_stored(&self.frames[index]);
+            let Some(charged) = class else {
+                continue;
+            };
+            let bytes = self.frames[index].len() - 4;
+            if charged {
+                *self.speculation.used.entry(sender).or_default() += bytes;
+            }
+            self.speculation
+                .index(open, (slot, sender, charged), index, bytes);
+        }
+        self.rebuild_waiting_for_open();
     }
 
     #[cfg(test)]
@@ -1985,24 +2128,17 @@ impl<'a> SlotsEngine<'a> {
                 .and_then(|s| s.accepts.get(&v))
                 .is_some_and(|ids| view.has_strong_support(ids))
         {
-            let (inserted_valid, inserted_supported, prev_has_valid) = {
-                let slot = self.slot(k);
-                let inserted_valid = slot.valid.insert(v);
-                let inserted_supported = slot.supported.insert(v.amendment_digest);
-                let prev_has_valid = slot.has_valid_value;
-                slot.has_valid_value = true;
-                (inserted_valid, inserted_supported, prev_has_valid)
-            };
-            if inserted_valid {
+            if self.slot(k).valid.insert(v) {
                 self.push_undo(StageOp::SlotValidInsert { slot: k, value: v });
             }
-            if inserted_supported {
+            if self.slot(k).supported.insert(v.amendment_digest) {
                 self.push_undo(StageOp::SlotSupportedInsert {
                     slot: k,
                     digest: v.amendment_digest,
                 });
             }
-            if !prev_has_valid {
+            if !self.slot(k).has_valid_value {
+                self.slot(k).has_valid_value = true;
                 self.push_undo(StageOp::SlotHasValidValue {
                     slot: k,
                     prev: false,
@@ -2349,14 +2485,18 @@ impl<'a> SlotsEngine<'a> {
             BinaryInit {
                 cob10_round, round, ..
             } => {
-                let q_cur = self
-                    .value_run(open)
-                    .and_then(|r| r.question(*cob10_round))
-                    .and_then(BinaryRun::current_round);
-                if q_cur.is_none_or(|c| *round > c.saturating_add(1)) {
-                    Some(WaitKey::BinaryRound(*cob10_round, round.saturating_sub(1)))
+                if *cob10_round > self.current_round(open) {
+                    Some(WaitKey::ValueRound(*cob10_round))
                 } else {
-                    Some(WaitKey::BinaryQuestion(*cob10_round))
+                    let q_cur = self
+                        .value_run(open)
+                        .and_then(|r| r.question(*cob10_round))
+                        .and_then(BinaryRun::current_round);
+                    if q_cur.is_none_or(|c| *round > c.saturating_add(1)) {
+                        Some(WaitKey::BinaryRound(*cob10_round, round.saturating_sub(1)))
+                    } else {
+                        Some(WaitKey::BinaryQuestion(*cob10_round))
+                    }
                 }
             }
             BinaryAux {
@@ -2365,17 +2505,27 @@ impl<'a> SlotsEngine<'a> {
             | BinaryConf {
                 cob10_round, round, ..
             } => {
-                let q_cur = self
-                    .value_run(open)
-                    .and_then(|r| r.question(*cob10_round))
-                    .and_then(BinaryRun::current_round);
-                if q_cur.is_none_or(|c| *round > c) {
-                    Some(WaitKey::BinaryRound(*cob10_round, *round))
+                if *cob10_round > self.current_round(open) {
+                    Some(WaitKey::ValueRound(*cob10_round))
+                } else {
+                    let q_cur = self
+                        .value_run(open)
+                        .and_then(|r| r.question(*cob10_round))
+                        .and_then(BinaryRun::current_round);
+                    if q_cur.is_none_or(|c| *round > c) {
+                        Some(WaitKey::BinaryRound(*cob10_round, *round))
+                    } else {
+                        Some(WaitKey::BinaryQuestion(*cob10_round))
+                    }
+                }
+            }
+            BinaryFinish { cob10_round, .. } => {
+                if *cob10_round > self.current_round(open) {
+                    Some(WaitKey::ValueRound(*cob10_round))
                 } else {
                     Some(WaitKey::BinaryQuestion(*cob10_round))
                 }
             }
-            BinaryFinish { cob10_round, .. } => Some(WaitKey::BinaryQuestion(*cob10_round)),
             Share { tag, .. } | Coin { tag, .. } => Some(WaitKey::CoinTag(*tag)),
             _ => None,
         }
@@ -2467,8 +2617,10 @@ impl<'a> SlotsEngine<'a> {
                     };
                     if has_waiting {
                         if run.current_round() > v_undo.run_undo.prev_current {
-                            for r in (v_undo.run_undo.prev_current + 1)..=run.current_round() {
-                                wakes.insert(WaitKey::ValueRound(r));
+                            let lo = WaitKey::ValueRound(v_undo.run_undo.prev_current + 1);
+                            let hi = WaitKey::ValueRound(run.current_round());
+                            for (key, _) in self.speculation.waiting.range(lo..=hi) {
+                                wakes.insert(key.clone());
                             }
                         }
                         if run.result() != v_undo.run_undo.prev_result {
@@ -2536,8 +2688,14 @@ impl<'a> SlotsEngine<'a> {
                                             let start = bin_undo
                                                 .prev_current()
                                                 .map_or(0, |old| old.saturating_add(1));
-                                            for r in start..=new_c {
-                                                wakes.insert(WaitKey::BinaryRound(*q, r));
+                                            if start <= new_c {
+                                                let lo = WaitKey::BinaryRound(*q, start);
+                                                let hi = WaitKey::BinaryRound(*q, new_c);
+                                                for (key, _) in
+                                                    self.speculation.waiting.range(lo..=hi)
+                                                {
+                                                    wakes.insert(key.clone());
+                                                }
                                             }
                                         }
                                     }
@@ -2580,6 +2738,7 @@ impl<'a> SlotsEngine<'a> {
         before_applied: u64,
         before_frames_len: usize,
         undo: &StageUndo,
+        mutated: &mut bool,
     ) -> Option<StoredState> {
         let new_open = self.lowest_unratified_slot();
         let first = self
@@ -2716,6 +2875,7 @@ impl<'a> SlotsEngine<'a> {
         {
             return Some(self.filtered_snapshot(excess));
         }
+        *mutated = true;
         self.speculation.used.extend(totals);
         for (k, pos, charge) in changes {
             self.speculation.votes.get_mut(&k).unwrap()[pos].1 = charge;

@@ -1331,6 +1331,19 @@ pub struct ValueEngine<'a> {
     pub(super) staged_clones: usize,
 }
 
+struct ValueApplyGuard<'a, 'b> {
+    engine: &'b mut ValueEngine<'a>,
+    undo: Option<ValueEngineUndo>,
+}
+
+impl Drop for ValueApplyGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            undo.rollback(self.engine);
+        }
+    }
+}
+
 impl<'a> ValueEngine<'a> {
     pub fn new(
         view: impl Into<Arc<TrustView>>,
@@ -1510,20 +1523,29 @@ impl<'a> ValueEngine<'a> {
     }
 
     fn sign(&self, slot: u64, body: MessageBody) -> Result<Outbound, Error> {
+        Self::sign_with(&self.view, self.signer, slot, body)
+    }
+
+    fn sign_with(
+        view: &TrustView,
+        signer: &SignatureKeyPair,
+        slot: u64,
+        body: MessageBody,
+    ) -> Result<Outbound, Error> {
         let message = Message {
-            chain: self.view.chain.clone(),
-            sender: self.view.owner,
+            chain: view.chain.clone(),
+            sender: view.owner,
             slot,
             body,
         };
         Ok(Outbound {
             recipient: None,
-            frame: message.encode(Some(self.signer))?,
+            frame: message.encode(Some(signer))?,
         })
     }
 
-    // Mutate the run in place with an exact undo log until every send is signed
-    // and verified. A failed send rolls back completely without copying the run.
+    // Mutate the run and persistent logs with a Drop-guarded ValueEngineUndo
+    // covering the entire apply path. Both Err and caught panics roll back.
     fn apply_undo(
         &mut self,
         slot: u64,
@@ -1534,6 +1556,9 @@ impl<'a> ValueEngine<'a> {
         if slot == 0 {
             return Err(Error::WrongSlot);
         }
+        let stored_messages_len = self.stored_messages.len();
+        let binary_coins_len = self.stored_binary_coins.len();
+        let value_coins_len = self.stored_value_coins.len();
         let run_created = !self.runs.contains_key(&slot);
         if run_created {
             self.runs.insert(slot, ValueRun::new(self.view.clone()));
@@ -1543,72 +1568,57 @@ impl<'a> ValueEngine<'a> {
                 self.staged_clones += 1;
             }
         }
-        let run = self.runs.get_mut(&slot).unwrap();
-        let mut run_undo = ValueRunUndo::new(run);
-        let step = match change(run, &mut run_undo) {
-            Ok(step) if step.changed => step,
-            Ok(_) => {
-                run_undo.rollback(run);
-                if run_created {
-                    self.runs.remove(&slot);
-                }
-                return Ok((Vec::new(), None));
-            }
-            Err(err) => {
-                run_undo.rollback(run);
-                if run_created {
-                    self.runs.remove(&slot);
-                }
-                return Err(err);
-            }
+        let run_undo = ValueRunUndo::new(self.runs.get(&slot).unwrap());
+        let mut guard = ValueApplyGuard {
+            engine: self,
+            undo: Some(ValueEngineUndo {
+                slot,
+                run_created,
+                run_undo,
+                added_valid: None,
+                binary_coins_len,
+                value_coins_len,
+                stored_messages_len,
+            }),
         };
-        let out = match step
+        let step = {
+            let run = guard.engine.runs.get_mut(&slot).unwrap();
+            let undo = &mut guard.undo.as_mut().unwrap().run_undo;
+            change(run, undo)?
+        };
+        if !step.changed {
+            return Ok((Vec::new(), None));
+        }
+        let out = step
             .sent
             .into_iter()
-            .map(|body| self.sign(slot, body))
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(out) => out,
-            Err(err) => {
-                run_undo.rollback(self.runs.get_mut(&slot).unwrap());
-                if run_created {
-                    self.runs.remove(&slot);
-                }
-                return Err(err);
-            }
-        };
-        let stored_messages_len = self.stored_messages.len();
-        let binary_coins_len = self.stored_binary_coins.len();
-        let value_coins_len = self.stored_value_coins.len();
+            .map(|body| Self::sign_with(&guard.engine.view, guard.engine.signer, slot, body))
+            .collect::<Result<Vec<_>, _>>()?;
         if let Some(frame) = received {
-            self.stored_messages.push(frame.to_vec());
+            guard.engine.stored_messages.push(frame.to_vec());
         }
         if let Some((round, d)) = step.binary_decision {
-            self.stored_binary_coins.push((slot, round, d));
+            guard.engine.stored_binary_coins.push((slot, round, d));
         }
         if let Some(d) = step.value_decision {
-            self.stored_value_coins.push((slot, d));
+            guard.engine.stored_value_coins.push((slot, d));
         }
         let added_valid = valid.and_then(|value| {
-            let created_set = !self.stored_valid_values.contains_key(&slot);
-            let inserted = self
+            let created_set = !guard.engine.stored_valid_values.contains_key(&slot);
+            let inserted = guard
+                .engine
                 .stored_valid_values
                 .entry(slot)
                 .or_default()
                 .insert(value);
             inserted.then_some((slot, value, created_set))
         });
-        self.stored_messages
+        guard.undo.as_mut().unwrap().added_valid = added_valid;
+        guard
+            .engine
+            .stored_messages
             .extend(out.iter().map(|o| o.frame.clone()));
-        let undo = ValueEngineUndo {
-            slot,
-            run_created,
-            run_undo,
-            added_valid,
-            binary_coins_len,
-            value_coins_len,
-            stored_messages_len,
-        };
+        let undo = guard.undo.take().expect("value engine undo active");
         Ok((out, Some(undo)))
     }
 
@@ -1739,4 +1749,79 @@ impl<'a> ValueEngine<'a> {
             run.receive_undo(sender, msg.body, Some(u))
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn value_engine_apply_rolls_back_on_caught_panic_and_next_question_skips_false_rounds() {
+    use super::tests::{six, uniform};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let mut engine = ValueEngine::new(uniform(0), &six().keys[0], &six().public).unwrap();
+    let v = Value {
+        amendment_digest: super::wire::Digest([7; 48]),
+        time: 15_000,
+    };
+    let before = engine.runs.clone();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = engine.apply_undo(1, None, Some(v), |run, undo| {
+            let _ = run.add_valid_value_undo(v, Some(undo))?;
+            panic!("simulated panic in value apply_undo");
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(engine.runs, before);
+    assert!(engine.stored_messages.is_empty());
+
+    // Add valid value cleanly, then panic during an update to the existing run!
+    engine.add_valid_value(1, v).unwrap();
+    let before_existing = engine.runs.clone();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = engine.apply_undo(1, None, None, |run, undo| {
+            let _ = run.receive_undo(
+                six().ids[1],
+                MessageBody::ValueFinish { round: 0, value: v },
+                Some(undo),
+            )?;
+            panic!("simulated panic updating existing value run");
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(engine.runs, before_existing);
+
+    // Verify next_question cursor skips earlier false rounds and picks the first true round.
+    let mut run = ValueRun::new(uniform(0));
+    run.add_valid_value(v).unwrap();
+    for r in 0..3u32 {
+        for peer in 1..=5 {
+            run.receive(
+                six().ids[peer],
+                MessageBody::BinaryFinish {
+                    cob10_round: r,
+                    round: 0,
+                    bit: false,
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(run.next_question, 3);
+    assert_eq!(run.result(), None);
+    for peer in 1..=5 {
+        run.receive(
+            six().ids[peer],
+            MessageBody::ValueFinish { round: 3, value: v },
+        )
+        .unwrap();
+        run.receive(
+            six().ids[peer],
+            MessageBody::BinaryFinish {
+                cob10_round: 3,
+                round: 0,
+                bit: true,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(run.result(), Some((v, 3)));
 }
