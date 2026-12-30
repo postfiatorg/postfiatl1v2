@@ -143,12 +143,57 @@ impl BookKey {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CoinBookSnapshot {
+    keys: BTreeMap<CoinKey, (ValidatorId, BTreeMap<Digest, EssentialSubset>)>,
+    dealer_secret_keys: BTreeSet<CoinKey>,
+    holder_share_keys: BTreeSet<(CoinKey, Digest, u16)>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CoinMailGroupSnapshot {
+    shares: BTreeMap<Digest, BTreeMap<u16, [u8; 48]>>,
+    senders: BTreeSet<ValidatorId>,
+    whole: Option<[u8; 48]>,
+}
+
 pub(super) struct CoinBook {
     keys: BTreeMap<CoinKey, BookKey>,
     secrets: LocalCoinSecrets,
 }
 
 impl CoinBook {
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> CoinBookSnapshot {
+        let Self { keys, secrets } = self;
+        let LocalCoinSecrets {
+            dealer_secrets,
+            holder_shares,
+        } = secrets;
+        CoinBookSnapshot {
+            keys: keys
+                .iter()
+                .map(|(pk, book_key)| {
+                    let BookKey { dealer, subsets } = book_key;
+                    let sub_map = subsets
+                        .iter()
+                        .map(|(&d, s)| {
+                            let BookSubset {
+                                subset,
+                                verifier: _,
+                            } = s;
+                            (d, subset.clone())
+                        })
+                        .collect();
+                    (pk.clone(), (*dealer, sub_map))
+                })
+                .collect(),
+            dealer_secret_keys: dealer_secrets.keys().cloned().collect(),
+            holder_share_keys: holder_shares.keys().cloned().collect(),
+        }
+    }
     pub(super) fn participant(&self, pk: &CoinKey, sender: ValidatorId) -> bool {
         self.keys.get(pk).is_some_and(|key| {
             key.dealer == sender
@@ -221,6 +266,13 @@ struct Signatures {
     whole: Option<Signature>,
 }
 
+pub(super) struct CoinMailUndo {
+    pub(super) slot: u64,
+    pub(super) created_slot: bool,
+    pub(super) group: Group,
+    prev: Option<Rc<Signatures>>,
+}
+
 #[derive(Default, Clone)]
 pub(super) struct CoinMail {
     groups: BTreeMap<Group, Rc<Signatures>>,
@@ -229,6 +281,51 @@ pub(super) struct CoinMail {
 impl CoinMail {
     pub(super) fn contains_key(&self, key: &CoinKey) -> bool {
         self.groups.keys().any(|(_, pk)| pk == key)
+    }
+
+    pub(super) fn rollback_group(&mut self, undo: CoinMailUndo) {
+        match undo.prev {
+            Some(prev) => {
+                self.groups.insert(undo.group, prev);
+            }
+            None => {
+                self.groups.remove(&undo.group);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> BTreeMap<(Digest, CoinKey), CoinMailGroupSnapshot> {
+        let Self { groups } = self;
+        groups
+            .iter()
+            .map(|(group, sigs)| {
+                let Signatures {
+                    shares,
+                    senders,
+                    whole,
+                } = sigs.as_ref();
+                let shares = shares
+                    .iter()
+                    .map(|(&sub, map)| {
+                        (
+                            sub,
+                            map.iter()
+                                .map(|(&place, verified)| (place, verified.to_bytes()))
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                (
+                    group.clone(),
+                    CoinMailGroupSnapshot {
+                        shares,
+                        senders: senders.clone(),
+                        whole: *whole,
+                    },
+                )
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -292,6 +389,26 @@ impl CoinMail {
             }
         }
         true
+    }
+
+    fn record_undo(
+        &mut self,
+        slot: u64,
+        created_slot: bool,
+        sender: ValidatorId,
+        group: Group,
+        contribution: Contribution,
+    ) -> Option<CoinMailUndo> {
+        let prev = self.groups.get(&group).cloned();
+        if !self.record(sender, group.clone(), contribution) {
+            return None;
+        }
+        Some(CoinMailUndo {
+            slot,
+            created_slot,
+            group,
+            prev,
+        })
     }
 
     fn has_share(&self, tag: Digest, key: &CoinKey, subset: Digest, place: u16) -> bool {
@@ -429,9 +546,8 @@ impl SlotsEngine<'_> {
             }
         }
         self.check_saved_coins(&mail)?;
-        self.stage(|next, _| {
-            next.state.coin_mail = mail.into_iter().map(|(k, m)| (k, Rc::new(m))).collect();
-            next.state.coin_book = Some(book);
+        self.stage(|next| {
+            next.attach_coin_book_staged(book, mail);
             Ok(Vec::new())
         })
     }
@@ -577,7 +693,7 @@ impl SlotsEngine<'_> {
     /// COB-21. Produce the holder's own signed, durable slot-zero proofs.
     pub fn start_shares(&mut self) -> Result<Vec<Outbound>, Error> {
         let book = self.state.coin_book.clone().ok_or(Error::InvalidGenesis)?;
-        self.stage(|next, _| {
+        self.stage(|next| {
             let mut out = Vec::new();
             for ((pk, digest, place), secret) in &book.secrets.holder_shares {
                 let tag = start_coin_tag(&next.state.views[0].chain, pk);
@@ -685,8 +801,7 @@ impl SlotsEngine<'_> {
         let stage = self.coin_support(msg)? || self.over_limit(msg.sender, frame);
         let checked = book.verify(msg)?;
         let append = |next: &mut Self| {
-            let mail = Rc::make_mut(next.state.coin_mail.entry(k).or_default());
-            let inserted = mail.record(msg.sender, (tag, pk.clone()), checked);
+            let inserted = next.record_coin_mail(k, msg.sender, (tag, pk.clone()), checked);
             debug_assert!(
                 inserted,
                 "check_duplicate agreed to a repeated contribution"
@@ -695,19 +810,53 @@ impl SlotsEngine<'_> {
             Ok(Vec::new())
         };
         if stage {
-            return self.stage(|next, _| append(next));
+            return self.stage(append);
         }
-        // Append speculative mail in place to avoid cloning the whole slot
-        // for each unknown tag.
+        // Append speculative mail in place to avoid staging overhead for each
+        // unknown tag.
+        let open = self.lowest_unratified_slot();
         let bytes = frame.len() - 4;
-        self.speculation.index(
-            self.lowest_unratified_slot(),
-            (k, msg.sender, true),
-            self.frames.len(),
-            bytes,
-        );
+        let frame_index = self.frames.len();
+        let pos = self
+            .speculation
+            .index(open, (k, msg.sender, true), frame_index, bytes);
+        if k == open {
+            if let Some(pos) = pos {
+                self.speculation
+                    .register_wait(super::WaitKey::CoinTag(tag), pos);
+            }
+        }
         *self.speculation.used.entry(msg.sender).or_default() += bytes;
         append(self)
+    }
+
+    fn record_coin_mail(
+        &mut self,
+        k: u64,
+        sender: ValidatorId,
+        group: Group,
+        contribution: Contribution,
+    ) -> bool {
+        let staging = self.is_staging();
+        let created_slot = !self.state.coin_mail.contains_key(&k);
+        let mail = self.state.coin_mail.entry(k).or_default();
+        if staging {
+            if let Some(undo) = mail.record_undo(k, created_slot, sender, group, contribution) {
+                self.push_undo(super::StageOp::CoinMailGroup(undo));
+                true
+            } else {
+                if created_slot {
+                    self.state.coin_mail.remove(&k);
+                }
+                false
+            }
+        } else {
+            let inserted = mail.record(sender, group, contribution);
+            if !inserted && created_slot {
+                self.state.coin_mail.remove(&k);
+            }
+            inserted
+        }
     }
 
     fn emit_coin_message(
@@ -746,11 +895,7 @@ impl SlotsEngine<'_> {
             } => (*tag, public_key.clone(), Contribution::Coin(*signature)),
             _ => return Err(Error::UnexpectedCoin),
         };
-        if Rc::make_mut(self.state.coin_mail.entry(k).or_default()).record(
-            owner,
-            (tag, key),
-            contribution,
-        ) {
+        if self.record_coin_mail(k, owner, (tag, key), contribution) {
             let send = self.outgoing(None, k, body)?;
             self.state.used_through = self.state.used_through.max(k);
             self.frames.push(send.frame.clone());
@@ -916,12 +1061,8 @@ impl SlotsEngine<'_> {
             };
             let coin = coin_value(tag, &sigs)?;
             let sends = match r {
-                Some(round) => {
-                    self.slot(k)
-                        .value
-                        .supply_binary_coin(k, q, round, coin_bit(coin))?
-                }
-                None => self.slot(k).value.supply_value_coin(k, q, coin.0)?,
+                Some(round) => self.supply_binary_coin_staged(k, q, round, coin_bit(coin))?,
+                None => self.supply_value_coin_staged(k, q, coin.0)?,
             };
             self.collect(k, &sends);
             out.extend(sends);
