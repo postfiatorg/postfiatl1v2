@@ -3568,8 +3568,17 @@ fn verify_start_shares_raw_header_filter_skips_g1_checks_for_invalid_and_duplica
     bad_sender[4 + chain_len..4 + chain_len + 32].fill(0xee);
     bad_sender[share_range.clone()].fill(0xff);
 
+    // Use a valid BLS12-381 G2 point that is simply unknown to `other_content` (rather than
+    // corrupting the G2 bytes) so G2 validation would pass and only the raw-header pre-filter
+    // prevents reaching the G1 point check on the corrupt share bytes.
+    let unknown_valid_g2 = scalar(99).public_key().unwrap();
+    assert!(postfiat_crypto_provider::cobalt_coin::validate_public_key(&unknown_valid_g2).is_ok());
+    assert!(!other_content
+        .coin_keys
+        .iter()
+        .any(|k| *k.public_key.as_bytes() == unknown_valid_g2));
     let mut bad_key = valid_three[0].clone();
-    bad_key[4 + chain_len + 89] ^= 0x01;
+    bad_key[4 + chain_len + 89..4 + chain_len + 185].copy_from_slice(&unknown_valid_g2);
     bad_key[share_range.clone()].fill(0xff);
 
     let mut bad_subset = valid_three[0].clone();
@@ -3583,7 +3592,22 @@ fn verify_start_shares_raw_header_filter_skips_g1_checks_for_invalid_and_duplica
     let mut dup_corrupt_g1 = valid_three[0].clone();
     dup_corrupt_g1[share_range].fill(0xff);
 
-    // 1. Only filtered-out frames: 0 G1 checks and 0 pairings.
+    // 1a. Unknown valid-G2 key alone MUST also trigger 0 G1 checks (proving the raw-header
+    //     pre-filter drops it before ParsedFrame::parse reaches the G1 share point check).
+    let _ = take_coin_g1_checks();
+    let _ = take_coin_pairings();
+    assert!(matches!(
+        verify_start_shares(&other_content, std::slice::from_ref(&bad_key)),
+        Err(StartShareError::InsufficientShares { .. })
+    ));
+    assert_eq!(
+        take_coin_g1_checks(),
+        0,
+        "raw-header pre-filter must reject unknown valid-G2 key before G1 validation"
+    );
+    assert_eq!(take_coin_pairings(), 0);
+
+    // 1b. All filtered-out frames together: 0 G1 checks and 0 pairings.
     let bad_only = vec![
         bad_slot.clone(),
         bad_tag.clone(),
@@ -4140,6 +4164,189 @@ fn apply_post_c_block_enforces_last_coin_key_waiting_and_first_time_atomically()
         Err(StartLedgerError::InvalidTime)
     );
     assert_eq!(state, before_b3);
+
+    // (d) Direct `apply_post_c_block` MUST refuse a foreign-chain entry in `listed` or `waiting`
+    //     atomically without mutating state (so `verify_for_chain` can never be surprised later).
+    let foreign_chain = Chain::new("foreign-chain", [0x99; 48], 2).unwrap();
+    let foreign_listed_block = CobaltBlock {
+        height: 3,
+        x_ms: t1 + STEP + W + 2 * STEP,
+        fields: CobaltBlockFields {
+            z_ms: t1 + 2 * STEP,
+            listed: vec![ListedAmendment {
+                time_ms: t1 + 2 * STEP,
+                amendment: Amendment {
+                    chain: foreign_chain.clone(),
+                    slot: 4,
+                    previous: rs3.digest().unwrap(),
+                    body: AmendmentBody::Setting {
+                        name: "storage_price".into(),
+                        value: 300,
+                    },
+                },
+            }],
+        },
+    };
+    assert_eq!(
+        state.apply_post_c_block(
+            &foreign_listed_block,
+            &AppliedBlockEffects::default(),
+            &replay.waiting,
+        ),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongChain))
+    );
+    assert_eq!(state, before_b3);
+
+    let empty_b3 = CobaltBlock {
+        height: 3,
+        x_ms: t1 + STEP + W + 2 * STEP,
+        fields: CobaltBlockFields {
+            z_ms: t1 + 2 * STEP,
+            listed: Vec::new(),
+        },
+    };
+    let foreign_waiting = ListedAmendment {
+        time_ms: t1 + STEP,
+        amendment: Amendment {
+            chain: foreign_chain,
+            slot: 3,
+            previous: rs3.previous,
+            body: rs3.body.clone(),
+        },
+    };
+    assert_eq!(
+        state.apply_post_c_block(
+            &empty_b3,
+            &AppliedBlockEffects::default(),
+            &[foreign_waiting],
+        ),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongChain))
+    );
+    assert_eq!(state, before_b3);
+
+    // (e) `waiting` entries with `slot <= active.last_slot`:
+    //     - tampered time_ms or body for a still-pending slot (slot 3 <= last_slot 3) is refused,
+    //     - an already-drained historical slot (slot 1 <= last_slot 3, not in `active.pending`) is refused,
+    //     - an exact matching still-pending entry (slot 3 <= last_slot 3) succeeds.
+    assert_eq!(state.active().unwrap().last_slot, 3);
+    assert!(state.active().unwrap().pending.contains_key(&3));
+    assert!(!state.active().unwrap().pending.contains_key(&1));
+
+    let waiting_tampered_time = ListedAmendment {
+        time_ms: t1 + 2 * STEP, // != stored t1 + STEP in active.pending[3]
+        amendment: rs3.clone(),
+    };
+    assert_eq!(
+        state.apply_post_c_block(
+            &empty_b3,
+            &AppliedBlockEffects::default(),
+            &[waiting_tampered_time],
+        ),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongSlot))
+    );
+    assert_eq!(state, before_b3);
+
+    let mut rs3_tampered = rs3.clone();
+    rs3_tampered.body = AmendmentBody::RuleSwitch {
+        name: "enable_feature_x".into(),
+        enabled: true,
+    };
+    let waiting_tampered_body = ListedAmendment {
+        time_ms: t1 + STEP,
+        amendment: rs3_tampered,
+    };
+    assert_eq!(
+        state.apply_post_c_block(
+            &empty_b3,
+            &AppliedBlockEffects::default(),
+            &[waiting_tampered_body],
+        ),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongSlot))
+    );
+    assert_eq!(state, before_b3);
+
+    // Slot 1 (<= active.last_slot 3) is NOT in `active.pending` — must be refused.
+    let waiting_drained_slot1 = ListedAmendment {
+        time_ms: t1,
+        amendment: Amendment {
+            chain: chain(),
+            slot: 1,
+            previous: block_c_id,
+            body: AmendmentBody::RuleSwitch {
+                name: "stale_drained".into(),
+                enabled: true,
+            },
+        },
+    };
+    assert_eq!(
+        state.apply_post_c_block(
+            &empty_b3,
+            &AppliedBlockEffects::default(),
+            &[waiting_drained_slot1],
+        ),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongSlot))
+    );
+    assert_eq!(state, before_b3);
+
+    // Exact matching carried-forward pending entry (slot 3 <= last_slot 3) succeeds.
+    let waiting_exact_slot3 = ListedAmendment {
+        time_ms: t1 + STEP,
+        amendment: rs3,
+    };
+    state
+        .apply_post_c_block(
+            &empty_b3,
+            &AppliedBlockEffects::default(),
+            &[waiting_exact_slot3],
+        )
+        .unwrap();
+    assert!(state.active().unwrap().pending.contains_key(&3));
+    assert_eq!(state.active().unwrap().z_ms, t1 + 2 * STEP);
+}
+
+#[test]
+fn decode_approved_unchecked_keeps_verified_false_and_validate_refuses_forged_signature() {
+    let c = chain();
+    let (content, _) = real_start_content(&c);
+    let raw = content.encode().unwrap();
+    let x_c = NOON + 7_500;
+
+    // Forge one byte in validator 0's `first_view` ML-DSA-87 signature.
+    let valid_view_bytes = content.validators[0].first_view.encode();
+    let mut forged_view_bytes = valid_view_bytes.clone();
+    let last = forged_view_bytes.len() - 1;
+    forged_view_bytes[last] ^= 0x01;
+
+    // 1. `SignedTrustView::decode_approved_unchecked` keeps `verified = false`,
+    //    so splicing it into `StartContent` causes `StartContent::validate` to refuse it.
+    let decoded_view = SignedTrustView::decode_approved_unchecked(&forged_view_bytes).unwrap();
+    let mut spliced_content = content.clone();
+    spliced_content.validators[0].first_view = decoded_view;
+    assert_eq!(
+        spliced_content.validate(x_c),
+        Err(Error::Signature(
+            postfiat_crypto_provider::SignatureError::VerificationFailed { scheme: MlDsa87 }
+        ))
+    );
+
+    // Splice the forged `first_view` bytes into the encoded `StartContent`.
+    let pos = raw
+        .windows(valid_view_bytes.len())
+        .position(|w| w == valid_view_bytes.as_slice())
+        .expect("validator 0 first_view must appear in StartContent bytes");
+    let mut forged_raw = raw.clone();
+    forged_raw[pos..pos + valid_view_bytes.len()].copy_from_slice(&forged_view_bytes);
+    assert_ne!(forged_raw, raw);
+
+    // 2. `StartContent::decode_approved_unchecked` succeeds structurally while keeping
+    //    `first_view.verified = false`, so `StartContent::validate` refuses the forged signature.
+    let decoded_content = StartContent::decode_approved_unchecked(&forged_raw).unwrap();
+    assert_eq!(
+        decoded_content.validate(x_c),
+        Err(Error::Signature(
+            postfiat_crypto_provider::SignatureError::VerificationFailed { scheme: MlDsa87 }
+        ))
+    );
 }
 
 #[test]
