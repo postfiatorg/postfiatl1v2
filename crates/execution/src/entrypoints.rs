@@ -727,16 +727,35 @@ fn execute_transfer_checked(
         }
     }
 
+    apply_verified_transfer(genesis, ledger, &transfer.unsigned, &transfer.public_key_hex,
+        tx_id, destination_memo_rule, minimum_fee, state_expansion_fee)
+}
+
+// Shared after authentication. Reference payments already have a bound key.
+#[allow(clippy::too_many_arguments)]
+fn apply_verified_transfer(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    unsigned: &postfiat_types::UnsignedTransfer,
+    public_key_hex: &str,
+    tx_id: String,
+    destination_memo_rule: Option<(u64, AssetExecutionCompatibility)>,
+    minimum_fee: u64,
+    state_expansion_fee: u64,
+) -> Receipt {
+    let Some(sender) = ledger.account(&unsigned.from) else {
+        return Receipt::rejected(tx_id, "missing_sender", "sender account does not exist");
+    };
     let Some(expected_sequence) = sender.sequence.checked_add(1) else {
         return Receipt::rejected(tx_id, "sequence_overflow", "sender sequence is exhausted");
     };
-    if transfer.unsigned.sequence != expected_sequence {
+    if unsigned.sequence != expected_sequence {
         return Receipt::rejected(
             tx_id,
             "bad_sequence",
             format!(
                 "expected sequence {expected_sequence}, got {}",
-                transfer.unsigned.sequence
+                unsigned.sequence
             ),
         );
     }
@@ -744,7 +763,7 @@ fn execute_transfer_checked(
     if let Some((block_height, compatibility)) = destination_memo_rule {
         if let Err((code, message)) = require_destination_memo(
             ledger,
-            &transfer.unsigned.to,
+            &unsigned.to,
             0,
             compatibility,
             block_height,
@@ -759,7 +778,7 @@ fn execute_transfer_checked(
         }
     }
 
-    let total_debit = match transfer.unsigned.amount.checked_add(transfer.unsigned.fee) {
+    let total_debit = match unsigned.amount.checked_add(unsigned.fee) {
         Some(total) => total,
         None => return Receipt::rejected(tx_id, "amount_overflow", "amount plus fee overflowed"),
     };
@@ -773,15 +792,15 @@ fn execute_transfer_checked(
     }
 
     let sender_after_debit = sender.balance - total_debit;
-    let recipient_base = if transfer.unsigned.to == transfer.unsigned.from {
+    let recipient_base = if unsigned.to == unsigned.from {
         sender_after_debit
     } else {
         ledger
-            .account(&transfer.unsigned.to)
+            .account(&unsigned.to)
             .map(|account| account.balance)
             .unwrap_or_default()
     };
-    let Some(recipient_after_credit) = recipient_base.checked_add(transfer.unsigned.amount) else {
+    let Some(recipient_after_credit) = recipient_base.checked_add(unsigned.amount) else {
         return Receipt::rejected(
             tx_id,
             "balance_overflow",
@@ -796,12 +815,12 @@ fn execute_transfer_checked(
         );
     };
 
-    let sender_final_balance = if transfer.unsigned.from == transfer.unsigned.to {
+    let sender_final_balance = if unsigned.from == unsigned.to {
         recipient_after_credit
     } else {
         sender_after_debit
     };
-    if let Some(message) = account_reserve_violation(&transfer.unsigned.from, sender_final_balance)
+    if let Some(message) = account_reserve_violation(&unsigned.from, sender_final_balance)
     {
         return Receipt::rejected(tx_id, "below_account_reserve", message)
             .with_fee_policy_and_state_expansion(
@@ -813,9 +832,9 @@ fn execute_transfer_checked(
             );
     }
 
-    if transfer.unsigned.to != transfer.unsigned.from {
+    if unsigned.to != unsigned.from {
         if let Some(message) =
-            account_reserve_violation(&transfer.unsigned.to, recipient_after_credit)
+            account_reserve_violation(&unsigned.to, recipient_after_credit)
         {
             return Receipt::rejected(tx_id, "below_account_reserve", message)
                 .with_fee_policy_and_state_expansion(
@@ -828,7 +847,7 @@ fn execute_transfer_checked(
         }
     }
 
-    let Some(sender) = ledger.account_mut(&transfer.unsigned.from) else {
+    let Some(sender) = ledger.account_mut(&unsigned.from) else {
         return Receipt::rejected(
             tx_id,
             "missing_sender",
@@ -844,17 +863,17 @@ fn execute_transfer_checked(
         return Receipt::rejected(tx_id, code, "payment exceeds the account spending policy");
     }
     if sender.public_key_hex.is_none() {
-        sender.public_key_hex = Some(transfer.public_key_hex.clone());
+        sender.public_key_hex = Some(public_key_hex.to_owned());
     }
     sender.balance = sender_after_debit;
     sender.sequence = expected_sequence;
 
-    let recipient = ledger.ensure_account(&transfer.unsigned.to);
+    let recipient = ledger.ensure_account(&unsigned.to);
     recipient.balance = recipient_after_credit;
 
     Receipt::accepted(tx_id, "transfer applied; fee burned").with_fee_policy_and_state_expansion(
-        transfer.unsigned.fee,
-        transfer.unsigned.fee,
+        unsigned.fee,
+        unsigned.fee,
         minimum_fee,
         ACCOUNT_RESERVE,
         state_expansion_fee,

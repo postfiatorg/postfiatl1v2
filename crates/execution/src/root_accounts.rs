@@ -152,6 +152,18 @@ pub(super) fn apply_control(
             .and_then(|a| a.epochs.last())
             .is_some_and(|e| e.guard);
     let account = ledger.account_mut(&op.account).expect("checked account");
+    // A closed last row survives deactivation. Only replacement may resume it.
+    let resume = !first
+        && account.public_key_hex.is_none()
+        && account
+            .root_authority
+            .as_ref()
+            .and_then(|a| a.epochs.last())
+            .is_some_and(|row| {
+                row.epoch == op.epoch
+                    && !row.public_key_hex.is_empty()
+                    && row.superseded_at_height.is_some()
+            });
     let mut epochs = advance_epoch(
         account,
         epoch,
@@ -159,6 +171,7 @@ pub(super) fn apply_control(
         scheme.algorithm_id(),
         guard,
         block_height,
+        resume,
     )?;
     epochs.last_mut().expect("appended epoch").rotated_root = rotated_root;
     ledger
@@ -196,13 +209,16 @@ fn advance_epoch(
     scheme: &str,
     guard: bool,
     height: u64,
+    resume: bool,
 ) -> Result<Vec<postfiat_types::root_accounts::EverydayEpoch>, (&'static str, String)> {
     let prior = account.root_authority.as_mut();
     if prior.as_deref().is_some_and(|a| {
         a.epoch != a.epochs.len() as u64
-            || a.epochs
-                .last()
-                .is_some_and(|r| r.superseded_at_height.is_some() || r.active_from_height > height)
+            || a.epochs.last().is_some_and(|r| {
+                r.superseded_at_height
+                    .is_some_and(|end| !resume || end > height)
+                    || r.active_from_height > height
+            })
     }) {
         return Err(("bad_key_history", "incomplete everyday key history".into()));
     }
@@ -210,7 +226,7 @@ fn advance_epoch(
         .map(|a| std::mem::take(&mut a.epochs))
         .unwrap_or_default();
     if let Some(last) = epochs.last_mut() {
-        last.superseded_at_height = Some(height);
+        last.superseded_at_height.get_or_insert(height);
     }
     epochs.push(postfiat_types::root_accounts::EverydayEpoch {
         rotated_root: epochs.last().and_then(|row| row.rotated_root.clone()),
@@ -268,7 +284,7 @@ pub(super) fn apply_fastpay_guard(
         return Err(("bad_key_epoch", "appointment index mismatch".into()));
     }
     let account = ledger.account_mut(&edit.account).expect("checked account");
-    let epochs = advance_epoch(account, epoch, &key, &scheme, edit.enabled, height)?;
+    let epochs = advance_epoch(account, epoch, &key, &scheme, edit.enabled, height, false)?;
     let auth = account.root_authority.as_mut().expect("checked authority");
     auth.spending.limit = edit.spending_limit();
     auth.epochs = epochs;

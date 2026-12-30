@@ -889,6 +889,8 @@ pub type AssetExecutionCacheKey = (
 pub struct AssetExecutionRules<'g> {
     bridge_governance: Option<&'g postfiat_types::GovernanceState>,
     root_accounts_active: bool,
+    #[cfg(feature = "new-devnet-accounts")]
+    key_registry_v1: bool,
     deposit_account_hash: Option<postfiat_types::root_accounts::ChainHash>,
     account_window_blocks: u64,
     pub allow_legacy_nav_subscription_source_root: bool,
@@ -1116,6 +1118,8 @@ impl<'g> AssetExecutionRules<'g> {
     pub const fn strict() -> Self {
         Self {
             root_accounts_active: false,
+            #[cfg(feature = "new-devnet-accounts")]
+            key_registry_v1: false,
             deposit_account_hash: None,
             account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,
@@ -1180,6 +1184,8 @@ impl<'g> AssetExecutionRules<'g> {
     pub const fn wan_devnet_legacy_replay() -> Self {
         Self {
             root_accounts_active: false,
+            #[cfg(feature = "new-devnet-accounts")]
+            key_registry_v1: false,
             deposit_account_hash: None,
             account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
@@ -1244,6 +1250,8 @@ impl<'g> AssetExecutionRules<'g> {
     pub const fn wan_devnet_legacy_nav_replay() -> Self {
         Self {
             root_accounts_active: false,
+            #[cfg(feature = "new-devnet-accounts")]
+            key_registry_v1: false,
             deposit_account_hash: None,
             account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
@@ -1308,6 +1316,8 @@ impl<'g> AssetExecutionRules<'g> {
     pub const fn wan_devnet_legacy_cash_omitted_sp1_replay() -> Self {
         Self {
             root_accounts_active: false,
+            #[cfg(feature = "new-devnet-accounts")]
+            key_registry_v1: false,
             deposit_account_hash: None,
             account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
@@ -1372,6 +1382,8 @@ impl<'g> AssetExecutionRules<'g> {
     pub const fn wan_devnet_legacy_strict_domain_validation() -> Self {
         Self {
             root_accounts_active: false,
+            #[cfg(feature = "new-devnet-accounts")]
+            key_registry_v1: false,
             deposit_account_hash: None,
             account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,

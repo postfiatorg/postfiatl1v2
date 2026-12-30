@@ -6,12 +6,16 @@
 )]
 
 #[cfg(feature = "new-devnet-accounts")]
+pub mod key_registry;
+#[cfg(feature = "new-devnet-accounts")]
 pub mod root_accounts;
 
 mod deposit_authority;
 mod input_commitment;
+mod transparent_input;
 mod verification;
 pub use input_commitment::fastpay_input_commitment;
+pub use transparent_input::TransparentInput;
 pub use verification::with_transaction_verification;
 pub mod fee_schedule_v1;
 pub mod pq_proof_quota;
