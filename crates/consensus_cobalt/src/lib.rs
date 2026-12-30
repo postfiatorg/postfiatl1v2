@@ -9,6 +9,7 @@ include!("dabc_registry.rs");
 include!("internal_validation.rs");
 
 pub mod identity;
+#[cfg(feature = "cobalt-v2")]
 pub mod v2;
 
 /// Z2 step 3 strict entry profile (`SHADOW_ONLY`, not called by consensus).

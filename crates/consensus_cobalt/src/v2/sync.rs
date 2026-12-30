@@ -4,8 +4,8 @@
 use super::{SlotsEngine, StoredState, Validators, CHECK_INTERVAL_MS};
 use crate::v2::broadcast::Outbound;
 use crate::v2::wire::{
-    CheckCoinKey, Digest, DontHaveRequest, Error, Message, MessageBody, ParsedFrame, PublicKey,
-    SignedTrustView, ValidatorId, Value, MAX_MESSAGE_BYTES,
+    check_cobalt_coin_key, CheckCoinKey, CheckedFrame, Digest, DontHaveRequest, Error, Message,
+    MessageBody, ParsedFrame, PublicKey, SignedTrustView, ValidatorId, Value, MAX_MESSAGE_BYTES,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -127,6 +127,38 @@ impl OpenPortion {
         lookup: impl FnOnce(ValidatorId) -> Option<&'a PublicKey>,
         check: CheckCoinKey<'_>,
     ) -> Result<(), Error> {
+        self.consume(frame, answerer_key, lookup, check).map(drop)
+    }
+
+    pub fn receive_checked<'a>(
+        &mut self,
+        frame: &[u8],
+        answerer_key: &PublicKey,
+        lookup: impl FnOnce(ValidatorId) -> Option<&'a PublicKey>,
+    ) -> Result<CheckedFrame, Error> {
+        self.receive_checked_for(frame, answerer_key, lookup, None)
+    }
+
+    pub fn receive_checked_for<'a>(
+        &mut self,
+        frame: &[u8],
+        answerer_key: &PublicKey,
+        lookup: impl FnOnce(ValidatorId) -> Option<&'a PublicKey>,
+        engine: Option<&SlotsEngine<'_>>,
+    ) -> Result<CheckedFrame, Error> {
+        let message = self.consume(frame, answerer_key, lookup, &|bytes| {
+            engine.is_some_and(|n| n.prepared_coin_key(bytes)) || check_cobalt_coin_key(bytes)
+        })?;
+        Ok(CheckedFrame::verified(frame, message))
+    }
+
+    fn consume<'a>(
+        &mut self,
+        frame: &[u8],
+        answerer_key: &PublicKey,
+        lookup: impl FnOnce(ValidatorId) -> Option<&'a PublicKey>,
+        check: CheckCoinKey<'_>,
+    ) -> Result<Message, Error> {
         let parsed = ParsedFrame::parse(frame, check)?;
         let m = &parsed.message;
         if m.chain != self.request.chain {
@@ -164,23 +196,23 @@ impl OpenPortion {
                 if bytes > MAX_MESSAGE_BYTES {
                     return Err(Error::MessageTooLarge);
                 }
-                let pos =
-                    position(&self.request, self.answerer, m)?.ok_or(Error::InvalidValueSet)?;
-                if Some(pos) <= self.last {
-                    return Err(Error::InvalidValueSet);
-                }
                 let key = if m.sender == self.answerer {
                     answerer_key
                 } else {
                     lookup(m.sender).ok_or(Error::WrongSigner)?
                 };
                 parsed.verify(key)?;
+                let pos =
+                    position(&self.request, self.answerer, m)?.ok_or(Error::InvalidValueSet)?;
+                if Some(pos) <= self.last {
+                    return Err(Error::InvalidValueSet);
+                }
                 self.bytes = bytes;
                 self.last = Some(pos);
                 self.remaining = Some(n - 1);
             }
         }
-        Ok(())
+        Ok(parsed.message)
     }
 
     /// Repeat an interrupted request verbatim. Only a complete portion
@@ -288,7 +320,9 @@ impl SlotsEngine<'_> {
         {
             peers.extend(view.trusted_list());
         }
-        for k in (1..first_slot).chain(self.state.slots.keys().copied()) {
+        // The open and later views are already covered above. Slot zero
+        // carries start shares and never reserves a trust view.
+        for k in 1..first_slot {
             if !self.is_pruned(k) {
                 peers.extend(self.view(k).trusted_list());
             }
@@ -298,6 +332,9 @@ impl SlotsEngine<'_> {
 
     fn sync_peers(&self) -> Validators {
         let mut peers = self.active_view_members();
+        if let Some(book) = &self.state.coin_book {
+            book.add_participants(&mut peers);
+        }
         peers.remove(&self.owner());
         peers
     }
@@ -324,6 +361,13 @@ impl SlotsEngine<'_> {
         })
     }
 
+    fn stored_message(&self, frame: &[u8]) -> Result<Message, Error> {
+        Ok(ParsedFrame::parse_run(frame, &|bytes| {
+            self.prepared_coin_key(bytes) || (self.check)(bytes)
+        })?
+        .message)
+    }
+
     /// Answer a previously authenticated request. Count only the signed
     /// plaintexts. A single legal message may exceed a smaller test budget.
     pub fn answer_get_messages_with_limit(
@@ -343,7 +387,7 @@ impl SlotsEngine<'_> {
         let mut bytes = 0;
         let mut omitted = None;
         for frame in &self.frames {
-            let m = ParsedFrame::parse_run(frame, self.check)?.message;
+            let m = self.stored_message(frame)?;
             let Some(pos) = position(request, self.owner(), &m)? else {
                 continue;
             };
@@ -639,7 +683,7 @@ impl SlotsEngine<'_> {
         let mut frames = Vec::new();
         let mut keys = BTreeMap::new();
         for frame in &self.frames {
-            let msg = ParsedFrame::parse_run(frame, self.check).ok()?.message;
+            let msg = self.stored_message(frame).ok()?;
             if msg.slot == slot && self.proof_vote(&msg, value, round) {
                 keys.entry(msg.sender)
                     .or_insert_with(|| self.keys[&msg.sender].clone());
@@ -689,7 +733,7 @@ impl SlotsEngine<'_> {
         let mut referenced = snapshot.pending.clone();
         let mut fetched = Vec::new();
         for frame in std::mem::take(&mut snapshot.stored_frames) {
-            let msg = ParsedFrame::parse_run(&frame, self.check)?.message;
+            let msg = self.stored_message(&frame)?;
             match &msg.body {
                 Check { time, .. }
                     if snapshot.pruned_checks_through.is_some_and(|t| *time <= t) =>
@@ -722,13 +766,7 @@ impl SlotsEngine<'_> {
             }
         }
         snapshot.stored_frames.retain(|f| !f.is_empty());
-        let (mut restored, sends) = Self::from_stored_state(
-            self.genesis.as_ref().clone(),
-            self.signer,
-            &[],
-            &snapshot,
-            self.check,
-        )?;
+        let (mut restored, sends) = self.rebuild_from_snapshot(&snapshot)?;
         if restored.ratified() != self.ratified()
             || restored.slot_state() != self.slot_state()
             || sends.iter().any(|send| send.recipient.is_none())
@@ -744,7 +782,6 @@ impl SlotsEngine<'_> {
             slots.retain(|k| !state.pruned_slots.contains_key(k));
             !slots.is_empty()
         });
-        restored.advance_time(self.now_ms);
         restored.requested_keys = std::mem::take(&mut self.requested_keys);
         *self = restored;
         Ok(())

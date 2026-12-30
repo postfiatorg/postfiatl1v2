@@ -11,7 +11,8 @@ publish = false
 path = "src/lib.rs"
 
 [features]
-default = []
+default = ["cobalt-v2"]
+cobalt-v2 = ["postfiat-crypto-provider/cobalt-coin"]
 # Enables schema-only, unsigned Cobalt validators and quorum evaluators used by
 # adversarial simulations. Production builds must leave this feature disabled.
 cobalt-unsafe-simulation = []
@@ -24,6 +25,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+postfiat-crypto-provider = { path = "../crypto_provider", features = ["admission-work-counts"] }
 postfiat-types = { path = "../types", features = ["test-second-release"] }
 postfiat-mempool-dag = { path = "../mempool_dag" }
 

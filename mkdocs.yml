@@ -274,7 +274,7 @@ nav:
       - Cobalt:
           - Cobalt: governance/cobalt.md
           - Cobalt Implementation: governance/cobalt-implementation.md
-          - Cobalt v2 Operator Procedure (draft): operations/cobalt-operator-procedure.md
+          - Cobalt v2 Operator Procedure: operations/cobalt-v2-operator.md
           - Fault Tolerance and Recovery Tests: status/cobalt-bft-fault-tolerance-20261215.md
           - Cobalt Transition Safety Proof: governance/cobalt-transition-safety-proof.md
           - Cobalt Adversarial Verification Results: governance/cobalt-adversarial-verification-results.md
