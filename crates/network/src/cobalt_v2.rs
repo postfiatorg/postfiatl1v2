@@ -417,6 +417,7 @@ pub struct CobaltV2Transport<'a> {
     scratch: Box<[u8; QUANTUM]>,
     charge_drops: u64,
     stranger_charges: StrangerCharges,
+    identity_mismatches: Vec<(SocketAddr, ValidatorId)>,
 }
 
 impl<'a> CobaltV2Transport<'a> {
@@ -452,6 +453,7 @@ impl<'a> CobaltV2Transport<'a> {
             scratch: Box::new([0; QUANTUM]),
             charge_drops: 0,
             stranger_charges: BTreeMap::new(),
+            identity_mismatches: Vec::new(),
         })
     }
 
@@ -668,7 +670,15 @@ impl<'a> CobaltV2Transport<'a> {
         Ok(())
     }
 
+    /// Pinned dials rejected for a different identity during the last poll.
+    pub fn take_identity_mismatches(
+        &mut self,
+    ) -> impl Iterator<Item = (SocketAddr, ValidatorId)> + '_ {
+        self.identity_mismatches.drain(..)
+    }
+
     fn authenticate(&mut self, now: Instant) {
+        self.identity_mismatches.clear();
         let finished: Vec<_> = self
             .dials
             .iter()
@@ -694,7 +704,14 @@ impl<'a> CobaltV2Transport<'a> {
             match h.advance(&self.local, &mut self.scratch, now) {
                 Ok(Some(peer)) => ready.push((addr, peer)),
                 Ok(None) => {}
-                Err(_) => return false,
+                Err(e) => {
+                    if e.kind() == ErrorKind::PermissionDenied {
+                        if let Some(expected) = h.expected {
+                            self.identity_mismatches.push((addr, expected));
+                        }
+                    }
+                    return false;
+                }
             }
             true
         });

@@ -329,9 +329,34 @@ struct ConfiguredPeer {
     // by socket also cancels retries to the configured listener.
     last_socket: Option<SocketAddr>,
     last_attempt: Instant,
+    delay: Duration,
+    connected_since: Option<Instant>,
 }
 
 const REDIAL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_REDIAL_INTERVAL: Duration = Duration::from_secs(60);
+
+impl ConfiguredPeer {
+    fn attempted(&mut self, now: Instant) {
+        self.last_attempt = now;
+        self.delay = (self.delay * 2).clamp(REDIAL_INTERVAL, MAX_REDIAL_INTERVAL);
+    }
+
+    fn due(&mut self, now: Instant, connected: bool, timeout: Duration) -> bool {
+        if connected {
+            self.connected_since.get_or_insert(now);
+            return false;
+        }
+        if let Some(start) = self.connected_since.take() {
+            // A short-lived connection must not defeat the backoff.
+            if now.duration_since(start) >= timeout {
+                self.delay = REDIAL_INTERVAL;
+                self.last_attempt = now;
+            }
+        }
+        now.duration_since(self.last_attempt) >= self.delay
+    }
+}
 
 pub struct CobaltV2Node<'a> {
     engine: SlotsEngine<'a>,
@@ -340,6 +365,8 @@ pub struct CobaltV2Node<'a> {
     peers: BTreeMap<SocketAddr, Peer>,
     // Only configured, ID-pinned listener addresses, never inbound TCP ports.
     configured_peers: BTreeMap<ValidatorId, ConfiguredPeer>,
+    last_dialed: Option<ValidatorId>,
+    peer_timeout: Duration,
     signer: &'a SignatureKeyPair,
     key_count: usize,
     check: CheckCoinKey<'a>,
@@ -483,6 +510,8 @@ impl<'a> CobaltV2Node<'a> {
             transport,
             peers: BTreeMap::new(),
             configured_peers: BTreeMap::new(),
+            last_dialed: None,
+            peer_timeout: config.transport.timeout,
             signer,
             key_count: 0,
             interval: config.sync_interval,
@@ -841,18 +870,23 @@ impl<'a> CobaltV2Node<'a> {
         }
         // A connected peer or a full handshake pool need not prevent
         // recording the target. poll will retry when a place is free.
+        let now = Instant::now();
+        let mut target = ConfiguredPeer {
+            listener: addr,
+            last_socket: live,
+            last_attempt: now,
+            delay: Duration::ZERO,
+            connected_since: live.map(|_| now),
+        };
         match self.transport.connect_expected(addr, id) {
-            Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
-            _ => {}
+            Ok(_) => {
+                target.attempted(now);
+                self.last_dialed = Some(id);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
         }
-        self.configured_peers.insert(
-            id,
-            ConfiguredPeer {
-                listener: addr,
-                last_socket: live,
-                last_attempt: Instant::now(),
-            },
-        );
+        self.configured_peers.insert(id, target);
         Ok(())
     }
 
@@ -860,15 +894,38 @@ impl<'a> CobaltV2Node<'a> {
     // sync(&new) will resume any interrupted cursor on authentication.
     fn redial_missing(&mut self) {
         let now = Instant::now();
-        for (&id, peer) in &mut self.configured_peers {
-            if now.duration_since(peer.last_attempt) < REDIAL_INTERVAL {
-                continue;
+        for (addr, id) in self.transport.take_identity_mismatches() {
+            if let Some(peer) = self.configured_peers.get_mut(&ValidatorId(id)) {
+                if peer.listener == addr {
+                    peer.last_attempt = now;
+                    peer.delay = MAX_REDIAL_INTERVAL;
+                }
             }
-            peer.last_attempt = now;
-            if !self.peers.values().any(|p| p.id == id) {
-                // An outstanding dial, a full handshake window or a local
-                // resource failure can all wait until the next attempt.
-                let _ = self.transport.connect_expected(peer.listener, id);
+        }
+        let mut due = Vec::new();
+        for (&id, peer) in &mut self.configured_peers {
+            let connected = peer
+                .last_socket
+                .and_then(|a| self.peers.get(&a))
+                .is_some_and(|p| p.id == id);
+            if peer.due(now, connected, self.peer_timeout) {
+                due.push(id);
+            }
+        }
+        // Start after the last admitted dial. A busy handshake pool costs
+        // neither an attempt nor a turn in the rotation.
+        if let Some(last) = self.last_dialed {
+            let split = due.partition_point(|&id| id <= last);
+            due.rotate_left(split);
+        }
+        for id in due {
+            let target = self.configured_peers.get_mut(&id).unwrap();
+            match self.transport.connect_expected(target.listener, id) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                _ => {
+                    self.last_dialed = Some(id);
+                    target.attempted(now);
+                }
             }
         }
     }
@@ -1118,6 +1175,7 @@ impl<'a> CobaltV2Node<'a> {
                 let id = ValidatorId(self.transport.peer_id(addr).unwrap());
                 if let Some(target) = self.configured_peers.get_mut(&id) {
                     target.last_socket = Some(addr);
+                    target.connected_since = Some(Instant::now());
                 }
                 entry.insert(Peer {
                     id,
@@ -3217,6 +3275,92 @@ mod tests {
         left.connect(target, Some(id(&b))).unwrap();
         assert!(left.connect(target, Some(id(&c))).is_err());
         assert_eq!(left.configured_peers.len(), 1);
+    }
+
+    #[test]
+    fn a_different_identity_at_the_listener_delays_the_next_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (signer(1), signer(2), signer(3));
+        let mut left =
+            CobaltV2Node::create_new(dir.path().join("a"), remote_config(&a, &b), &a, &check)
+                .unwrap();
+        let mut wrong =
+            CobaltV2Node::create_new(dir.path().join("c"), config(&c), &c, &check).unwrap();
+        left.connect(wrong.local_addr().unwrap(), Some(id(&b)))
+            .unwrap();
+        drive_until(|| {
+            wrong.poll().unwrap();
+            left.poll().unwrap();
+            left.configured_peers[&id(&b)].delay == MAX_REDIAL_INTERVAL
+        });
+        let target = left.configured_peers.get_mut(&id(&b)).unwrap();
+        target.last_attempt -= Duration::from_secs(30);
+        let previous = target.last_attempt;
+        left.redial_missing();
+        assert_eq!(left.configured_peers[&id(&b)].last_attempt, previous);
+    }
+
+    #[test]
+    fn retries_double_until_a_connection_stands_for_a_timeout() {
+        let mut now = Instant::now();
+        let mut peer = ConfiguredPeer {
+            listener: "127.0.0.1:1".parse().unwrap(),
+            last_socket: None,
+            last_attempt: now,
+            delay: Duration::ZERO,
+            connected_since: None,
+        };
+        let timeout = Duration::from_secs(5);
+        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+            peer.attempted(now);
+            now += Duration::from_secs(seconds);
+            assert!(!peer.due(now - Duration::from_nanos(1), false, timeout));
+            assert!(peer.due(now, false, timeout));
+        }
+        peer.attempted(now);
+        assert!(!peer.due(now, true, timeout));
+        assert!(!peer.due(now + timeout / 2, false, timeout));
+        assert_eq!(peer.delay, MAX_REDIAL_INTERVAL);
+        assert!(!peer.due(now, true, timeout));
+        now += timeout;
+        assert!(!peer.due(now, false, timeout));
+        assert!(peer.due(now + REDIAL_INTERVAL, false, timeout));
+    }
+
+    #[test]
+    fn one_handshake_slot_rotates_across_due_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = signer(1);
+        let mut cfg = config(&owner);
+        cfg.transport.max_handshakes = 1;
+        let mut ids = [id(&signer(2)), id(&signer(3)), id(&signer(4))];
+        ids.sort();
+        cfg.view = TrustView::new(
+            cfg.view.chain,
+            id(&owner),
+            1,
+            1,
+            vec![EssentialSubset::new(ids.to_vec(), 0, 3).unwrap()],
+        )
+        .unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let sockets = ids.map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        for (id, socket) in ids.iter().zip(&sockets) {
+            node.connect(socket.local_addr().unwrap(), Some(*id))
+                .unwrap();
+        }
+        for i in 0..3 {
+            assert_eq!(node.last_dialed, Some(ids[i]));
+            let target = node.configured_peers.get_mut(&ids[i]).unwrap();
+            target.last_attempt -= MAX_REDIAL_INTERVAL;
+            node.transport.disconnect(target.listener);
+            drive_until(|| {
+                node.transport.poll().unwrap();
+                node.redial_missing();
+                node.last_dialed != Some(ids[i])
+            });
+        }
+        assert_eq!(node.last_dialed, Some(ids[0]));
     }
 
     #[test]
