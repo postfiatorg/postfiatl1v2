@@ -12,9 +12,10 @@ use postfiat_types::root_accounts::ChainHash;
 use super::blocks::{AppliedBlockEffects, CobaltBlock, StartBlock};
 use super::slots::CHECK_INTERVAL_MS as STEP;
 use super::wire::{
-    start_coin_tag, validate_bridge_key, AmendmentBody, BridgeKey, Chain, CheckCoinKey, CoinKey,
-    Digest, Error, EssentialSubset, ListedAmendment, MessageBody, ParsedFrame, PublicKey,
-    SignedTrustView, StartContent, StartValidator, ValidatorId, START_CONTENT_TAG,
+    start_coin_tag, validate_block_key, validate_bridge_key, AmendmentBody, BridgeKey, Chain,
+    CheckCoinKey, CoinKey, Digest, Error, EssentialSubset, ListedAmendment, MessageBody,
+    ParsedFrame, PublicKey, SignedTrustView, StartCoinKey, StartCoinSubset, StartContent,
+    StartValidator, ValidatorId, START_CONTENT_TAG,
 };
 
 pub const COBALT_STATE_TAG: u8 = 0x43;
@@ -252,6 +253,13 @@ pub fn verify_start_shares(
         if *place == 0 || subset.members().get(usize::from(*place) - 1) != Some(&msg.sender) {
             continue;
         }
+        // Skip duplicate shares from an already-verified sender before running ML-DSA or BLS.
+        if proven
+            .get(&(public_key.clone(), *subset_digest))
+            .is_some_and(|holders| holders.contains(&msg.sender))
+        {
+            continue;
+        }
         if parsed.verify(cobalt_pk).is_err() {
             continue;
         }
@@ -471,8 +479,7 @@ fn verify_running_committee_order(running: &[GovernanceMember]) -> Result<(), St
         {
             return Err(StartLedgerError::InvalidCommittee);
         }
-        signature::validate_public_key(MlDsa87, m.block_key.as_ref())
-            .map_err(|_| StartLedgerError::InvalidCommittee)?;
+        validate_block_key(m.block_key.as_ref()).map_err(|_| StartLedgerError::InvalidCommittee)?;
         validate_bridge_key(&m.bridge_key).map_err(|_| StartLedgerError::InvalidCommittee)?;
     }
     if !running.windows(2).all(|w| w[0].former_id < w[1].former_id) {
@@ -504,8 +511,9 @@ fn verify_governance_approval(
     if approval.signatures.len() < quorum {
         return Err(StartLedgerError::InsufficientSignatures);
     }
-    let batch_digest = hash_alg.digest(unsigned_batch_json.as_bytes());
+    // Check order, bounds and signature lengths for ALL signers before verifying any signature.
     let mut prev_pos: Option<u16> = None;
+    let mut resolved = Vec::with_capacity(approval.signatures.len());
     for sig in &approval.signatures {
         if prev_pos.is_some_and(|p| sig.position <= p) {
             return Err(StartLedgerError::InvalidSignature);
@@ -517,6 +525,10 @@ fn verify_governance_approval(
         if sig.signature.len() != ML_DSA_87_SIGNATURE_BYTES {
             return Err(StartLedgerError::InvalidSignature);
         }
+        resolved.push((member, sig));
+    }
+    let batch_digest = hash_alg.digest(unsigned_batch_json.as_bytes());
+    for (member, sig) in resolved {
         let msg = governance_approval_signing_bytes(
             &chain.genesis_hash,
             expected_nonce,
@@ -735,14 +747,17 @@ pub struct CobaltActiveState {
 }
 
 /// Complete `cobalt.state` row 67 (`0x43`) as specified in `chain-state-v1.md` Appendix A.
+/// Fields are private so approved start digests and active state can only enter via
+/// checked transitions (`apply_start_decision`, `advance_handover`, ...) or rows read
+/// back from a caller-verified state root (`from_sbk1_rows`, `from_labelled_json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CobaltState {
-    pub named: Option<CobaltNaming>,
-    pub parts: BTreeMap<([u8; 32], Digest), CobaltUpload>,
-    pub complete: BTreeMap<Digest, Vec<u8>>,
-    pub next: Option<Digest>,
-    pub deferred: Option<Digest>,
-    pub active: Option<CobaltActiveState>,
+    named: Option<CobaltNaming>,
+    parts: BTreeMap<([u8; 32], Digest), CobaltUpload>,
+    complete: BTreeMap<Digest, Vec<u8>>,
+    next: Option<Digest>,
+    deferred: Option<Digest>,
+    active: Option<CobaltActiveState>,
 }
 
 /// Result of `apply_start_decision`: maps each target member's former ID to
@@ -811,6 +826,38 @@ fn floor_step(x: u64) -> u64 {
 }
 
 impl CobaltState {
+    pub fn named(&self) -> Option<&CobaltNaming> {
+        self.named.as_ref()
+    }
+
+    pub fn parts(&self) -> &BTreeMap<([u8; 32], Digest), CobaltUpload> {
+        &self.parts
+    }
+
+    pub fn complete(&self) -> &BTreeMap<Digest, Vec<u8>> {
+        &self.complete
+    }
+
+    pub fn next(&self) -> Option<Digest> {
+        self.next
+    }
+
+    pub fn deferred(&self) -> Option<Digest> {
+        self.deferred
+    }
+
+    pub fn active(&self) -> Option<&CobaltActiveState> {
+        self.active.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_next_for_sbk1_vector(next: Digest) -> Self {
+        Self {
+            next: Some(next),
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.named.is_none()
             && self.parts.is_empty()
@@ -867,6 +914,10 @@ impl CobaltState {
         if self.is_cobalt_running() {
             return Err(StartLedgerError::CobaltAlreadyRunning);
         }
+        // Cheap checks before verifying governance signatures.
+        if self.complete.contains_key(&batch.decision.digest) {
+            return Err(StartLedgerError::AlreadyCompleted);
+        }
         let expected_id = cobalt_name_batch_id(chain, &batch.decision);
         if batch.batch_id != expected_id {
             return Err(StartLedgerError::InvalidBatchId);
@@ -881,9 +932,6 @@ impl CobaltState {
             &batch.profile_approval,
             running_committee,
         )?;
-        if self.complete.contains_key(&batch.decision.digest) {
-            return Err(StartLedgerError::AlreadyCompleted);
-        }
         if let Some(old) = self.named.take() {
             self.parts.remove(&(old.payer, old.digest));
         }
@@ -911,6 +959,9 @@ impl CobaltState {
         if self.is_cobalt_running() {
             return Err(StartLedgerError::CobaltAlreadyRunning);
         }
+        // BLK-6 Expiry: enforce the 1,024-block expiry here even if the caller did
+        // not call `expire_upload_before_block(height)` separately.
+        self.expire_upload_before_block(height);
         part.validate_shape()?;
         let named = self
             .named
@@ -925,10 +976,13 @@ impl CobaltState {
         if self.complete.contains_key(&part.digest) {
             return Err(StartLedgerError::AlreadyCompleted);
         }
-        // Parts are accepted only in blocks strictly after naming.
-        // While maximum == 0, progress_height is the naming inclusion height.
+        // Parts are accepted only in blocks strictly after naming, and never at
+        // heights earlier than recorded progress.
         if named.maximum == 0 && height <= named.progress_height {
             return Err(StartLedgerError::PartInNamingBlock);
+        }
+        if height < named.progress_height {
+            return Err(StartLedgerError::InvalidTime);
         }
 
         let key = (named.payer, named.digest);
@@ -1036,20 +1090,12 @@ impl CobaltState {
         if self.is_cobalt_running() {
             return Err(StartLedgerError::CobaltAlreadyRunning);
         }
+        // Cheap checks (batch ID, target committee order, completed content presence & size)
+        // before verifying governance signatures.
         let expected_id = cobalt_start_batch_id(chain, batch.digest);
         if batch.batch_id != expected_id {
             return Err(StartLedgerError::InvalidBatchId);
         }
-        let unsigned = cobalt_start_unsigned_batch_json(batch.digest, batch.batch_id);
-        verify_governance_approval(
-            chain,
-            height,
-            current_nonce,
-            &unsigned,
-            hash_alg,
-            &batch.profile_approval,
-            running_committee,
-        )?;
         verify_running_committee_order(target_committee)?;
         let raw = self
             .complete
@@ -1061,6 +1107,16 @@ impl CobaltState {
         if tagged_sha3_384(START_CONTENT_TAG, raw) != batch.digest {
             return Err(StartLedgerError::ContentDigestMismatch);
         }
+        let unsigned = cobalt_start_unsigned_batch_json(batch.digest, batch.batch_id);
+        verify_governance_approval(
+            chain,
+            height,
+            current_nonce,
+            &unsigned,
+            hash_alg,
+            &batch.profile_approval,
+            running_committee,
+        )?;
         let content = StartContent::decode(raw, check_coin_key)
             .map_err(StartLedgerError::InvalidStartContent)?;
         if content.chain != *chain {
@@ -1147,6 +1203,13 @@ impl CobaltState {
         }
         let content = StartContent::decode_approved_unchecked(raw)
             .map_err(StartLedgerError::InvalidStartContent)?;
+        if content
+            .w_ms
+            .checked_add(content.d_ms)
+            .is_none_or(|sum| sum >= x_ms)
+        {
+            return Err(StartLedgerError::InvalidTime);
+        }
         let diff = x_ms
             .checked_sub(content.w_ms)
             .ok_or(StartLedgerError::InvalidTime)?;
@@ -1301,6 +1364,185 @@ impl CobaltState {
         StartBlock::from_approved(installation.x_ms, block_c_id, installation.content.clone())
     }
 
+    /// Rebuild a `StartBlock` after a restart past Block C from `cobalt.state.active`
+    /// (verified via state root) plus Block C's header time `block_c_x_ms` and `block_c_id`,
+    /// without repeating BLS subgroup checks or ML-DSA view signature verifications.
+    pub fn rebuild_start_block(
+        &self,
+        chain: &Chain,
+        block_c_x_ms: u64,
+        block_c_id: Digest,
+    ) -> Result<StartBlock, StartLedgerError> {
+        let active = self.active.as_ref().ok_or(StartLedgerError::NotActive)?;
+        if active
+            .w_ms
+            .checked_add(active.d_ms)
+            .is_none_or(|sum| sum >= block_c_x_ms)
+        {
+            return Err(StartLedgerError::InvalidTime);
+        }
+        let expected_first_time = floor_step(block_c_x_ms)
+            .checked_add(STEP)
+            .ok_or(StartLedgerError::InvalidTime)?;
+        if active.first_time != expected_first_time {
+            return Err(StartLedgerError::InvalidTime);
+        }
+        let initial_z = floor_step(block_c_x_ms - active.w_ms);
+        if active.z_ms < initial_z || !active.z_ms.is_multiple_of(STEP) {
+            return Err(StartLedgerError::InvalidTime);
+        }
+        if active.last_slot == 0 && active.predecessor.is_some_and(|pred| pred != block_c_id) {
+            return Err(StartLedgerError::Encoding(
+                "block_c_id does not match active predecessor".into(),
+            ));
+        }
+
+        let mut validators = Vec::with_capacity(active.validators.len());
+        for (&vid, v) in &active.validators {
+            let derived = ValidatorId::from_public_key(v.cobalt.as_ref())
+                .map_err(StartLedgerError::InvalidStartContent)?;
+            if derived != vid {
+                return Err(StartLedgerError::InvalidStartContent(Error::WrongSigner));
+            }
+            let first_view = SignedTrustView::decode_approved_unchecked(&v.view)
+                .map_err(StartLedgerError::InvalidStartContent)?;
+            validators.push(StartValidator {
+                cobalt_public_key: *v.cobalt,
+                public_key_for_blocks: *v.block,
+                bridge_public_key: v.bridge,
+                ledger_name: v.name.clone(),
+                first_view,
+            });
+        }
+
+        let mut coin_keys = Vec::with_capacity(active.coins.len());
+        for (pk, coin) in &active.coins {
+            let public_key = CoinKey::from_approved_bytes(*pk.as_bytes(), false)
+                .map_err(StartLedgerError::InvalidStartContent)?;
+            let mut subsets = Vec::with_capacity(coin.subsets.len());
+            for (&sd, sub) in &coin.subsets {
+                let subset = EssentialSubset::decode(&sub.body)
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                if subset.digest(chain) != sd {
+                    return Err(StartLedgerError::InvalidStartContent(Error::InvalidSubset));
+                }
+                let commitment = sub
+                    .points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &pt)| CoinKey::from_approved_bytes(pt, i != 0))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(StartLedgerError::InvalidStartContent)?;
+                subsets.push(StartCoinSubset { subset, commitment });
+            }
+            subsets.sort_by_key(|s| s.subset.digest(chain));
+            coin_keys.push(StartCoinKey {
+                dealer: coin.dealer,
+                public_key,
+                subsets,
+            });
+        }
+
+        let content = StartContent::from_approved_parts(
+            chain.clone(),
+            validators,
+            coin_keys,
+            active.w_ms,
+            active.d_ms,
+        )
+        .map_err(StartLedgerError::InvalidStartContent)?;
+        StartBlock::from_approved(block_c_x_ms, block_c_id, content)
+            .map_err(StartLedgerError::InvalidStartContent)
+    }
+
+    fn validate_loaded_invariants(&self) -> Result<(), StartLedgerError> {
+        if self.active.is_some() {
+            if self.named.is_some()
+                || !self.parts.is_empty()
+                || !self.complete.is_empty()
+                || self.next.is_some()
+                || self.deferred.is_some()
+            {
+                return Err(StartLedgerError::Encoding(
+                    "pre-Cobalt fields must be empty once active".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(d) = self.next {
+            if !self.complete.contains_key(&d) {
+                return Err(StartLedgerError::Encoding(
+                    "next digest missing from complete".into(),
+                ));
+            }
+        }
+        if let Some(d) = self.deferred {
+            if !self.complete.contains_key(&d) {
+                return Err(StartLedgerError::Encoding(
+                    "deferred digest missing from complete".into(),
+                ));
+            }
+        }
+        if self.parts.len() > 1 {
+            return Err(StartLedgerError::Encoding(
+                "at most one active upload may hold staged parts".into(),
+            ));
+        }
+        match (&self.named, self.parts.iter().next()) {
+            (None, Some(_)) => {
+                return Err(StartLedgerError::Encoding(
+                    "staged parts present without active naming".into(),
+                ));
+            }
+            (Some(n), Some(((payer, digest), upload))) => {
+                if self.complete.contains_key(&n.digest) {
+                    return Err(StartLedgerError::AlreadyCompleted);
+                }
+                if *payer != n.payer || *digest != n.digest {
+                    return Err(StartLedgerError::Encoding(
+                        "staged parts key does not match active naming".into(),
+                    ));
+                }
+                if upload.count < 2 || upload.count > MAX_START_PARTS {
+                    return Err(StartLedgerError::InvalidPartCount);
+                }
+                if upload.chunks.is_empty() || upload.chunks.len() >= usize::from(upload.count) {
+                    return Err(StartLedgerError::InvalidPartIndex);
+                }
+                if upload
+                    .chunks
+                    .iter()
+                    .any(|c| c.len() != START_PART_CHUNK_BYTES)
+                {
+                    return Err(StartLedgerError::InvalidChunkLength);
+                }
+                // Note: after a restart to a smaller declared `count`, BLK-6 retains the
+                // larger previous `maximum`, so `n.maximum` may legitimately be >= `upload.count`
+                // while always bounded by `MAX_START_PARTS` and >= `upload.chunks.len()`.
+                if n.maximum < upload.chunks.len() as u16
+                    || n.maximum > MAX_START_PARTS
+                    || upload.first_height > n.progress_height
+                {
+                    return Err(StartLedgerError::Encoding(
+                        "inconsistent naming progress for staged upload".into(),
+                    ));
+                }
+            }
+            (Some(n), None) => {
+                if self.complete.contains_key(&n.digest) {
+                    return Err(StartLedgerError::AlreadyCompleted);
+                }
+                if n.maximum != 0 {
+                    return Err(StartLedgerError::Encoding(
+                        "nonzero naming maximum without staged parts".into(),
+                    ));
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     /// Encode `cobalt.state` in BLK-4 canonical labelled JSON (full chunks & complete inline).
     /// Returns `None` when every field is absent or empty.
     pub fn to_labelled_json(&self) -> Option<Vec<u8>> {
@@ -1310,9 +1552,11 @@ impl CobaltState {
         Some(self.encode_json_internal(true).into_bytes())
     }
 
-    /// Decode `cobalt.state` from strict BLK-4 canonical labelled JSON.
+    /// Decode `cobalt.state` from strict BLK-4 canonical labelled JSON read back
+    /// from a state whose root the caller has verified.
     pub fn from_labelled_json(bytes: &[u8]) -> Result<Self, StartLedgerError> {
         let state = parse_cobalt_state_json(bytes)?;
+        state.validate_loaded_invariants()?;
         let expected = state
             .to_labelled_json()
             .ok_or_else(|| StartLedgerError::Encoding("empty labelled cobalt.state".into()))?;
@@ -1410,6 +1654,9 @@ impl CobaltState {
                 let idx_bytes = parse_fixed_hex_ascii::<2>(&suffix[160..164])?;
                 let idx = u16::from_be_bytes(idx_bytes);
                 let chunk = parse_json_hex_bytes(value)?;
+                if chunk.len() != START_PART_CHUNK_BYTES {
+                    return Err(StartLedgerError::InvalidChunkLength);
+                }
                 if staged_chunks
                     .entry((payer, digest))
                     .or_default()
@@ -1438,6 +1685,8 @@ impl CobaltState {
                 upload.chunks.push(chunk);
             }
         }
+
+        state.validate_loaded_invariants()?;
 
         // Enforce exact round-trip canonicality across all tag 67 SBK1 rows.
         if state.to_sbk1_rows() != *rows {

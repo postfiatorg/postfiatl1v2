@@ -40,6 +40,14 @@ impl StartBlock {
         id: Digest,
         content: StartContent,
     ) -> Result<Self, Error> {
+        StartContent::check_window_bounds(content.w_ms, content.d_ms)?;
+        if content
+            .w_ms
+            .checked_add(content.d_ms)
+            .is_none_or(|sum| sum >= x_ms)
+        {
+            return Err(Error::InvalidTime);
+        }
         let diff = x_ms.checked_sub(content.w_ms).ok_or(Error::InvalidTime)?;
         // W + D < X, so rounding X - W down gives Z + W <= X < Z + W + step.
         let z_ms = floor_step(diff);

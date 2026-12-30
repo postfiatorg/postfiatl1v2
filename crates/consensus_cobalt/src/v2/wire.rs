@@ -28,6 +28,14 @@ const MAX_MEMBERS: usize = 1_000;
 pub type PublicKey = [u8; ML_DSA_87_PUBLIC_KEY_BYTES];
 pub type BridgeKey = [u8; SLH_DSA_256S_PUBLIC_KEY_BYTES];
 
+pub fn validate_block_key(key: &[u8]) -> Result<(), Error> {
+    if key.len() != ML_DSA_87_PUBLIC_KEY_BYTES || key.iter().all(|&b| b == 0) {
+        return Err(Error::InvalidKey);
+    }
+    signature::validate_public_key(MlDsa87, key)?;
+    Ok(())
+}
+
 pub fn validate_bridge_key(key: &BridgeKey) -> Result<(), Error> {
     if *key == [0u8; SLH_DSA_256S_PUBLIC_KEY_BYTES] {
         return Err(Error::InvalidKey);
@@ -51,7 +59,7 @@ impl ValidatorKeys {
     }
 
     pub fn validate(&self) -> Result<(), Error> {
-        signature::validate_public_key(MlDsa87, self.block_key.as_ref())?;
+        validate_block_key(self.block_key.as_ref())?;
         validate_bridge_key(&self.bridge_key)
     }
 }
@@ -208,7 +216,7 @@ impl From<ValidatorId> for [u8; 32] {
 
 impl ValidatorId {
     pub fn from_public_key(key: &[u8]) -> Result<Self, Error> {
-        signature::validate_public_key(MlDsa87, key)?;
+        validate_block_key(key)?;
         Ok(Self(sha3_256_bytes(key)))
     }
 }
@@ -587,6 +595,19 @@ impl SignedTrustView {
             verified: true,
         })
     }
+
+    /// Structural decode of an already-approved start view from state without
+    /// repeating ML-DSA verification (COB-21 (5)). Keeps `verified = false` so
+    /// `StartContent::validate` will never treat it as freshly verified.
+    pub(super) fn decode_approved_unchecked(bytes: &[u8]) -> Result<Self, Error> {
+        let (payload, sig) = split_signature(bytes)?;
+        let view = TrustView::decode(payload)?;
+        Ok(Self {
+            view,
+            signature: sig.to_vec(),
+            verified: false,
+        })
+    }
 }
 
 fn split_signature(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
@@ -656,6 +677,26 @@ impl std::borrow::Borrow<[u8; 96]> for CoinKey {
 impl CoinKey {
     pub fn new(bytes: [u8; 96], check: CheckCoinKey<'_>) -> Result<Self, Error> {
         if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 || !check(&bytes) {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Structural check on G2 header bits for already-approved coin points
+    /// stored in `cobalt.state.active` without re-running BLS subgroup checks.
+    pub(super) fn from_approved_bytes(
+        bytes: [u8; 96],
+        allow_identity: bool,
+    ) -> Result<Self, Error> {
+        let is_identity = bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0);
+        if is_identity {
+            return if allow_identity {
+                Ok(Self(bytes))
+            } else {
+                Err(Error::InvalidKey)
+            };
+        }
+        if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 {
             return Err(Error::InvalidKey);
         }
         Ok(Self(bytes))
@@ -749,7 +790,7 @@ impl Amendment {
                     ),
                 };
                 if action != 3 {
-                    signature::validate_public_key(MlDsa87, block_key)?;
+                    validate_block_key(block_key)?;
                     validate_bridge_key(bridge_key)?;
                 }
                 out.extend_from_slice(&[1, action]);
@@ -801,7 +842,7 @@ impl Amendment {
                 let bridge_key: BridgeKey = r.array()?;
                 let action = match action {
                     1 | 2 => {
-                        signature::validate_public_key(MlDsa87, &block_key)?;
+                        validate_block_key(&block_key)?;
                         validate_bridge_key(&bridge_key)?;
                         if action == 1 {
                             ValidatorAction::Add {
@@ -921,7 +962,7 @@ impl StartContent {
         Ok(())
     }
 
-    fn check_window_bounds(w_ms: u64, d_ms: u64) -> Result<(), Error> {
+    pub(super) fn check_window_bounds(w_ms: u64, d_ms: u64) -> Result<(), Error> {
         use super::slots::CHECK_INTERVAL_MS;
         if [w_ms, d_ms]
             .iter()
@@ -1276,8 +1317,48 @@ impl StartContent {
         })
     }
 
+    /// Construct `StartContent` from already-approved parts stored in
+    /// `cobalt.state.active` (COB-21 (5)), checking structural invariants
+    /// without repeating BLS point checks or ML-DSA view verifications.
+    pub(super) fn from_approved_parts(
+        chain: Chain,
+        validators: Vec<StartValidator>,
+        coin_keys: Vec<StartCoinKey>,
+        w_ms: u64,
+        d_ms: u64,
+    ) -> Result<Self, Error> {
+        Self::check_window_bounds(w_ms, d_ms)?;
+        let content = Self {
+            chain,
+            validators,
+            coin_keys,
+            w_ms,
+            d_ms,
+        };
+        content.check_layout()?;
+        let ids = Self::check_validator_identities(&content.chain, &content.validators)?;
+        let mut required = Vec::with_capacity(content.coin_keys.len());
+        for k in &content.coin_keys {
+            if !ids.contains(&k.dealer) {
+                return Err(Error::InvalidGenesis);
+            }
+            let mut key_subsets = std::collections::BTreeSet::new();
+            for s in &k.subsets {
+                if s.subset.members.iter().any(|m| !ids.contains(m)) {
+                    return Err(Error::InvalidGenesis);
+                }
+                key_subsets.insert(s.subset.digest(&content.chain));
+            }
+            required.push(key_subsets);
+        }
+        Self::check_views_cover_coin_subsets(&content.chain, &content.validators, &ids, &required)?;
+        Ok(content)
+    }
+
     /// Structural decode of already-approved start content at Block C (COB-21 (5))
     /// without repeating BLS point checks or ML-DSA view signature verifications.
+    /// Keeps `first_view.verified = false` so `StartContent::validate` never
+    /// treats decoded bytes as freshly verified.
     pub(super) fn decode_approved_unchecked(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::bounded(bytes)?;
         let chain = Chain::read(&mut r)?;
@@ -1293,7 +1374,7 @@ impl StartContent {
                 first_view: SignedTrustView {
                     view: TrustView::read(&mut r)?,
                     signature: r.take(ML_DSA_87_SIGNATURE_BYTES)?.to_vec(),
-                    verified: true,
+                    verified: false,
                 },
             });
         }
@@ -1323,13 +1404,7 @@ impl StartContent {
         let w_ms = r.u64()?;
         let d_ms = r.u64()?;
         r.finish()?;
-        Ok(Self {
-            chain,
-            validators,
-            coin_keys,
-            w_ms,
-            d_ms,
-        })
+        Self::from_approved_parts(chain, validators, coin_keys, w_ms, d_ms)
     }
 
     /// Digest of a canonical start content. Validate locally constructed content first.
@@ -1757,7 +1832,7 @@ impl Message {
                 Ok(())
             }
             View(v) if v.view().chain != self.chain => Err(Error::WrongChain),
-            Key(pk) if self.slot == 0 => Ok(signature::validate_public_key(MlDsa87, pk.as_ref())?),
+            Key(pk) if self.slot == 0 => validate_block_key(pk.as_ref()),
             Portion { count, more, .. } if *more > 1 || (*count == 0 && *more == 1) => {
                 Err(Error::InvalidValueSet)
             }

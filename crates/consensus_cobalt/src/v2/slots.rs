@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use postfiat_crypto_provider::{signature, SignatureKeyPair, SignatureScheme::MlDsa87};
+use postfiat_crypto_provider::SignatureKeyPair;
 
 use super::binary::CoinDecision;
 pub use super::broadcast::Outbound;
@@ -192,7 +192,7 @@ impl SlotState {
                 } => {
                     self.validators.len() < 255
                         && !self.validators.contains_key(id)
-                        && signature::validate_public_key(MlDsa87, block_key.as_ref()).is_ok()
+                        && super::wire::validate_block_key(block_key.as_ref()).is_ok()
                         && super::wire::validate_bridge_key(bridge_key).is_ok()
                         && !self.validators.values().any(|existing| {
                             existing.block_key == *block_key || existing.bridge_key == *bridge_key
@@ -205,7 +205,7 @@ impl SlotState {
                     let Some(current) = self.validators.get(id) else {
                         return false;
                     };
-                    signature::validate_public_key(MlDsa87, block_key.as_ref()).is_ok()
+                    super::wire::validate_block_key(block_key.as_ref()).is_ok()
                         && super::wire::validate_bridge_key(bridge_key).is_ok()
                         && (current.block_key != *block_key || current.bridge_key != *bridge_key)
                         && !self.validators.iter().any(|(other_id, existing)| {
@@ -507,8 +507,20 @@ impl<'a> SlotsEngine<'a> {
         };
         // Copy only the times touched by a CHECK or ACCEPT. The history
         // may contain many more times than active slots.
+        let mut evaluated_open = self.lowest_unratified_slot();
         let mut out = change(&mut next, &self.checks)?;
-        next.drive_coins(&mut out)?;
+        loop {
+            if next.lowest_unratified_slot() > evaluated_open {
+                next.evaluate_window_checks(&mut evaluated_open, &self.checks, &mut out)?;
+            }
+            let before_coins = next.lowest_unratified_slot();
+            next.drive_coins(&mut out)?;
+            if next.lowest_unratified_slot() == before_coins
+                && next.lowest_unratified_slot() <= evaluated_open
+            {
+                break;
+            }
+        }
         if let Some(snapshot) = self.update_speculation(&next) {
             // Rebuild without invalidated or excess mail before committing any
             // part of this transition, including its secondary indexes.
@@ -1497,6 +1509,75 @@ impl<'a> SlotsEngine<'a> {
                 },
                 out,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Re-evaluate previously stored CHECK pairs that entered the active
+    /// `open + MAX_FUTURE_SLOTS` window when `open` advanced, keeping live
+    /// execution identical to `recover`.
+    fn evaluate_window_checks(
+        &mut self,
+        evaluated_open: &mut u64,
+        hist_checks: &BTreeMap<u64, Checks>,
+        out: &mut Vec<Outbound>,
+    ) -> Result<(), Error> {
+        let owner = self.owner();
+        while self.lowest_unratified_slot() > *evaluated_open {
+            let target_open = self.lowest_unratified_slot();
+            let start_slot = evaluated_open
+                .saturating_add(MAX_FUTURE_SLOTS)
+                .saturating_add(1);
+            let end_slot = target_open.saturating_add(MAX_FUTURE_SLOTS);
+            *evaluated_open = target_open;
+            if start_slot > end_slot {
+                continue;
+            }
+            let mut touched_times = BTreeSet::new();
+            let mut stamps = BTreeSet::new();
+            let mut mentions = BTreeSet::new();
+            let collect = |source: &BTreeMap<u64, Checks>,
+                           touched_times: &mut BTreeSet<u64>,
+                           stamps: &mut BTreeSet<(u64, Value)>,
+                           mentions: &mut BTreeSet<(Pair, ValidatorId)>| {
+                for (&time, checks) in source {
+                    for (&sender, pairs) in checks {
+                        let from = pairs.partition_point(|&(slot, _)| slot < start_slot);
+                        for &(slot, amendment_digest) in &pairs[from..] {
+                            if slot > end_slot {
+                                break;
+                            }
+                            touched_times.insert(time);
+                            stamps.insert((
+                                slot,
+                                Value {
+                                    amendment_digest,
+                                    time,
+                                },
+                            ));
+                            if sender != owner {
+                                mentions.insert(((slot, amendment_digest), sender));
+                            }
+                        }
+                    }
+                }
+            };
+            collect(hist_checks, &mut touched_times, &mut stamps, &mut mentions);
+            collect(&self.checks, &mut touched_times, &mut stamps, &mut mentions);
+            for time in touched_times {
+                if let Some(hist) = hist_checks.get(&time) {
+                    let entry = self.checks.entry(time).or_default();
+                    for (&sender, pairs) in hist {
+                        entry.entry(sender).or_insert_with(|| pairs.clone());
+                    }
+                }
+            }
+            for (pair, sender) in mentions {
+                self.mention(pair, sender);
+            }
+            for (slot, v) in stamps {
+                self.evaluate_stamp(slot, v, out)?;
+            }
         }
         Ok(())
     }
@@ -2537,6 +2618,9 @@ impl<'a> SlotsEngine<'a> {
         engine.advance_prefix(&mut out)?;
         engine.validate_own_checks(&stored.pending)?;
         for (k, v) in store.stamps {
+            if engine.too_far_ahead(k) {
+                continue;
+            }
             engine.evaluate_stamp(k, v, &mut out)?;
         }
         for (index, msg) in coins {

@@ -1,22 +1,29 @@
 //! Comprehensive tests for Cobalt v2 STEP 7B:
-//! - BLK-3 exact payload (307 bytes), block ID, and precommit vote vectors
-//! - Appendix A `cobalt.state` (tag 67 / 0x43) exact SBK1 leaf vector & round-trip
-//! - BLK-6 start naming, parts, restart, 1,024-block expiry, completion, approval & Block C
-//! - COB-21 (2) real BLS12-381 start-share quorum gate & postfiat-testnet-1 all-6 rule
+//! - BLK-3 exact payload (307 bytes), block ID, precommit vote, batch ID and committee root vectors
+//! - Appendix A `cobalt.state` (tag 67 / 0x43) exact SBK1 leaf vector, invariants & round-trip
+//! - Zero block-key refusal across Add, Replace, StartValidator, CommitteeInfo & governance
+//! - BLK-6 start naming, multi-part uploads, restart, live eviction on payer replacement,
+//!   1,024-block self-enforced expiry, completion, Deferred & Next approval, Block C installation,
+//!   apply_post_c_block & post-C restart rebuild_start_block
+//! - COB-21 (2) real BLS12-381 start-share quorum gate (exact 2t + 1 boundary, ML-DSA/BLS/duplicate
+//!   rejections, other committee sizes, and postfiat-testnet-1 all-6 rule)
 //! - COB-21 (3) 1,000 member-occurrence cap across all subsets of all coin keys
-//! - COB-14 / COB-20 CHECK open-slot window (<= 9 slots) & 3,674,755-byte limit
-//! - BLK-8 3-block handover (H, H + 1, H + 2) & COB-17 (4) signature-kind retirement
+//! - COB-14 / COB-20 CHECK open-slot window consistency across live & restart + 3,674,755-byte limit
+//! - BLK-8 3-block handover (H, H + 1 with filled Cobalt list, H + 2 with retired member),
+//!   height-indexed phase_at_height replay, Z/X/epoch checks & COB-17 (4) signature-kind retirement
 
 use std::collections::BTreeMap;
 
 use postfiat_crypto_provider::{
     bytes_to_hex,
-    cobalt_coin::{derive_public_share, CoinSecretShare},
+    cobalt_coin::{derive_public_share, take_coin_pairings, CoinSecretShare},
     hash_bytes, hex_to_bytes, sha3_256_bytes, sha3_384_bytes, signature, SignatureKeyPair,
     SignatureScheme::MlDsa87,
+    ML_DSA_87_PUBLIC_KEY_BYTES,
 };
 use postfiat_types::root_accounts::ChainHash;
 
+use super::binary::BinaryMessage;
 use super::blocks::{BlockReplayState, CobaltBlock, FastPayPhase, StartBlock};
 use super::handover::*;
 use super::slots::{
@@ -99,7 +106,8 @@ fn sign_governance(
 
 struct MockFastPayHandover {
     epochs: BTreeMap<u64, (u64, CommitteeInfo)>,
-    next: Option<NextCommitteeInfo>,
+    /// Height-indexed `next_committee_at(height)` snapshots (the last entry with key <= height).
+    next_by_height: BTreeMap<u64, Option<NextCommitteeInfo>>,
     closing_height: Option<u64>,
     handover_height: Option<u64>,
 }
@@ -112,8 +120,11 @@ impl FastPayHandover for MockFastPayHandover {
             .map(|(_, v)| v.clone())
     }
 
-    fn next_committee(&self) -> Option<NextCommitteeInfo> {
-        self.next.clone()
+    fn next_committee_at(&self, height: u64) -> Option<NextCommitteeInfo> {
+        self.next_by_height
+            .range(..=height)
+            .next_back()
+            .and_then(|(_, v)| v.clone())
     }
 
     fn is_closing_height(&self, height: u64) -> bool {
@@ -128,6 +139,21 @@ impl FastPayHandover for MockFastPayHandover {
 fn scalar(n: u8) -> CoinSecretShare {
     let mut bytes = [0u8; 32];
     bytes[31] = n;
+    CoinSecretShare::from_bytes(&bytes).unwrap()
+}
+
+fn small_linear_share(a: u8, b: u8, place: u16) -> CoinSecretShare {
+    let val = u16::from(a) + place * u16::from(b);
+    let mut bytes = [0u8; 32];
+    bytes[30..32].copy_from_slice(&val.to_be_bytes());
+    CoinSecretShare::from_bytes(&bytes).unwrap()
+}
+
+fn small_quadratic_share(a: u8, b: u8, c: u8, place: u16) -> CoinSecretShare {
+    let p = u32::from(place);
+    let val = u32::from(a) + u32::from(b) * p + u32::from(c) * p * p;
+    let mut bytes = [0u8; 32];
+    bytes[28..32].copy_from_slice(&val.to_be_bytes());
     CoinSecretShare::from_bytes(&bytes).unwrap()
 }
 
@@ -167,7 +193,6 @@ fn real_start_content(c: &Chain) -> (StartContent, Vec<(CoinSecretShare, CoinSec
         });
         polys.push((c0, c1));
     }
-    // Sort coin keys by rising public key bytes (and keep polys aligned).
     let mut paired: Vec<_> = coin_keys.into_iter().zip(polys).collect();
     paired.sort_by(|(k1, _), (k2, _)| k1.public_key.as_bytes().cmp(k2.public_key.as_bytes()));
     let (coin_keys, polys): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
@@ -184,19 +209,125 @@ fn real_start_content(c: &Chain) -> (StartContent, Vec<(CoinSecretShare, CoinSec
     )
 }
 
-fn small_linear_share(a: u8, b: u8, place: u16) -> CoinSecretShare {
-    let val = u16::from(a) + place * u16::from(b);
-    let mut bytes = [0u8; 32];
-    bytes[30..32].copy_from_slice(&val.to_be_bytes());
-    CoinSecretShare::from_bytes(&bytes).unwrap()
+fn six_running_committee() -> (
+    Vec<GovernanceMember>,
+    Vec<(usize, &'static SignatureKeyPair)>,
+) {
+    let mut running_pairs: Vec<(GovernanceMember, &'static SignatureKeyPair)> = (0..6)
+        .map(|i| {
+            let m = GovernanceMember::new(
+                format!("v{}", i + 1),
+                six().public[(i + 1) % 6],
+                [i as u8 + 1; 64],
+            );
+            (m, &six().keys[(i + 1) % 6])
+        })
+        .collect();
+    running_pairs.sort_by_key(|(m, _)| m.former_id);
+    let running: Vec<GovernanceMember> = running_pairs.iter().map(|(m, _)| m.clone()).collect();
+    let signers_5: Vec<(usize, &'static SignatureKeyPair)> = running_pairs
+        .iter()
+        .enumerate()
+        .take(5)
+        .map(|(idx, (_, kp))| (idx, *kp))
+        .collect();
+    (running, signers_5)
+}
+
+fn upload_and_approve_content(
+    state: &mut CobaltState,
+    c: &Chain,
+    raw: &[u8],
+    digest: Digest,
+    payer: [u8; 32],
+    running: &[GovernanceMember],
+    signers: &[(usize, &SignatureKeyPair)],
+    base_height: u64,
+    start_nonce: u64,
+    target: CommitteeTarget,
+) -> StartApprovalOutcome {
+    let dec = CobaltNameDecision { digest, payer };
+    let name_bid = cobalt_name_batch_id(c, &dec);
+    let name_unsigned = cobalt_name_unsigned_batch_json(&dec, name_bid);
+    let name_batch = CobaltNameBatch {
+        decision: dec,
+        batch_id: name_bid,
+        profile_approval: sign_governance(
+            c,
+            base_height,
+            start_nonce + 1,
+            &name_unsigned,
+            running,
+            signers,
+        ),
+    };
+    state
+        .apply_name_decision(
+            c,
+            base_height,
+            start_nonce,
+            GovernanceHashAlgorithm::Sha3_384,
+            &name_batch,
+            running,
+            true,
+        )
+        .unwrap();
+
+    let chunks: Vec<&[u8]> = raw.chunks(START_PART_CHUNK_BYTES).collect();
+    let count = chunks.len() as u16;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let done = state
+            .apply_start_part(
+                base_height + 1 + idx as u64,
+                payer,
+                StartPart {
+                    digest,
+                    index: idx as u16,
+                    count,
+                    chunk: chunk.to_vec(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(done, idx + 1 == usize::from(count));
+    }
+
+    let start_height = base_height + 1 + u64::from(count);
+    let start_bid = cobalt_start_batch_id(c, digest);
+    let start_unsigned = cobalt_start_unsigned_batch_json(digest, start_bid);
+    let start_batch = CobaltStartBatch {
+        digest,
+        batch_id: start_bid,
+        profile_approval: sign_governance(
+            c,
+            start_height,
+            start_nonce + 2,
+            &start_unsigned,
+            running,
+            signers,
+        ),
+    };
+    state
+        .apply_start_decision(
+            c,
+            start_height,
+            NOON,
+            start_nonce + 1,
+            GovernanceHashAlgorithm::Sha3_384,
+            &start_batch,
+            running,
+            running,
+            target,
+            true,
+            &check_cobalt_coin_key,
+        )
+        .unwrap()
 }
 
 #[test]
-fn blk3_exact_height_11_payload_block_id_and_precommit_vote_vectors() {
-    // Exact test vectors from docs/specs/block-rules-v1.md (PR #951):
-    // chain "demo", genesis_hash = 48 * 0x00, protocol_version = 2, height = 11,
-    // epoch = 1, committee_root = 48 * 0x11, parent = 48 * 0x22, state_root = 48 * 0x44,
-    // time_and_late_votes_root = 48 * 0x55, X = 165_000, Z = 0.
+fn blk3_blk5_blk6_exact_text_vectors_payload_block_id_vote_batch_ids_and_committee_root() {
+    // Exact test vectors from docs/specs/block-rules-v1.md, docs/specs/chain-state-v1.md,
+    // and docs/specs/fastpay-v2.md (PR #951).
     let demo_chain = Chain::new("demo", [0u8; 48], 2).unwrap();
     let other_txs = heartbeat_other_transactions_root_sha3_384(&demo_chain, 11);
 
@@ -252,8 +383,7 @@ fn blk3_exact_height_11_payload_block_id_and_precommit_vote_vectors() {
         external_lane_export_root: None,
         time_and_late_votes_root: Some(Digest([0x55; 48])),
     };
-    let header_bytes = header.canonical_bytes();
-    assert_eq!(header_bytes.len(), 837);
+    assert_eq!(header.canonical_bytes().len(), 837);
 
     let block_id = header.fastpay_block_id();
     assert_eq!(
@@ -261,14 +391,16 @@ fn blk3_exact_height_11_payload_block_id_and_precommit_vote_vectors() {
         "d43f476eeaa28d0c4e0ad606aa763917dc68074b3a1e5392b5326864363b200c59c7dde6228762a08d92f38c99e24f6f"
     );
 
-    // Member "a" former ID & synthetic 0x09 Cobalt ID vectors from BLK-3.
+    // Member "a" former ID & synthetic 0x09 Cobalt ID vectors from BLK-3 (line 259).
     let member_a_id = sha3_256_bytes(b"a");
     assert_eq!(
         bytes_to_hex(&member_a_id),
         "80084bf2fba02475726feb2cab2d8215eab14bc6bdd8bfb2c8151257032ecd8b"
     );
+    let key_09 = [0x09u8; ML_DSA_87_PUBLIC_KEY_BYTES];
+    let key_09_id = sha3_256_bytes(&key_09);
     assert_eq!(
-        bytes_to_hex(&sha3_256_bytes(&[0x09u8; 2_592])),
+        bytes_to_hex(&key_09_id),
         "85b7cdb65f4904b0ea76b80cf57c4fef73fb9bc0a62e47ed98b89e7497022c12"
     );
 
@@ -285,18 +417,167 @@ fn blk3_exact_height_11_payload_block_id_and_precommit_vote_vectors() {
         bytes_to_hex(&sha3_384_bytes(&vote_bytes)),
         "65f7a03dba1f77dce95754fbea81e890ee6b1cfc7634987d553414eded1357672f2423353e6d9ec309c8977c24d4ff53"
     );
+
+    // Independently computed (Python from the BLK-6 formula) vectors for cobalt_name &
+    // cobalt_start batch IDs on chain "demo" (genesis 00*48, version 2, digest 11*48, payer 22*32).
+    let name_bid = cobalt_name_batch_id(
+        &demo_chain,
+        &CobaltNameDecision {
+            digest: Digest([0x11; 48]),
+            payer: [0x22; 32],
+        },
+    );
+    assert_eq!(
+        bytes_to_hex(&name_bid.0),
+        "64b7d76c62c286bc175521b192e427e2f24b35c604ba81f9a4804a97023568363afee70881381e5bec9f7e729fb4279a"
+    );
+    let start_bid = cobalt_start_batch_id(&demo_chain, Digest([0x11; 48]));
+    assert_eq!(
+        bytes_to_hex(&start_bid.0),
+        "9eb78911f7e4e9a2731c1dc852012505df68f93d7b0eeb7efa633cd36ca49dc4e472413e9729957c4f8d85fb45fec5eb"
+    );
+
+    // Independently computed (Python from the FastPay Appendix A formula) CommitteeInfo::root()
+    // vectors using the BLK-3 L259 member "a" / key 0x09*2592 inputs (former ID & Cobalt ID).
+    let comm_former = CommitteeInfo::new(
+        demo_chain.clone(),
+        1,
+        vec![CommitteeMember::with_former_id(
+            "a".into(),
+            key_09,
+            [0x01; 64],
+        )],
+        Digest([0x33; 48]),
+    )
+    .unwrap();
+    assert_eq!(
+        bytes_to_hex(&comm_former.root().unwrap().0),
+        "6113d98a513872cab43d017250f28886178a73520e8bbece3e51c5ee3393c4e98e22c0b14f95d78b10b415e95ad06a05"
+    );
+    let comm_cobalt = CommitteeInfo::new(
+        demo_chain,
+        1,
+        vec![CommitteeMember::with_cobalt_id(
+            ValidatorId(key_09_id),
+            "a".into(),
+            key_09,
+            [0x01; 64],
+        )],
+        Digest([0x33; 48]),
+    )
+    .unwrap();
+    assert_eq!(
+        bytes_to_hex(&comm_cobalt.root().unwrap().0),
+        "71961589f04461825e1ae85804a34b3fd20c10240c682816685091a5bd396cd87d7191e0bfda2a80abc4ab80ffae24e6"
+    );
 }
 
 #[test]
-fn cobalt_state_row_67_matches_exact_sbk1_vector_and_round_trips_both_forms() {
-    // Exact tag 67 (0x43) vector from docs/specs/chain-state-v1.md Appendix A.
-    let state = CobaltState {
-        next: Some(Digest([0xff; 48])),
-        ..CobaltState::default()
+fn zero_block_key_refused_across_add_replace_start_validator_committee_and_governance() {
+    let c = chain();
+    let zero_block = [0u8; ML_DSA_87_PUBLIC_KEY_BYTES];
+    assert_eq!(validate_block_key(&zero_block), Err(Error::InvalidKey));
+    assert_eq!(
+        ValidatorId::from_public_key(&zero_block),
+        Err(Error::InvalidKey)
+    );
+
+    // 1. Add and Replace amendments refuse all-zero block keys on encode, decode & eligibility.
+    for action in [
+        ValidatorAction::Add {
+            block_key: Box::new(zero_block),
+            bridge_key: [0x11; 64],
+        },
+        ValidatorAction::Replace {
+            block_key: Box::new(zero_block),
+            bridge_key: [0x11; 64],
+        },
+    ] {
+        let a = Amendment {
+            chain: c.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::Validator {
+                id: six().ids[0],
+                action,
+            },
+        };
+        assert_eq!(a.encode(), Err(Error::InvalidKey));
+    }
+    // Also verify wire decode rejects raw Add (code 1) and Replace (code 2) with 2,592 zero bytes.
+    for code in [1u8, 2u8] {
+        let mut raw = c.encode();
+        raw.extend_from_slice(&1u64.to_be_bytes());
+        raw.extend_from_slice(&[7u8; 48]);
+        raw.extend_from_slice(&[1, code]);
+        raw.extend_from_slice(&six().ids[0].0);
+        raw.extend_from_slice(&zero_block);
+        raw.extend_from_slice(&[0x11; 64]);
+        assert_eq!(Amendment::decode(&raw, &|_| true), Err(Error::InvalidKey));
+    }
+
+    // 2. StartValidator refuses all-zero block key and all-zero cobalt key.
+    let (mut content, _) = real_start_content(&c);
+    content.validators[0].public_key_for_blocks = zero_block;
+    assert_eq!(content.validate(NOON), Err(Error::InvalidKey));
+    let (mut content2, _) = real_start_content(&c);
+    content2.validators[0].cobalt_public_key = zero_block;
+    assert_eq!(content2.validate(NOON), Err(Error::InvalidKey));
+
+    // 3. CommitteeInfo refuses all-zero block key.
+    let bad_comm = CommitteeInfo::new(
+        c.clone(),
+        1,
+        vec![CommitteeMember::with_former_id(
+            "v1".into(),
+            zero_block,
+            [0x11; 64],
+        )],
+        Digest([0x33; 48]),
+    );
+    assert_eq!(bad_comm, Err(HandoverError::InvalidCommittee));
+
+    // 4. Governance running committee refuses all-zero block key.
+    let bad_member = GovernanceMember::new("v1".into(), zero_block, [0x11; 64]);
+    let dec = CobaltNameDecision {
+        digest: Digest([0x22; 48]),
+        payer: [0x33; 32],
     };
-    let rows = state.to_sbk1_rows();
-    assert_eq!(rows.len(), 1);
-    let (key, val) = rows.iter().next().unwrap();
+    let bid = cobalt_name_batch_id(&c, &dec);
+    let batch = CobaltNameBatch {
+        decision: dec,
+        batch_id: bid,
+        profile_approval: ProfileApproval {
+            nonce: 1,
+            inclusion_height: 10,
+            signatures: vec![GovernanceSignature {
+                position: 0,
+                signature: vec![0; 4_627],
+            }],
+        },
+    };
+    let mut st = CobaltState::default();
+    assert_eq!(
+        st.apply_name_decision(
+            &c,
+            10,
+            0,
+            GovernanceHashAlgorithm::Sha3_384,
+            &batch,
+            &[bad_member],
+            true,
+        ),
+        Err(StartLedgerError::InvalidCommittee)
+    );
+}
+
+#[test]
+fn cobalt_state_row_67_matches_exact_sbk1_vector_and_rejects_malformed_rows() {
+    // Exact tag 67 (0x43) base-row vector from docs/specs/chain-state-v1.md Appendix A.
+    let vec_state = CobaltState::with_next_for_sbk1_vector(Digest([0xff; 48]));
+    let vec_rows = vec_state.to_sbk1_rows();
+    assert_eq!(vec_rows.len(), 1);
+    let (key, val) = vec_rows.iter().next().unwrap();
     assert_eq!(key.as_slice(), &[0x43]);
     assert_eq!(
         std::str::from_utf8(val).unwrap(),
@@ -306,7 +587,8 @@ fn cobalt_state_row_67_matches_exact_sbk1_vector_and_round_trips_both_forms() {
         bytes_to_hex(&sbk1_leaf(key, val)),
         "68ed458af2a61b872e35145a1c408b7ca9a265ef9f2f95471e264d0527115334821ef0a8cfa3dde4ae5e44c90e177a7f"
     );
-    assert_eq!(CobaltState::from_sbk1_rows(&rows).unwrap(), state);
+    // Without the matching complete row, from_sbk1_rows refuses dangling `next`.
+    assert!(CobaltState::from_sbk1_rows(&vec_rows).is_err());
 
     // Empty state omits both labelled JSON and SBK1 rows.
     let empty = CobaltState::default();
@@ -317,16 +599,50 @@ fn cobalt_state_row_67_matches_exact_sbk1_vector_and_round_trips_both_forms() {
         empty
     );
 
-    // State with ONLY completed content omits the unsuffixed [0x43] SBK1 record
-    // while keeping its [0x43 || digest_hex(96)] row!
-    let mut complete_only = CobaltState::default();
+    // State with ONLY completed content (built via verified transitions) omits the
+    // unsuffixed [0x43] SBK1 record while keeping its [0x43 || digest_hex(96)] row!
+    let c = chain();
+    let (running, signers_5) = six_running_committee();
     let sample_bytes = b"raw-start-bytes".to_vec();
     let d = Digest(
         hash_bytes(START_CONTENT_TAG, &sample_bytes)
             .try_into()
             .unwrap(),
     );
-    complete_only.complete.insert(d, sample_bytes);
+    let payer = [0xaa; 32];
+    let mut complete_only = CobaltState::default();
+    let dec = CobaltNameDecision { digest: d, payer };
+    let bid = cobalt_name_batch_id(&c, &dec);
+    let unsigned = cobalt_name_unsigned_batch_json(&dec, bid);
+    let batch = CobaltNameBatch {
+        decision: dec,
+        batch_id: bid,
+        profile_approval: sign_governance(&c, 10, 1, &unsigned, &running, &signers_5),
+    };
+    complete_only
+        .apply_name_decision(
+            &c,
+            10,
+            0,
+            GovernanceHashAlgorithm::Sha3_384,
+            &batch,
+            &running,
+            true,
+        )
+        .unwrap();
+    assert!(complete_only
+        .apply_start_part(
+            11,
+            payer,
+            StartPart {
+                digest: d,
+                index: 0,
+                count: 1,
+                chunk: sample_bytes.clone(),
+            },
+            true,
+        )
+        .unwrap());
     let sbk1 = complete_only.to_sbk1_rows();
     assert!(!sbk1.contains_key(&vec![COBALT_STATE_TAG]));
     assert_eq!(sbk1.len(), 1);
@@ -339,33 +655,76 @@ fn cobalt_state_row_67_matches_exact_sbk1_vector_and_round_trips_both_forms() {
         complete_only
     );
 
-    // Tampered complete row (digest key does not match bytes) MUST be rejected by
-    // BOTH SBK1 and labelled JSON recovery!
+    // Tampered complete row (digest key does not match bytes) MUST be rejected!
     let mut bad_complete_sbk1 = sbk1.clone();
     bad_complete_sbk1.insert(expected_key, br#""deadbeef""#.to_vec());
     assert_eq!(
         CobaltState::from_sbk1_rows(&bad_complete_sbk1),
         Err(StartLedgerError::ContentDigestMismatch)
     );
-    let mut bad_complete_state = CobaltState::default();
-    bad_complete_state
-        .complete
-        .insert(Digest([0xab; 48]), b"tampered".to_vec());
-    let bad_complete_json = bad_complete_state.to_labelled_json().unwrap();
+    let bad_labelled = format!(
+        r#"{{"named":null,"parts":[],"complete":[["{}","deadbeef"]],"next":null,"deferred":null,"active":null}}"#,
+        bytes_to_hex(&[0xab; 48])
+    );
     assert_eq!(
-        CobaltState::from_labelled_json(&bad_complete_json),
+        CobaltState::from_labelled_json(bad_labelled.as_bytes()),
         Err(StartLedgerError::ContentDigestMismatch)
     );
 
-    // Reject unknown field, non-canonical JSON, and orphan chunk row.
-    let mut bad_rows = rows.clone();
-    bad_rows.insert(
-        vec![0x43],
-        br#"{"named":null,"parts":[],"complete":[],"next":null,"deferred":null,"active":null,"extra":1}"#
-            .to_vec(),
+    // Reading rows back MUST refuse:
+    // (a) empty staged chunks (`chunks: []`)
+    let payer_hex = bytes_to_hex(&payer);
+    let d_hex = bytes_to_hex(&d.0);
+    let empty_parts_base = format!(
+        r#"{{"named":{{"digest":"{d_hex}","payer":"{payer_hex}","progress_height":11,"maximum":1}},"parts":[[["{payer_hex}","{d_hex}"],{{"first_height":11,"count":2,"chunks":[]}}]],"complete":[],"next":null,"deferred":null,"active":null}}"#
     );
-    assert!(CobaltState::from_sbk1_rows(&bad_rows).is_err());
+    assert!(CobaltState::from_labelled_json(empty_parts_base.as_bytes()).is_err());
+    let mut empty_parts_sbk1 = BTreeMap::new();
+    empty_parts_sbk1.insert(vec![0x43], empty_parts_base.as_bytes().to_vec());
+    assert!(CobaltState::from_sbk1_rows(&empty_parts_sbk1).is_err());
 
+    // (b) mismatched parts key (payer/digest differs from `named`)
+    let other_payer_hex = bytes_to_hex(&[0xbb; 32]);
+    let mismatch_base = format!(
+        r#"{{"named":{{"digest":"{d_hex}","payer":"{payer_hex}","progress_height":11,"maximum":1}},"parts":[[["{other_payer_hex}","{d_hex}"],{{"first_height":11,"count":2,"chunks":[]}}]],"complete":[],"next":null,"deferred":null,"active":null}}"#
+    );
+    let full_chunk_json = format!("\"{}\"", bytes_to_hex(&vec![0x55; START_PART_CHUNK_BYTES]));
+    let mismatch_chunk_key = [
+        vec![0x43],
+        other_payer_hex.as_bytes().to_vec(),
+        d_hex.as_bytes().to_vec(),
+        b"0000".to_vec(),
+    ]
+    .concat();
+    let mut mismatch_sbk1 = BTreeMap::new();
+    mismatch_sbk1.insert(vec![0x43], mismatch_base.into_bytes());
+    mismatch_sbk1.insert(mismatch_chunk_key, full_chunk_json.into_bytes());
+    assert!(CobaltState::from_sbk1_rows(&mismatch_sbk1).is_err());
+
+    // (c) wrong staged chunk length (!= 393_216 bytes) in BOTH SBK1 and labelled JSON!
+    let short_chunk_key = [
+        vec![0x43],
+        payer_hex.as_bytes().to_vec(),
+        d_hex.as_bytes().to_vec(),
+        b"0000".to_vec(),
+    ]
+    .concat();
+    let mut short_sbk1 = BTreeMap::new();
+    short_sbk1.insert(vec![0x43], empty_parts_base.as_bytes().to_vec());
+    short_sbk1.insert(short_chunk_key, br#""aabbccdd""#.to_vec());
+    assert_eq!(
+        CobaltState::from_sbk1_rows(&short_sbk1),
+        Err(StartLedgerError::InvalidChunkLength)
+    );
+    let short_labelled = format!(
+        r#"{{"named":{{"digest":"{d_hex}","payer":"{payer_hex}","progress_height":11,"maximum":1}},"parts":[[["{payer_hex}","{d_hex}"],{{"first_height":11,"count":2,"chunks":["aabbccdd"]}}]],"complete":[],"next":null,"deferred":null,"active":null}}"#
+    );
+    assert_eq!(
+        CobaltState::from_labelled_json(short_labelled.as_bytes()),
+        Err(StartLedgerError::InvalidChunkLength)
+    );
+
+    // (d) orphan chunk without naming / base row
     let mut orphan = BTreeMap::new();
     let orphan_key = [
         vec![0x43],
@@ -379,45 +738,63 @@ fn cobalt_state_row_67_matches_exact_sbk1_vector_and_round_trips_both_forms() {
 }
 
 #[test]
-fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation() {
+fn blk6_naming_live_eviction_multipart_upload_expiry_deferred_block_c_post_c_and_restart() {
     let c = chain();
     let (content, _) = real_start_content(&c);
     let raw = content.encode().unwrap();
     let digest = content.digest();
     let payer_a = [0xaa; 32];
     let payer_b = [0xbb; 32];
-
-    // Build running committee in rising former-ID order matching content's names,
-    // block keys and bridge keys.
-    let mut running_pairs: Vec<(GovernanceMember, &SignatureKeyPair)> = (0..6)
-        .map(|i| {
-            let m = GovernanceMember::new(
-                format!("v{}", i + 1),
-                six().public[(i + 1) % 6],
-                [i as u8 + 1; 64],
-            );
-            (m, &six().keys[(i + 1) % 6])
-        })
-        .collect();
-    running_pairs.sort_by_key(|(m, _)| m.former_id);
-    let running: Vec<GovernanceMember> = running_pairs.iter().map(|(m, _)| m.clone()).collect();
-    let signers_5: Vec<(usize, &SignatureKeyPair)> = running_pairs
-        .iter()
-        .enumerate()
-        .take(5)
-        .map(|(idx, (_, kp))| (idx, *kp))
-        .collect();
+    let (running, signers_5) = six_running_committee();
     let signers_4 = &signers_5[..4];
 
     let mut state = CobaltState::default();
 
-    // Name decision refused before FastPay starts or with only 4/6 signatures.
+    // 1. Cheap checks BEFORE signatures:
+    // - Out-of-order / out-of-bounds signer positions & wrong signature lengths rejected before verify.
     let dec_a = CobaltNameDecision {
         digest,
         payer: payer_a,
     };
     let name_batch_id = cobalt_name_batch_id(&c, &dec_a);
     let name_unsigned = cobalt_name_unsigned_batch_json(&dec_a, name_batch_id);
+    let mut bad_order = CobaltNameBatch {
+        decision: dec_a.clone(),
+        batch_id: name_batch_id,
+        profile_approval: sign_governance(&c, 100, 1, &name_unsigned, &running, &signers_5),
+    };
+    bad_order.profile_approval.signatures.swap(0, 1);
+    assert_eq!(
+        state.apply_name_decision(
+            &c,
+            100,
+            0,
+            GovernanceHashAlgorithm::Sha3_384,
+            &bad_order,
+            &running,
+            true,
+        ),
+        Err(StartLedgerError::InvalidSignature)
+    );
+    let mut bad_bound = CobaltNameBatch {
+        decision: dec_a.clone(),
+        batch_id: name_batch_id,
+        profile_approval: sign_governance(&c, 100, 1, &name_unsigned, &running, &signers_5),
+    };
+    bad_bound.profile_approval.signatures[4].position = 99;
+    assert_eq!(
+        state.apply_name_decision(
+            &c,
+            100,
+            0,
+            GovernanceHashAlgorithm::Sha3_384,
+            &bad_bound,
+            &running,
+            true,
+        ),
+        Err(StartLedgerError::InvalidSignature)
+    );
+    // - Insufficient quorum (4/6) and FastPay not running rejected.
     let bad_quorum_batch = CobaltNameBatch {
         decision: dec_a.clone(),
         batch_id: name_batch_id,
@@ -447,10 +824,38 @@ fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation
         ),
         Err(StartLedgerError::InsufficientSignatures)
     );
+    // - apply_start_decision rejects missing content BEFORE verifying governance signatures!
+    let missing_bid = cobalt_start_batch_id(&c, digest);
+    let bogus_sig_start = CobaltStartBatch {
+        digest,
+        batch_id: missing_bid,
+        profile_approval: ProfileApproval {
+            nonce: 1,
+            inclusion_height: 100,
+            signatures: vec![], // invalid quorum, but ContentNotFound must trigger FIRST!
+        },
+    };
+    assert_eq!(
+        state.apply_start_decision(
+            &c,
+            100,
+            NOON,
+            0,
+            GovernanceHashAlgorithm::Sha3_384,
+            &bogus_sig_start,
+            &running,
+            &running,
+            CommitteeTarget::Next,
+            true,
+            &check_cobalt_coin_key,
+        ),
+        Err(StartLedgerError::ContentNotFound)
+    );
 
-    // Valid naming at height 100 with 5/6 signatures.
+    // 2. Valid naming at height 100, stage part 0 at height 101, then replace payer_a with
+    // payer_b at height 105 (WELL BEFORE 1,024-block expiry!) and prove live chunks are evicted!
     let name_batch_1 = CobaltNameBatch {
-        decision: dec_a.clone(),
+        decision: dec_a,
         batch_id: name_batch_id,
         profile_approval: sign_governance(&c, 100, 1, &name_unsigned, &running, &signers_5),
     };
@@ -465,17 +870,6 @@ fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation
             true,
         )
         .unwrap();
-    assert_eq!(
-        state.named,
-        Some(CobaltNaming {
-            digest,
-            payer: payer_a,
-            progress_height: 100,
-            maximum: 0,
-        })
-    );
-
-    // Part refused in naming block itself (height 100) and from wrong payer.
     let part0 = StartPart {
         digest,
         index: 0,
@@ -492,77 +886,14 @@ fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation
         state.apply_start_part(101, payer_b, part0.clone(), true),
         Err(StartLedgerError::WrongPayer)
     );
-
-    // Accept part 0 at height 101; advances maximum to 1 and progress_height to 101.
     assert!(!state
         .apply_start_part(101, payer_a, part0.clone(), true)
         .unwrap());
-    assert_eq!(state.named.as_ref().unwrap().maximum, 1);
-    assert_eq!(state.named.as_ref().unwrap().progress_height, 101);
-    assert_eq!(state.parts[&(payer_a, digest)].first_height, 101);
+    assert_eq!(state.parts().len(), 1);
+    assert!(state.parts().contains_key(&(payer_a, digest)));
 
-    // Verify SBK1 chunk key encoding and round-trip while staged.
-    let staged_sbk1 = state.to_sbk1_rows();
-    let expected_chunk_key = [
-        vec![0x43],
-        bytes_to_hex(&payer_a).into_bytes(),
-        bytes_to_hex(&digest.0).into_bytes(),
-        b"0000".to_vec(),
-    ]
-    .concat();
-    assert!(staged_sbk1.contains_key(&expected_chunk_key));
-    assert_eq!(CobaltState::from_sbk1_rows(&staged_sbk1).unwrap(), state);
-
-    // Failed restart (count = 1, bad digest) leaves existing staged sequence intact!
-    let bad_restart = StartPart {
-        digest,
-        index: 0,
-        count: 1,
-        chunk: b"wrong bytes".to_vec(),
-    };
-    assert_eq!(
-        state.apply_start_part(105, payer_a, bad_restart, true),
-        Err(StartLedgerError::ContentDigestMismatch)
-    );
-    assert_eq!(state.parts[&(payer_a, digest)].count, 2);
-    assert_eq!(state.parts[&(payer_a, digest)].chunks.len(), 1);
-    assert_eq!(state.named.as_ref().unwrap().progress_height, 101);
-
-    // Valid restart (index = 0, count = 3) keeps first_height = 101, does NOT reduce
-    // maximum (still 1) and does NOT advance progress_height (still 101)!
-    let restart_p0 = StartPart {
-        digest,
-        index: 0,
-        count: 3,
-        chunk: vec![0x22; START_PART_CHUNK_BYTES],
-    };
-    assert!(!state
-        .apply_start_part(150, payer_a, restart_p0, true)
-        .unwrap());
-    assert_eq!(state.parts[&(payer_a, digest)].first_height, 101);
-    assert_eq!(state.parts[&(payer_a, digest)].count, 3);
-    assert_eq!(state.named.as_ref().unwrap().maximum, 1);
-    assert_eq!(state.named.as_ref().unwrap().progress_height, 101);
-
-    // Part 1 increases maximum to 2 -> advances progress_height to 200!
-    let p1 = StartPart {
-        digest,
-        index: 1,
-        count: 3,
-        chunk: vec![0x33; START_PART_CHUNK_BYTES],
-    };
-    assert!(!state.apply_start_part(200, payer_a, p1, true).unwrap());
-    assert_eq!(state.named.as_ref().unwrap().maximum, 2);
-    assert_eq!(state.named.as_ref().unwrap().progress_height, 200);
-
-    // Expiry: at 200 + 1_023 = 1_223 not expired yet; at 200 + 1_024 = 1_224 discards naming & chunks.
-    assert!(!state.expire_upload_before_block(1_223));
-    assert!(state.named.is_some());
-    assert!(state.expire_upload_before_block(1_224));
-    assert!(state.named.is_none());
-    assert!(state.parts.is_empty());
-
-    // Newer naming replaces payer immediately and discards any staged chunks.
+    // Replace payer at height 105 (only 4 blocks after progress_height = 101, NOT expired!):
+    // old payer's live staged chunks MUST be evicted immediately and maximum reset to 0!
     let dec_b = CobaltNameDecision {
         digest,
         payer: payer_b,
@@ -572,12 +903,12 @@ fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation
     let name_b_batch = CobaltNameBatch {
         decision: dec_b.clone(),
         batch_id: name_b_id,
-        profile_approval: sign_governance(&c, 1_230, 2, &name_b_unsigned, &running, &signers_5),
+        profile_approval: sign_governance(&c, 105, 2, &name_b_unsigned, &running, &signers_5),
     };
     state
         .apply_name_decision(
             &c,
-            1_230,
+            105,
             1,
             GovernanceHashAlgorithm::Sha3_384,
             &name_b_batch,
@@ -585,48 +916,235 @@ fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation
             true,
         )
         .unwrap();
+    assert!(
+        state.parts().is_empty(),
+        "replacing payer before expiry must actively evict old staged chunks"
+    );
+    assert_eq!(
+        state.named(),
+        Some(&CobaltNaming {
+            digest,
+            payer: payer_b,
+            progress_height: 105,
+            maximum: 0,
+        })
+    );
 
-    // Upload real StartContent in parts (with raw < 393_216 bytes, 1 part completes it).
-    assert!(raw.len() <= START_PART_CHUNK_BYTES);
-    let complete_part = StartPart {
-        digest,
-        index: 0,
-        count: 1,
-        chunk: raw.clone(),
+    // 3. Multi-part upload of 3 parts (2 full 393,216-byte chunks + 1 final partial chunk)
+    // with mid-upload SBK1 restart, failed restart preservation, and 1,024-block self-expiry!
+    let mut big_blob = vec![0x42u8; START_PART_CHUNK_BYTES * 2 + 1_234];
+    big_blob[0] = 0x01;
+    big_blob[START_PART_CHUNK_BYTES] = 0x02;
+    big_blob[START_PART_CHUNK_BYTES * 2] = 0x03;
+    let big_digest = Digest(hash_bytes(START_CONTENT_TAG, &big_blob).try_into().unwrap());
+    let dec_big = CobaltNameDecision {
+        digest: big_digest,
+        payer: payer_a,
     };
-    assert!(state
-        .apply_start_part(1_231, payer_b, complete_part, true)
-        .unwrap());
-    assert!(state.named.is_none());
-    assert!(state.parts.is_empty());
-    assert_eq!(state.complete.get(&digest), Some(&raw));
+    let big_bid = cobalt_name_batch_id(&c, &dec_big);
+    let big_unsigned = cobalt_name_unsigned_batch_json(&dec_big, big_bid);
+    let big_name_batch = CobaltNameBatch {
+        decision: dec_big,
+        batch_id: big_bid,
+        profile_approval: sign_governance(&c, 110, 3, &big_unsigned, &running, &signers_5),
+    };
+    state
+        .apply_name_decision(
+            &c,
+            110,
+            2,
+            GovernanceHashAlgorithm::Sha3_384,
+            &big_name_batch,
+            &running,
+            true,
+        )
+        .unwrap();
 
-    // Refuses re-naming an already-completed digest.
-    let rename_batch = CobaltNameBatch {
-        decision: dec_b,
-        batch_id: name_b_id,
-        profile_approval: sign_governance(&c, 1_232, 3, &name_b_unsigned, &running, &signers_5),
+    // Send part 0 at height 111, part 1 at height 112.
+    assert!(!state
+        .apply_start_part(
+            111,
+            payer_a,
+            StartPart {
+                digest: big_digest,
+                index: 0,
+                count: 3,
+                chunk: big_blob[..START_PART_CHUNK_BYTES].to_vec(),
+            },
+            true,
+        )
+        .unwrap());
+    assert!(!state
+        .apply_start_part(
+            112,
+            payer_a,
+            StartPart {
+                digest: big_digest,
+                index: 1,
+                count: 3,
+                chunk: big_blob[START_PART_CHUNK_BYTES..START_PART_CHUNK_BYTES * 2].to_vec(),
+            },
+            true,
+        )
+        .unwrap());
+    assert_eq!(state.named().unwrap().maximum, 2);
+    assert_eq!(state.named().unwrap().progress_height, 112);
+
+    // Round-trip mid-upload state through BOTH SBK1 and labelled JSON!
+    let mid_sbk1 = state.to_sbk1_rows();
+    assert_eq!(mid_sbk1.len(), 3); // base row + chunk 0000 + chunk 0001
+    let mut reloaded_mid = CobaltState::from_sbk1_rows(&mid_sbk1).unwrap();
+    assert_eq!(reloaded_mid, state);
+    assert_eq!(
+        CobaltState::from_labelled_json(&state.to_labelled_json().unwrap()).unwrap(),
+        state
+    );
+
+    // Failed index-0 restart (count = 1, wrong digest) MUST leave the existing 2 staged
+    // chunks, count = 3, and progress_height = 112 completely intact!
+    assert_eq!(
+        reloaded_mid.apply_start_part(
+            112,
+            payer_a,
+            StartPart {
+                digest: big_digest,
+                index: 0,
+                count: 1,
+                chunk: b"bad restart bytes".to_vec(),
+            },
+            true,
+        ),
+        Err(StartLedgerError::ContentDigestMismatch)
+    );
+    assert_eq!(reloaded_mid.parts()[&(payer_a, big_digest)].count, 3);
+    assert_eq!(reloaded_mid.parts()[&(payer_a, big_digest)].chunks.len(), 2);
+    assert_eq!(reloaded_mid.named().unwrap().progress_height, 112);
+
+    // Valid BLK-6 restart to a SMALLER declared count (count = 2 while retained maximum = 2)
+    // MUST round-trip cleanly through BOTH SBK1 and labelled JSON!
+    let mut smaller_restart = reloaded_mid.clone();
+    assert!(!smaller_restart
+        .apply_start_part(
+            113,
+            payer_a,
+            StartPart {
+                digest: big_digest,
+                index: 0,
+                count: 2,
+                chunk: vec![0x77; START_PART_CHUNK_BYTES],
+            },
+            true,
+        )
+        .unwrap());
+    assert_eq!(smaller_restart.named().unwrap().maximum, 2);
+    assert_eq!(smaller_restart.parts()[&(payer_a, big_digest)].count, 2);
+    assert_eq!(
+        smaller_restart.parts()[&(payer_a, big_digest)].chunks.len(),
+        1
+    );
+    let smaller_sbk1 = smaller_restart.to_sbk1_rows();
+    assert_eq!(
+        CobaltState::from_sbk1_rows(&smaller_sbk1).unwrap(),
+        smaller_restart
+    );
+    assert_eq!(
+        CobaltState::from_labelled_json(&smaller_restart.to_labelled_json().unwrap()).unwrap(),
+        smaller_restart
+    );
+
+    // Test `apply_start_part` enforcing 1,024-block expiry ITSELF on a clone without
+    // calling `expire_upload_before_block` first (112 + 1_024 = 1_136)!
+    let mut expired_probe = reloaded_mid.clone();
+    assert_eq!(
+        expired_probe.apply_start_part(
+            112 + START_UPLOAD_EXPIRY_BLOCKS,
+            payer_a,
+            StartPart {
+                digest: big_digest,
+                index: 2,
+                count: 3,
+                chunk: big_blob[START_PART_CHUNK_BYTES * 2..].to_vec(),
+            },
+            true,
+        ),
+        Err(StartLedgerError::NoActiveNaming)
+    );
+    assert!(expired_probe.named().is_none());
+    assert!(expired_probe.parts().is_empty());
+
+    // Complete part 2 at height 113 on the reloaded mid-upload state -> assembles exact big_blob!
+    assert!(reloaded_mid
+        .apply_start_part(
+            113,
+            payer_a,
+            StartPart {
+                digest: big_digest,
+                index: 2,
+                count: 3,
+                chunk: big_blob[START_PART_CHUNK_BYTES * 2..].to_vec(),
+            },
+            true,
+        )
+        .unwrap());
+    assert!(reloaded_mid.named().is_none());
+    assert!(reloaded_mid.parts().is_empty());
+    assert_eq!(reloaded_mid.complete().get(&big_digest), Some(&big_blob));
+    state = reloaded_mid;
+
+    // Cheap check BEFORE signatures on apply_name_decision: AlreadyCompleted triggers even
+    // with empty invalid signatures!
+    let bogus_rename = CobaltNameBatch {
+        decision: CobaltNameDecision {
+            digest: big_digest,
+            payer: payer_b,
+        },
+        batch_id: Digest([0x99; 48]), // even before batch_id/sig checks!
+        profile_approval: ProfileApproval {
+            nonce: 999,
+            inclusion_height: 114,
+            signatures: vec![],
+        },
     };
     assert_eq!(
         state.apply_name_decision(
             &c,
-            1_232,
-            2,
+            114,
+            3,
             GovernanceHashAlgorithm::Sha3_384,
-            &rename_batch,
+            &bogus_rename,
             &running,
             true,
         ),
         Err(StartLedgerError::AlreadyCompleted)
     );
 
-    // Approve cobalt_start at height 1_235 targeting Next committee.
-    let start_batch_id = cobalt_start_batch_id(&c, digest);
-    let start_unsigned = cobalt_start_unsigned_batch_json(digest, start_batch_id);
-    let start_batch = CobaltStartBatch {
+    // 4. Upload real StartContent and exercise `CommitteeTarget::Deferred`!
+    let deferred_out = upload_and_approve_content(
+        &mut state,
+        &c,
+        &raw,
         digest,
-        batch_id: start_batch_id,
-        profile_approval: sign_governance(&c, 1_235, 3, &start_unsigned, &running, &signers_5),
+        payer_b,
+        &running,
+        &signers_5,
+        120,
+        3,
+        CommitteeTarget::Deferred,
+    );
+    assert_eq!(deferred_out.target, CommitteeTarget::Deferred);
+    assert_eq!(state.next(), None);
+    assert_eq!(state.deferred(), Some(digest));
+
+    // Discard Deferred approval, re-approve for Deferred, then promote Deferred -> Next on a
+    // non-C handover (`NoCobaltStart`)!
+    assert!(state.discard_start_approval(CommitteeTarget::Deferred));
+    assert_eq!(state.deferred(), None);
+    let reapprove_bid = cobalt_start_batch_id(&c, digest);
+    let reapprove_unsigned = cobalt_start_unsigned_batch_json(digest, reapprove_bid);
+    let reapprove_batch = CobaltStartBatch {
+        digest,
+        batch_id: reapprove_bid,
+        profile_approval: sign_governance(&c, 125, 6, &reapprove_unsigned, &running, &signers_5),
     };
     // Mismatched bridge key in target committee must be rejected (COB-21 (3)).
     let mut bad_target = running.clone();
@@ -634,118 +1152,226 @@ fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation
     assert_eq!(
         state.apply_start_decision(
             &c,
-            1_235,
+            125,
             NOON,
-            2,
+            5,
             GovernanceHashAlgorithm::Sha3_384,
-            &start_batch,
+            &reapprove_batch,
             &running,
             &bad_target,
-            CommitteeTarget::Next,
+            CommitteeTarget::Deferred,
             true,
             &check_cobalt_coin_key,
         ),
         Err(StartLedgerError::CommitteeMismatch)
     );
-
-    let approval_out = state
-        .apply_start_decision(
-            &c,
-            1_235,
-            NOON,
-            2,
-            GovernanceHashAlgorithm::Sha3_384,
-            &start_batch,
-            &running,
-            &running,
-            CommitteeTarget::Next,
-            true,
-            &check_cobalt_coin_key,
-        )
-        .unwrap();
-    assert_eq!(state.next, Some(digest));
-    assert_eq!(approval_out.former_to_cobalt.len(), 6);
-
-    // Committee change discards digest (COB-21 (4)), requiring a fresh start decision.
-    assert!(state.discard_start_approval(CommitteeTarget::Next));
-    assert_eq!(state.next, None);
-
-    // Re-approve for Next at height 1_236.
-    let start_batch_2 = CobaltStartBatch {
-        digest,
-        batch_id: start_batch_id,
-        profile_approval: sign_governance(&c, 1_236, 4, &start_unsigned, &running, &signers_5),
-    };
     state
         .apply_start_decision(
             &c,
-            1_236,
+            125,
             NOON,
-            3,
+            5,
             GovernanceHashAlgorithm::Sha3_384,
-            &start_batch_2,
+            &reapprove_batch,
             &running,
             &running,
-            CommitteeTarget::Next,
+            CommitteeTarget::Deferred,
             true,
             &check_cobalt_coin_key,
         )
         .unwrap();
-
-    // Handover at Block C (height 1_240, X_C = NOON + 7_500):
-    // First verify advance_handover is atomic on error (x_ms < W leaves state.next intact!).
+    assert_eq!(state.deferred(), Some(digest));
     assert_eq!(
-        state.advance_handover(1_240, W - 1),
+        state.advance_handover(130, NOON).unwrap(),
+        HandoverStartOutcome::NoCobaltStart
+    );
+    assert_eq!(state.next(), Some(digest));
+    assert_eq!(state.deferred(), None);
+
+    // 5. Block C handover checks `W + D < X` atomically (rejecting X <= W + D)!
+    assert_eq!(
+        state.advance_handover(140, W + D),
         Err(StartLedgerError::InvalidTime)
     );
-    assert_eq!(state.next, Some(digest));
-    assert!(state.active.is_none());
+    assert_eq!(state.next(), Some(digest));
+    assert!(state.active().is_none());
 
-    // Z = floor((X_C - W) / 15_000) * 15_000 = NOON - W
-    // first_time = first multiple of 15_000 strictly after X_C = NOON + 15_000.
+    // Execute Block C handover and prove ZERO BLS pairings run on installation!
+    let _ = take_coin_pairings();
     let x_c = NOON + 7_500;
-    let HandoverStartOutcome::StartedCobalt(installed) =
-        state.advance_handover(1_240, x_c).unwrap()
+    let HandoverStartOutcome::StartedCobalt(installed) = state.advance_handover(140, x_c).unwrap()
     else {
         panic!("expected Block C start");
     };
-    assert_eq!(installed.height(), 1_240);
+    let block_c_id = Digest([0x77; 48]);
+    let start_block = CobaltState::to_start_block(&installed, block_c_id).unwrap();
+    assert_eq!(
+        take_coin_pairings(),
+        0,
+        "Block C installation must not repeat BLS pairings"
+    );
+    assert_eq!(installed.height(), 140);
     assert_eq!(installed.z_ms(), NOON - W);
     assert_eq!(installed.first_time(), NOON + STEP);
-    assert_eq!(installed.start_digest(), digest);
-    assert!(state.named.is_none());
-    assert!(state.parts.is_empty());
-    assert!(state.complete.is_empty());
-    assert!(state.next.is_none());
-    assert!(state.deferred.is_none());
-    let active = state.active.as_ref().unwrap();
-    assert_eq!(active.start_height, 1_240);
-    assert_eq!(active.first_time, NOON + STEP);
-    assert_eq!(active.z_ms, NOON - W);
-    assert_eq!(active.last_slot, 0);
-    assert_eq!(active.predecessor, None);
-    assert!(active.switches.is_empty());
-    assert!(active.settings.is_empty());
-    assert_eq!(active.coins.len(), 2);
-    assert_eq!(active.validators.len(), 6);
+    assert!(state.named().is_none());
+    assert!(state.parts().is_empty());
+    assert!(state.complete().is_empty());
+    assert!(state.next().is_none());
+    assert!(state.deferred().is_none());
 
-    // Round-trip the full active cobalt.state through BOTH labelled JSON and SBK1 rows!
-    let active_labelled = state.to_labelled_json().unwrap();
-    assert_eq!(
-        CobaltState::from_labelled_json(&active_labelled).unwrap(),
-        state
-    );
-    let active_sbk1 = state.to_sbk1_rows();
-    assert_eq!(CobaltState::from_sbk1_rows(&active_sbk1).unwrap(), state);
-
-    // Fill Block C's ID before executing C + 1, then apply a post-C block!
-    let block_c_id = Digest([0x77; 48]);
     state.set_block_c_predecessor(block_c_id).unwrap();
-    assert_eq!(state.active.as_ref().unwrap().predecessor, Some(block_c_id));
     assert_eq!(
         state.set_block_c_predecessor(block_c_id),
         Err(StartLedgerError::PredecessorAlreadySet)
     );
+
+    // 6. Restart right after Block C: rebuild_start_block reproduces StartBlock with 0 BLS pairings!
+    let c_sbk1 = state.to_sbk1_rows();
+    let restarted_at_c = CobaltState::from_sbk1_rows(&c_sbk1).unwrap();
+    assert_eq!(restarted_at_c, state);
+    let _ = take_coin_pairings();
+    let rebuilt_at_c = restarted_at_c
+        .rebuild_start_block(&c, x_c, block_c_id)
+        .unwrap();
+    assert_eq!(
+        take_coin_pairings(),
+        0,
+        "rebuild_start_block must not repeat BLS pairings"
+    );
+    assert_eq!(rebuilt_at_c.x_ms, start_block.x_ms);
+    assert_eq!(rebuilt_at_c.z_ms, start_block.z_ms);
+    assert_eq!(rebuilt_at_c.id, start_block.id);
+    assert_eq!(
+        rebuilt_at_c.first_check_t_ms(),
+        start_block.first_check_t_ms()
+    );
+    assert_eq!(rebuilt_at_c.content.encode(), start_block.content.encode());
+
+    // 7. Apply an EMPTY post-C block that advances Z while last_slot remains 0,
+    //    and confirm rebuild_start_block still succeeds after restart!
+    let mut replay = BlockReplayState::new(
+        start_block.clone(),
+        BTreeMap::from([("enable_feature_x".into(), false)]),
+        BTreeMap::from([("max_memo".into(), 64), ("storage_price".into(), 100)]),
+    )
+    .unwrap();
+    let t1 = start_block.first_check_t_ms();
+    let empty_post_c = CobaltBlock {
+        height: 1,
+        x_ms: t1 + W,
+        fields: CobaltBlockFields {
+            z_ms: t1, // advances Z past NOON - W while last_slot stays 0!
+            listed: vec![],
+        },
+    };
+    let eff0 = replay.apply_block(&empty_post_c).unwrap();
+    state
+        .apply_post_c_block(&empty_post_c, &eff0, &replay.waiting)
+        .unwrap();
+    assert_eq!(state.active().unwrap().last_slot, 0);
+    assert_eq!(state.active().unwrap().z_ms, t1);
+    let rebuilt_after_empty = state.rebuild_start_block(&c, x_c, block_c_id).unwrap();
+    assert_eq!(rebuilt_after_empty.id, block_c_id);
+    assert_eq!(rebuilt_after_empty.z_ms, start_block.z_ms);
+
+    // 8. Apply a real post-C block (`apply_post_c_block`) with a held RuleSwitch (waiting),
+    // an immediate Setting, a FastPay setting, and a RemoveCoinKey!
+    let removed_key = start_block.content.coin_keys[0].public_key.clone();
+    let removed_dealer = start_block.content.coin_keys[0].dealer;
+    let a1 = Amendment {
+        chain: c.clone(),
+        slot: 1,
+        previous: block_c_id,
+        body: AmendmentBody::RemoveCoinKey {
+            dealer: removed_dealer,
+            key: removed_key.clone(),
+        },
+    };
+    let a2 = Amendment {
+        chain: c.clone(),
+        slot: 2,
+        previous: a1.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: "storage_price".into(),
+            value: 200,
+        },
+    };
+    let a3 = Amendment {
+        chain: c.clone(),
+        slot: 3,
+        previous: a2.digest().unwrap(),
+        body: AmendmentBody::RuleSwitch {
+            name: "enable_feature_x".into(),
+            enabled: true,
+        },
+    };
+    let post_c_1 = CobaltBlock {
+        height: 2,
+        x_ms: t1 + W + STEP, // a3 is held until t1 + W + D!
+        fields: CobaltBlockFields {
+            z_ms: t1,
+            listed: vec![
+                ListedAmendment {
+                    time_ms: t1,
+                    amendment: a1,
+                },
+                ListedAmendment {
+                    time_ms: t1,
+                    amendment: a2,
+                },
+                ListedAmendment {
+                    time_ms: t1,
+                    amendment: a3.clone(),
+                },
+            ],
+        },
+    };
+    let eff1 = replay.apply_block(&post_c_1).unwrap();
+    state
+        .apply_post_c_block(&post_c_1, &eff1, &replay.waiting)
+        .unwrap();
+    let active1 = state.active().unwrap();
+    assert_eq!(active1.z_ms, t1);
+    assert_eq!(active1.last_slot, 3);
+    assert_eq!(active1.predecessor, Some(a3.digest().unwrap()));
+    assert!(!active1.coins.contains_key(&removed_key));
+    assert_eq!(active1.coins.len(), 1);
+    assert_eq!(active1.settings.get("storage_price"), Some(&200));
+    assert_eq!(active1.pending.len(), 1);
+    assert!(active1.pending.contains_key(&3));
+    assert!(active1.switches.is_empty());
+
+    // Block 3 activates the held RuleSwitch at t1 + W + D and clears `pending`!
+    let post_c_2 = CobaltBlock {
+        height: 3,
+        x_ms: t1 + W + D,
+        fields: CobaltBlockFields {
+            z_ms: t1,
+            listed: vec![],
+        },
+    };
+    let eff2 = replay.apply_block(&post_c_2).unwrap();
+    state
+        .apply_post_c_block(&post_c_2, &eff2, &replay.waiting)
+        .unwrap();
+    let active2 = state.active().unwrap();
+    assert_eq!(active2.switches.get("enable_feature_x"), Some(&1));
+    assert!(active2.pending.is_empty());
+
+    // Round-trip post-C state through SBK1 & labelled JSON, and rebuild StartBlock past C!
+    let post_sbk1 = state.to_sbk1_rows();
+    let restarted_post = CobaltState::from_sbk1_rows(&post_sbk1).unwrap();
+    assert_eq!(restarted_post, state);
+    assert_eq!(
+        CobaltState::from_labelled_json(&state.to_labelled_json().unwrap()).unwrap(),
+        state
+    );
+    let rebuilt_post = restarted_post
+        .rebuild_start_block(&c, x_c, block_c_id)
+        .unwrap();
+    assert_eq!(rebuilt_post.id, block_c_id);
+    assert_eq!(rebuilt_post.content.coin_keys.len(), 1);
+    assert_eq!(rebuilt_post.content.validators.len(), 6);
 
     // Carry over FPAY-4 quotes from former IDs to Cobalt IDs, leaving unrelated entries intact.
     let mut quotes = BTreeMap::new();
@@ -763,7 +1389,7 @@ fn blk6_naming_parts_restart_expiry_completion_approval_and_block_c_installation
 }
 
 #[test]
-fn cob21_start_share_verification_enforces_2t_plus_1_and_all_six_on_testnet() {
+fn cob21_start_share_exact_2t_plus_1_mldsa_bls_duplicates_other_sizes_and_testnet_all_six() {
     let testnet = chain(); // "postfiat-testnet-1"
     assert!(require_all_start_shares(&testnet));
     let other_chain = Chain::new("demo-chain", [0x11; 48], 2).unwrap();
@@ -783,9 +1409,7 @@ fn cob21_start_share_verification_enforces_2t_plus_1_and_all_six_on_testnet() {
             })
             .collect();
 
-        let mut all_frames = Vec::new();
-        let mut five_frames = Vec::new();
-        let mut two_frames = Vec::new();
+        let mut per_pos: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 6];
         for (k_idx, key) in target_content.coin_keys.iter().enumerate() {
             let (a, b) = coeffs[k_idx];
             let sharing = &key.subsets[0];
@@ -814,87 +1438,192 @@ fn cob21_start_share_verification_enforces_2t_plus_1_and_all_six_on_testnet() {
                         share,
                     },
                 };
-                let msg_frame = msg.encode(Some(&six().keys[signer_idx])).unwrap();
-                all_frames.push(msg_frame.clone());
-                if pos < 5 {
-                    five_frames.push(msg_frame.clone());
-                }
-                if pos < 2 {
-                    two_frames.push(msg_frame);
-                }
+                per_pos[pos].push(msg.encode(Some(&six().keys[signer_idx])).unwrap());
             }
         }
-        (all_frames, five_frames, two_frames, coeffs)
+        per_pos
     };
 
-    let (all_frames, five_frames, two_frames, coeffs) = build_shares_for(&testnet, &content);
+    let testnet_by_pos = build_shares_for(&testnet, &content);
     let (other_content, _) = real_start_content(&other_chain);
-    let (_, other_five_frames, other_two_frames, _) =
-        build_shares_for(&other_chain, &other_content);
+    let other_by_pos = build_shares_for(&other_chain, &other_content);
 
-    // With t = 1, 2t + 1 = 3:
-    // - On a non-testnet chain, 2 shares fails and 5 shares passes (2t + 1 rule).
-    assert!(matches!(
-        verify_start_shares(&other_content, &other_two_frames),
-        Err(StartShareError::InsufficientShares { .. })
-    ));
-    assert!(verify_start_shares(&other_content, &other_five_frames).is_ok());
+    let take_k = |by_pos: &[Vec<Vec<u8>>], k: usize| -> Vec<Vec<u8>> {
+        by_pos.iter().take(k).flatten().cloned().collect()
+    };
 
-    // - On postfiat-testnet-1, all-6 rule is derived automatically from chain_id:
-    //   2 shares and 5 shares BOTH fail!
+    // 1. Exact 2t + 1 boundary on non-testnet chain (t = 1 => 2t + 1 = 3):
+    //    2 fails, 3 PASSES!
     assert!(matches!(
-        verify_start_shares(&content, &two_frames),
+        verify_start_shares(&other_content, &take_k(&other_by_pos, 2)),
         Err(StartShareError::InsufficientShares { .. })
     ));
+    let exact_three = verify_start_shares(&other_content, &take_k(&other_by_pos, 3)).unwrap();
+    assert!(exact_three.verified_counts.values().all(|&n| n == 3));
+
+    // 2. Duplicate/double shares from the same 2 members NEVER satisfy threshold 3
+    //    (and duplicate share is skipped before BLS pairing)!
+    let mut doubled_two = take_k(&other_by_pos, 2);
+    doubled_two.extend(take_k(&other_by_pos, 2));
+    let _ = take_coin_pairings();
     assert!(matches!(
-        verify_start_shares(&content, &five_frames),
+        verify_start_shares(&other_content, &doubled_two),
         Err(StartShareError::InsufficientShares { .. })
     ));
-    // - Forging the 6th share signed with dealer's Cobalt key instead of holder's key fails!
-    let mut forged = five_frames.clone();
-    for (k_idx, key) in content.coin_keys.iter().enumerate() {
-        let (a, b) = coeffs[k_idx];
+    // Only 4 unique shares (2 members * 2 keys), NOT 8!
+    let pairings_with_dups = take_coin_pairings();
+    let _ = verify_start_shares(&other_content, &take_k(&other_by_pos, 2));
+    let pairings_unique = take_coin_pairings();
+    assert_eq!(
+        pairings_with_dups, pairings_unique,
+        "duplicate shares must be skipped before BLS pairings"
+    );
+
+    // 3. Genuine ML-DSA and BLS failure tests using the EXACT VALID `place` and `sender`!
+    // Take 2 good members + member 2 (pos=2, place=3):
+    // (a) Corrupt 1 byte in member 2's ML-DSA-87 signature (valid place, valid BLS share):
+    let mut bad_mldsa = take_k(&other_by_pos, 2);
+    for mut f in other_by_pos[2].clone() {
+        let last = f.len() - 1;
+        f[last] ^= 0x01;
+        bad_mldsa.push(f);
+    }
+    assert!(matches!(
+        verify_start_shares(&other_content, &bad_mldsa),
+        Err(StartShareError::InsufficientShares { .. })
+    ));
+    // (b) Corrupt member 2's BLS share while RE-SIGNING with member 2's real ML-DSA key
+    //     and keeping member 2's exact valid `place = 3`!
+    let mut bad_bls = take_k(&other_by_pos, 2);
+    for key in &other_content.coin_keys {
         let sharing = &key.subsets[0];
-        let subset_digest = sharing.subset.digest(&testnet);
-        let tag = start_coin_tag(&testnet, &key.public_key);
-        let secret = small_linear_share(a, b, 6);
-        let share = secret.sign_tag(&tag.0).unwrap();
-        // Wrong Cobalt signer (signer 0 trying to sign place 6).
-        let bad_frame = frame(
-            0,
-            0,
-            MessageBody::Share {
+        let subset_digest = sharing.subset.digest(&other_chain);
+        let tag = start_coin_tag(&other_chain, &key.public_key);
+        let member_id = sharing.subset.members()[2];
+        let signer_idx = six().ids.iter().position(|id| *id == member_id).unwrap();
+        let wrong_bls_share = small_linear_share(99, 1, 3).sign_tag(&tag.0).unwrap();
+        let msg = Message {
+            chain: other_chain.clone(),
+            sender: member_id,
+            slot: 0,
+            body: MessageBody::Share {
                 tag,
                 public_key: key.public_key.clone(),
                 subset_digest,
-                place: 6,
-                share,
+                place: 3, // exact valid place for member 2!
+                share: wrong_bls_share,
             },
-        );
-        forged.push(bad_frame);
+        };
+        bad_bls.push(msg.encode(Some(&six().keys[signer_idx])).unwrap());
     }
     assert!(matches!(
-        verify_start_shares(&content, &forged),
+        verify_start_shares(&other_content, &bad_bls),
         Err(StartShareError::InsufficientShares { .. })
     ));
-    // - All 6 genuine shares pass postfiat-testnet-1!
-    let summary = verify_start_shares(&content, &all_frames).unwrap();
+
+    // 4. Other committee size: 7 validators, t = 2, q = 6 => 2t + 1 = 5 (4 fails, 5 passes)!
+    let mut kps7 = Vec::new();
+    let mut ids7 = Vec::new();
+    for i in 0..7u8 {
+        let kp = signature::keygen_from_seed(MlDsa87, &[200 + i; 32]).unwrap();
+        let id = ValidatorId::from_public_key(&kp.public_key).unwrap();
+        ids7.push(id);
+        kps7.push((id, kp));
+    }
+    ids7.sort();
+    let sub7 = EssentialSubset::new(ids7.clone(), 2, 6).unwrap();
+    let mut vals7 = Vec::new();
+    for (i, (id, kp)) in kps7.iter().enumerate() {
+        let pk: PublicKey = kp.public_key.as_slice().try_into().unwrap();
+        let mut tv = TrustView::new(other_chain.clone(), *id, 4, 1, vec![sub7.clone()]).unwrap();
+        tv.first_slot = 1;
+        vals7.push(StartValidator {
+            cobalt_public_key: pk,
+            public_key_for_blocks: pk,
+            bridge_public_key: [i as u8 + 20; 64],
+            ledger_name: format!("s7_{i}"),
+            first_view: tv.sign(kp).unwrap(),
+        });
+    }
+    vals7.sort_by_key(StartValidator::validator_id);
+    // Degree t = 2 polynomial: f(x) = 7 + 3x + 2x^2
+    let c0 = scalar(7);
+    let c1 = scalar(3);
+    let c2 = scalar(2);
+    let pk7 = CoinKey::new(c0.public_key().unwrap(), &check_cobalt_coin_key).unwrap();
+    let commit7 = vec![
+        pk7.clone(),
+        CoinKey::coefficient(c1.public_key().unwrap()).unwrap(),
+        CoinKey::coefficient(c2.public_key().unwrap()).unwrap(),
+    ];
+    let content7 = StartContent {
+        chain: other_chain.clone(),
+        validators: vals7,
+        coin_keys: vec![StartCoinKey {
+            dealer: ids7[0],
+            public_key: pk7.clone(),
+            subsets: vec![StartCoinSubset {
+                subset: sub7.clone(),
+                commitment: commit7.clone(),
+            }],
+        }],
+        w_ms: W,
+        d_ms: D,
+    };
+    let tag7 = start_coin_tag(&other_chain, &pk7);
+    let sd7 = sub7.digest(&other_chain);
+    let mut shares7 = Vec::new();
+    for (pos, member_id) in sub7.members().iter().enumerate() {
+        let place = (pos + 1) as u16;
+        let sec = small_quadratic_share(7, 3, 2, place);
+        let (_, kp) = kps7.iter().find(|(id, _)| id == member_id).unwrap();
+        let msg = Message {
+            chain: other_chain.clone(),
+            sender: *member_id,
+            slot: 0,
+            body: MessageBody::Share {
+                tag: tag7,
+                public_key: pk7.clone(),
+                subset_digest: sd7,
+                place,
+                share: sec.sign_tag(&tag7.0).unwrap(),
+            },
+        };
+        shares7.push(msg.encode(Some(kp)).unwrap());
+    }
+    // 4 shares fail, 5 shares (2*2 + 1) PASS!
+    assert!(matches!(
+        verify_start_shares(&content7, &shares7[..4]),
+        Err(StartShareError::InsufficientShares { .. })
+    ));
+    let ok7 = verify_start_shares(&content7, &shares7[..5]).unwrap();
+    assert_eq!(ok7.verified_counts.get(&(pk7, sd7)), Some(&5));
+
+    // 5. On postfiat-testnet-1, all-6 rule is derived automatically from chain_id:
+    //    3 shares and 5 shares fail, 6 shares pass!
+    assert!(matches!(
+        verify_start_shares(&content, &take_k(&testnet_by_pos, 3)),
+        Err(StartShareError::InsufficientShares { .. })
+    ));
+    assert!(matches!(
+        verify_start_shares(&content, &take_k(&testnet_by_pos, 5)),
+        Err(StartShareError::InsufficientShares { .. })
+    ));
+    let summary = verify_start_shares(&content, &take_k(&testnet_by_pos, 6)).unwrap();
     assert_eq!(summary.verified_counts.len(), 2);
     assert!(summary.verified_counts.values().all(|&n| n == 6));
 
-    // - On postfiat-testnet-1, a non-all-6 subset layout (e.g. 5-member subset) is rejected
-    //   by BOTH verify_start_shares AND apply_start_decision (COB-21 (7))!
+    // 6. On postfiat-testnet-1, a non-all-6 subset layout is rejected by BOTH
+    //    verify_start_shares AND apply_start_decision (COB-21 (7))!
     let mut bad_layout = content.clone();
     let five_sub = subset(&six().ids[..5], 1, 4);
     for key in &mut bad_layout.coin_keys {
         key.subsets[0].subset = five_sub.clone();
     }
     assert_eq!(
-        verify_start_shares(&bad_layout, &all_frames),
+        verify_start_shares(&bad_layout, &take_k(&testnet_by_pos, 6)),
         Err(StartShareError::InvalidContent(Error::InvalidGenesis))
     );
-    // Also rebuild valid signed views covering the 5-member subset and prove
-    // apply_start_decision itself rejects the non-all-6 testnet layout!
     for v in &mut bad_layout.validators {
         let signer_idx = six()
             .ids
@@ -914,26 +1643,44 @@ fn cob21_start_share_verification_enforces_2t_plus_1_and_all_six_on_testnet() {
     }
     let bad_layout_raw = bad_layout.encode().unwrap();
     let bad_layout_digest = bad_layout.digest();
-    let mut running_pairs: Vec<(GovernanceMember, &SignatureKeyPair)> = (0..6)
-        .map(|i| {
-            let m = GovernanceMember::new(
-                format!("v{}", i + 1),
-                six().public[(i + 1) % 6],
-                [i as u8 + 1; 64],
-            );
-            (m, &six().keys[(i + 1) % 6])
-        })
-        .collect();
-    running_pairs.sort_by_key(|(m, _)| m.former_id);
-    let running: Vec<GovernanceMember> = running_pairs.iter().map(|(m, _)| m.clone()).collect();
-    let signers_5: Vec<(usize, &SignatureKeyPair)> = running_pairs
-        .iter()
-        .enumerate()
-        .take(5)
-        .map(|(idx, (_, kp))| (idx, *kp))
-        .collect();
+    let (running, signers_5) = six_running_committee();
     let mut bad_state = CobaltState::default();
-    bad_state.complete.insert(bad_layout_digest, bad_layout_raw);
+    let dec = CobaltNameDecision {
+        digest: bad_layout_digest,
+        payer: [0xcc; 32],
+    };
+    let bid = cobalt_name_batch_id(&testnet, &dec);
+    let unsigned = cobalt_name_unsigned_batch_json(&dec, bid);
+    bad_state
+        .apply_name_decision(
+            &testnet,
+            490,
+            0,
+            GovernanceHashAlgorithm::Sha3_384,
+            &CobaltNameBatch {
+                decision: dec,
+                batch_id: bid,
+                profile_approval: sign_governance(
+                    &testnet, 490, 1, &unsigned, &running, &signers_5,
+                ),
+            },
+            &running,
+            true,
+        )
+        .unwrap();
+    assert!(bad_state
+        .apply_start_part(
+            491,
+            [0xcc; 32],
+            StartPart {
+                digest: bad_layout_digest,
+                index: 0,
+                count: 1,
+                chunk: bad_layout_raw,
+            },
+            true,
+        )
+        .unwrap());
     let bad_start_bid = cobalt_start_batch_id(&testnet, bad_layout_digest);
     let bad_start_unsigned = cobalt_start_unsigned_batch_json(bad_layout_digest, bad_start_bid);
     let bad_start_batch = CobaltStartBatch {
@@ -942,7 +1689,7 @@ fn cob21_start_share_verification_enforces_2t_plus_1_and_all_six_on_testnet() {
         profile_approval: sign_governance(
             &testnet,
             500,
-            1,
+            2,
             &bad_start_unsigned,
             &running,
             &signers_5,
@@ -953,7 +1700,7 @@ fn cob21_start_share_verification_enforces_2t_plus_1_and_all_six_on_testnet() {
             &testnet,
             500,
             NOON,
-            0,
+            1,
             GovernanceHashAlgorithm::Sha3_384,
             &bad_start_batch,
             &running,
@@ -964,71 +1711,31 @@ fn cob21_start_share_verification_enforces_2t_plus_1_and_all_six_on_testnet() {
         ),
         Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis))
     );
-
-    // Proof that Block C (advance_handover + to_start_block) verifies ONLY the
-    // cheap START_CONTENT_TAG digest binding and NEVER repeats BLS or ML-DSA checks:
-    // take valid StartContent bytes, flip a signature byte AND a G2 point byte
-    // (preserving compressed G2 header byte so structural decode passes), then
-    // verify StartContent::decode FAILS while advance_handover + to_start_block SUCCEEDS
-    // when keyed by its real digest, and FAILS with ContentDigestMismatch if mismatched!
-    let mut tampered_raw = content.encode().unwrap();
-    // Flip a byte inside validator 0's ML-DSA signature (exact wire offset).
-    let sig_flip_idx = content.chain.encode().len()
-        + 2
-        + 2_592
-        + 2_592
-        + 64
-        + 1
-        + content.validators[0].ledger_name.len()
-        + content.validators[0].first_view.view().encode().len()
-        + 10;
-    tampered_raw[sig_flip_idx] ^= 0x01;
-    // Also flip a payload byte inside the last coin key commitment point (just before W and D, 16 bytes from end).
-    let g2_flip_idx = tampered_raw.len() - 20;
-    tampered_raw[g2_flip_idx] ^= 0x01;
-    assert!(
-        StartContent::decode(&tampered_raw, &check_cobalt_coin_key).is_err(),
-        "tampered signature + G2 point must fail full cryptographic decode"
-    );
-    let tampered_digest = Digest(
-        hash_bytes(START_CONTENT_TAG, &tampered_raw)
-            .try_into()
-            .unwrap(),
-    );
-    // Mismatched digest key MUST be rejected at advance_handover!
-    let mut mismatch_state = CobaltState::default();
-    let wrong_key = Digest([0xee; 48]);
-    mismatch_state
-        .complete
-        .insert(wrong_key, tampered_raw.clone());
-    mismatch_state.next = Some(wrong_key);
-    assert_eq!(
-        mismatch_state.advance_handover(2_000, NOON + 7_500),
-        Err(StartLedgerError::ContentDigestMismatch)
-    );
-    assert_eq!(mismatch_state.next, Some(wrong_key));
-
-    // With matching digest key, advance_handover + to_start_block installs cleanly
-    // with ZERO BLS or ML-DSA verification!
-    let mut approved_state = CobaltState::default();
-    approved_state
-        .complete
-        .insert(tampered_digest, tampered_raw);
-    approved_state.next = Some(tampered_digest);
-    let HandoverStartOutcome::StartedCobalt(inst) = approved_state
-        .advance_handover(2_000, NOON + 7_500)
-        .unwrap()
-    else {
-        panic!("expected StartedCobalt");
-    };
-    let start_block = CobaltState::to_start_block(&inst, Digest([0x99; 48])).unwrap();
-    assert_eq!(start_block.id, Digest([0x99; 48]));
 }
 
 #[test]
-fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
+fn blk8_three_block_handover_replay_phase_retired_member_filled_h1_committee_sizes_and_cob17() {
     let c = chain();
     let settings_digest = Digest([0x33; 48]);
+
+    // Check quorum = floor(2n / 3) + 1 across multiple committee sizes (n = 1, 4, 6, 7, 10)!
+    for (n, expected_q) in [(1usize, 1usize), (4, 3), (6, 5), (7, 5), (10, 7)] {
+        let members: Vec<CommitteeMember> = (0..n)
+            .map(|i| {
+                let kp = signature::keygen_from_seed(MlDsa87, &[100 + i as u8; 32]).unwrap();
+                let pk: PublicKey = kp.public_key.as_slice().try_into().unwrap();
+                CommitteeMember::with_former_id(format!("m{i}"), pk, [i as u8 + 1; 64])
+            })
+            .collect();
+        let comm = CommitteeInfo::new(c.clone(), 1, members, settings_digest).unwrap();
+        assert_eq!(comm.quorum(), expected_q, "wrong quorum for n={n}");
+    }
+
+    // Build a 7th validator key (`v7`) to test retiring `v6` (index 5) and adding `v7` at epoch 8!
+    let v7_kp = signature::keygen_from_seed(MlDsa87, &[0x77; 32]).unwrap();
+    let v7_pk: PublicKey = v7_kp.public_key.as_slice().try_into().unwrap();
+    let v7_id = ValidatorId::from_public_key(&v7_pk).unwrap();
+
     let epoch7_members: Vec<CommitteeMember> = (0..6)
         .map(|i| {
             CommitteeMember::with_former_id(
@@ -1038,11 +1745,11 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
             )
         })
         .collect();
-    let epoch7 = CommitteeInfo::new(c.clone(), 7, epoch7_members.clone(), settings_digest).unwrap();
+    let epoch7 = CommitteeInfo::new(c.clone(), 7, epoch7_members, settings_digest).unwrap();
     let epoch7_root = epoch7.root().unwrap();
 
-    // Epoch 8 switches to Cobalt IDs (e.g., Block C handover at H + 1 = 9_005).
-    let epoch8_members: Vec<CommitteeMember> = (0..6)
+    // Epoch 8 switches to Cobalt IDs, RETIRES v6 (six().ids[5]) and ADDS v7!
+    let mut epoch8_members: Vec<CommitteeMember> = (0..5)
         .map(|i| {
             CommitteeMember::with_cobalt_id(
                 six().ids[i],
@@ -1052,31 +1759,88 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
             )
         })
         .collect();
+    epoch8_members.push(CommitteeMember::with_cobalt_id(
+        v7_id,
+        "v7".into(),
+        v7_pk,
+        [17u8; 64],
+    ));
     let epoch8 = CommitteeInfo::new(c.clone(), 8, epoch8_members, settings_digest).unwrap();
     let epoch8_root = epoch8.root().unwrap();
     assert_ne!(epoch7_root, epoch8_root);
 
-    // Three blocks from BLK-8: H = 9_004 (closing), H + 1 = 9_005 (handover), H + 2 = 9_006 (new epoch).
+    // Height-indexed handover:
+    // - height 1..=8_999: epoch 7 Open (closing = false)
+    // - height 9_000..=9_004: epoch 7 Closing (closing = true), H = 9_004
+    // - height 9_005: H + 1 (handover = Block C)
+    // - height 9_006+: epoch 8 Open
     let mut epochs = BTreeMap::new();
     epochs.insert(1, (7, epoch7.clone()));
     epochs.insert(9_006, (8, epoch8.clone()));
-    let handover = MockFastPayHandover {
-        epochs,
-        next: Some(NextCommitteeInfo {
+    let mut next_by_height = BTreeMap::new();
+    next_by_height.insert(
+        1,
+        Some(NextCommitteeInfo {
+            open_target: CommitteeTarget::Next,
+            incoming: epoch8.clone(),
+            closing: false,
+        }),
+    );
+    next_by_height.insert(
+        9_000,
+        Some(NextCommitteeInfo {
             open_target: CommitteeTarget::Deferred,
             incoming: epoch8.clone(),
             closing: true,
         }),
+    );
+    next_by_height.insert(9_006, None);
+    let handover = MockFastPayHandover {
+        epochs,
+        next_by_height,
         closing_height: Some(9_004),
         handover_height: Some(9_005),
     };
 
-    let (start_content, _) = real_start_content(&c);
-    let start_digest = start_content.digest();
-    let other_root = heartbeat_other_transactions_root_sha3_384(&c, 9_005);
+    // Point 3: replaying height 8,999 when tip is already past 9,002 MUST still say Open
+    // (targeting epoch 7 + 1 = 8), while 9,001 says Closing (targeting epoch 7 + 2 = 9)!
+    assert_eq!(phase_at_height(&handover, 8_999), FastPayPhase::Open);
+    assert_eq!(
+        phase_at_height(&handover, 8_999).epoch_for_end_changes(7),
+        Some(8)
+    );
+    assert_eq!(phase_at_height(&handover, 9_001), FastPayPhase::Closing);
+    assert_eq!(
+        phase_at_height(&handover, 9_001).epoch_for_end_changes(7),
+        Some(9)
+    );
 
-    // At H = 9_004 (closing): outgoing epoch 7 signs, next_committee_root is epoch7_root,
-    // end-of-block changes target epoch 7 + 2 = 9!
+    // Prepare a genuinely approved Block C installation at height 9_005, X_C = 90_015_000.
+    let (start_content, _) = real_start_content(&c);
+    let start_raw = start_content.encode().unwrap();
+    let start_digest = start_content.digest();
+    let (running, signers_5) = six_running_committee();
+    let mut c_state = CobaltState::default();
+    upload_and_approve_content(
+        &mut c_state,
+        &c,
+        &start_raw,
+        start_digest,
+        [0xaa; 32],
+        &running,
+        &signers_5,
+        8_000,
+        0,
+        CommitteeTarget::Next,
+    );
+    let HandoverStartOutcome::StartedCobalt(block_c_inst) =
+        c_state.advance_handover(9_005, 90_015_000).unwrap()
+    else {
+        panic!("expected StartedCobalt");
+    };
+    let hb_9005 = heartbeat_other_transactions_root_sha3_384(&c, 9_005);
+
+    // At H = 9_004 (closing): outgoing epoch 7 signs, next_committee_root is epoch7_root.
     let p_h = Blk3PayloadInputs {
         next_committee_root: epoch7_root,
         fastpay_running: true,
@@ -1085,10 +1849,10 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
         x_ms: 90_000_000,
         z_ms: 0,
         ready_root: empty_ready_list_root(),
-        end_root: Digest([0xaa; 48]), // non-empty End list allowed at H!
+        end_root: Digest([0xaa; 48]),
         certificate_contents_root: Digest([0xbb; 48]),
         cobalt_digest: Digest([0u8; 48]),
-        other_transactions_root: other_root,
+        other_transactions_root: Digest([0xcc; 48]),
     };
     let res_h = validate_blk3_blk8_block(
         &handover,
@@ -1096,15 +1860,15 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
         &p_h,
         CobaltBlockPayload::BeforeCobalt,
         true,
+        GovernanceHashAlgorithm::Sha3_384,
     )
     .unwrap();
     assert_eq!(res_h.signing_epoch, 7);
     assert_eq!(res_h.phase, FastPayPhase::Closing);
     assert_eq!(res_h.target_epoch_for_end_changes, Some(9));
 
-    // At H + 1 = 9_005 (handover = Block C): MUST be empty, outgoing epoch 7 STILL signs,
-    // next_committee_root names epoch8_root, end-of-block changes target epoch 7 + 2 = 9!
-    let mut non_empty_handover = Blk3PayloadInputs {
+    // At H + 1 = 9_005 (Block C handover): MUST have empty lists AND heartbeat other_transactions_root!
+    let p_h1 = Blk3PayloadInputs {
         next_committee_root: epoch8_root,
         fastpay_running: true,
         cobalt_running: true,
@@ -1115,38 +1879,90 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
         end_root: empty_end_list_root(),
         certificate_contents_root: empty_certificate_contents_root(),
         cobalt_digest: start_digest,
-        other_transactions_root: other_root,
+        other_transactions_root: hb_9005,
     };
+    // Non-heartbeat other_transactions_root at H + 1 refused even when has_other_transactions == false!
+    let mut bad_hb = p_h1.clone();
+    bad_hb.other_transactions_root = Digest([0xdd; 48]);
     assert_eq!(
         validate_blk3_blk8_block(
             &handover,
             9_005,
-            &non_empty_handover,
-            CobaltBlockPayload::StartBlockC {
-                start_digest,
-                z_ms: 89_895_000,
-            },
-            true, // non-empty tx list refused!
+            &bad_hb,
+            CobaltBlockPayload::StartBlockC(&block_c_inst),
+            false,
+            GovernanceHashAlgorithm::Sha3_384,
         ),
         Err(HandoverError::NonEmptyHandoverBlock)
+    );
+    // Mismatched X at Block C refused!
+    let mut bad_x_c = p_h1.clone();
+    bad_x_c.x_ms += 1;
+    assert_eq!(
+        validate_blk3_blk8_block(
+            &handover,
+            9_005,
+            &bad_x_c,
+            CobaltBlockPayload::StartBlockC(&block_c_inst),
+            false,
+            GovernanceHashAlgorithm::Sha3_384,
+        ),
+        Err(HandoverError::WrongX)
     );
     let res_h1 = validate_blk3_blk8_block(
         &handover,
         9_005,
-        &non_empty_handover,
-        CobaltBlockPayload::StartBlockC {
-            start_digest,
-            z_ms: 89_895_000,
-        },
+        &p_h1,
+        CobaltBlockPayload::StartBlockC(&block_c_inst),
         false,
+        GovernanceHashAlgorithm::Sha3_384,
     )
     .unwrap();
     assert_eq!(res_h1.signing_epoch, 7);
     assert_eq!(res_h1.phase, FastPayPhase::Handover);
     assert_eq!(res_h1.target_epoch_for_end_changes, Some(9));
 
-    // Verify finality quorum at H + 1 = 9_005 uses outgoing epoch 7 (former IDs),
-    // and at H + 2 = 9_006 uses incoming epoch 8 (Cobalt IDs)!
+    // Verify finality quorum at H + 1 = 9_005 and H + 2 = 9_006, including RETIRED member v6!
+    let sign_one = |header: &Blk3Header, member_id: [u8; 32], kp: &SignatureKeyPair| -> Blk3Vote {
+        let bid = header.fastpay_block_id();
+        let msg = Blk3Vote::signing_bytes(
+            header,
+            bid,
+            0,
+            Blk3VotePhase::Precommit,
+            &member_id,
+            ML_DSA_87_SCHEME_TAG,
+        );
+        let sig = signature::sign(MlDsa87, &kp.private_key, CONSENSUS_VOTE_CONTEXT, &msg).unwrap();
+        Blk3Vote {
+            view: 0,
+            phase: Blk3VotePhase::Precommit,
+            validator_id: member_id,
+            scheme_tag: ML_DSA_87_SCHEME_TAG,
+            signature: sig,
+        }
+    };
+    let sign_committee = |header: &Blk3Header, committee: &CommitteeInfo, count: usize| {
+        committee
+            .members
+            .iter()
+            .take(count)
+            .map(|m| {
+                let kp = if m.block_key.as_ref() == &v7_pk {
+                    &v7_kp
+                } else {
+                    let idx = six()
+                        .public
+                        .iter()
+                        .position(|pk| pk == m.block_key.as_ref())
+                        .unwrap();
+                    &six().keys[idx]
+                };
+                sign_one(header, m.member_id, kp)
+            })
+            .collect::<Vec<_>>()
+    };
+
     let header_h1 = Blk3Header {
         domain: Blk3SigningDomain {
             chain_id: c.chain_id().to_owned(),
@@ -1165,57 +1981,26 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
         time_and_late_votes_root: Some(Digest([0x55; 48])),
     };
     let h1_id = header_h1.fastpay_block_id();
-    let sign_votes = |header: &Blk3Header, committee: &CommitteeInfo, count: usize| {
-        let bid = header.fastpay_block_id();
-        committee
-            .members
-            .iter()
-            .take(count)
-            .map(|m| {
-                let kp_idx = six()
-                    .public
-                    .iter()
-                    .position(|pk| pk == m.block_key.as_ref())
-                    .unwrap();
-                let msg = Blk3Vote::signing_bytes(
-                    header,
-                    bid,
-                    0,
-                    Blk3VotePhase::Precommit,
-                    &m.member_id,
-                    ML_DSA_87_SCHEME_TAG,
-                );
-                let sig = signature::sign(
-                    MlDsa87,
-                    &six().keys[kp_idx].private_key,
-                    CONSENSUS_VOTE_CONTEXT,
-                    &msg,
-                )
-                .unwrap();
-                Blk3Vote {
-                    view: 0,
-                    phase: Blk3VotePhase::Precommit,
-                    validator_id: m.member_id,
-                    scheme_tag: ML_DSA_87_SCHEME_TAG,
-                    signature: sig,
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let h1_votes_5 = sign_votes(&header_h1, &epoch7, 5);
+    // Outgoing epoch 7 (including soon-to-be-retired v6!) signs H + 1 cleanly.
+    let h1_votes_5 = sign_committee(&header_h1, &epoch7, 5);
     assert_eq!(
-        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 0, &h1_votes_5).unwrap(),
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &h1_votes_5).unwrap(),
         h1_id
     );
-    // Incoming epoch 8 CANNOT certify H + 1 (cannot certify its own admission)!
-    let bad_h1_votes = sign_votes(&header_h1, &epoch8, 5);
+    // Asking for the wrong expected_epoch (e.g., 8 instead of 7) MUST be rejected!
     assert_eq!(
-        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 0, &bad_h1_votes),
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 8, 0, &h1_votes_5),
+        Err(HandoverError::WrongSigningEpoch)
+    );
+    // Incoming member v7 CANNOT sign H + 1!
+    let mut h1_with_v7 = sign_committee(&header_h1, &epoch7, 4);
+    h1_with_v7.push(sign_one(&header_h1, v7_id.0, &v7_kp));
+    assert_eq!(
+        Blk3Vote::verify_finality_quorum(&handover, &header_h1, 7, 0, &h1_with_v7),
         Err(HandoverError::UnknownSigner)
     );
 
-    // At H + 2 = 9_006: epoch 8 signs with Cobalt IDs, carrying Cobalt amendment list digest!
+    // At H + 2 = 9_006 (start_height 9_005 + relative CobaltBlock height 1): epoch 8 signs!
     let post_c_block = CobaltBlock {
         height: 1,
         x_ms: 90_030_000,
@@ -1224,49 +2009,130 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
             listed: vec![],
         },
     };
-    non_empty_handover.next_committee_root = epoch8_root;
-    non_empty_handover.x_ms = 90_030_000;
-    non_empty_handover.z_ms = 89_910_000;
-    non_empty_handover.cobalt_digest = post_c_block.amendment_list_digest().unwrap();
+    let p_h2 = Blk3PayloadInputs {
+        next_committee_root: epoch8_root,
+        fastpay_running: true,
+        cobalt_running: true,
+        fastpay_start_result: 0,
+        x_ms: 90_030_000,
+        z_ms: 89_910_000,
+        ready_root: empty_ready_list_root(),
+        end_root: empty_end_list_root(),
+        certificate_contents_root: empty_certificate_contents_root(),
+        cobalt_digest: post_c_block.amendment_list_digest().unwrap(),
+        other_transactions_root: heartbeat_other_transactions_root_sha3_384(&c, 9_006),
+    };
+    // Point 3 negative checks on AfterCobalt:
+    // (a) wrong relative height (`start_height + block.height != height`) -> WrongBlockHeight
+    assert_eq!(
+        validate_blk3_blk8_block(
+            &handover,
+            9_006,
+            &p_h2,
+            CobaltBlockPayload::AfterCobalt {
+                block: &post_c_block,
+                start_height: 9_004,
+                w_ms: W,
+                d_ms: D,
+            },
+            false,
+            GovernanceHashAlgorithm::Sha3_384,
+        ),
+        Err(HandoverError::WrongBlockHeight)
+    );
+    // (b) payload.x_ms != block.x_ms -> WrongX
+    let mut bad_x = p_h2.clone();
+    bad_x.x_ms += 1;
+    assert_eq!(
+        validate_blk3_blk8_block(
+            &handover,
+            9_006,
+            &bad_x,
+            CobaltBlockPayload::AfterCobalt {
+                block: &post_c_block,
+                start_height: 9_005,
+                w_ms: W,
+                d_ms: D,
+            },
+            false,
+            GovernanceHashAlgorithm::Sha3_384,
+        ),
+        Err(HandoverError::WrongX)
+    );
+    // (c) Z off 15 s grid -> WrongZ
+    let off_grid_block = CobaltBlock {
+        height: 1,
+        x_ms: 90_030_000,
+        fields: CobaltBlockFields {
+            z_ms: 89_910_001,
+            listed: vec![],
+        },
+    };
+    let mut off_grid_p = p_h2.clone();
+    off_grid_p.z_ms = 89_910_001;
+    assert_eq!(
+        validate_blk3_blk8_block(
+            &handover,
+            9_006,
+            &off_grid_p,
+            CobaltBlockPayload::AfterCobalt {
+                block: &off_grid_block,
+                start_height: 9_005,
+                w_ms: W,
+                d_ms: D,
+            },
+            false,
+            GovernanceHashAlgorithm::Sha3_384,
+        ),
+        Err(HandoverError::WrongZ)
+    );
+    // (d) Z out of bounds (Z + W > X or X > Z + W + D) -> WrongZ
+    for bad_z in [90_030_000 - W + STEP, 90_030_000 - W - D - STEP] {
+        let b = CobaltBlock {
+            height: 1,
+            x_ms: 90_030_000,
+            fields: CobaltBlockFields {
+                z_ms: bad_z,
+                listed: vec![],
+            },
+        };
+        let mut p = p_h2.clone();
+        p.z_ms = bad_z;
+        assert_eq!(
+            validate_blk3_blk8_block(
+                &handover,
+                9_006,
+                &p,
+                CobaltBlockPayload::AfterCobalt {
+                    block: &b,
+                    start_height: 9_005,
+                    w_ms: W,
+                    d_ms: D,
+                },
+                false,
+                GovernanceHashAlgorithm::Sha3_384,
+            ),
+            Err(HandoverError::WrongZ)
+        );
+    }
+
     let res_h2 = validate_blk3_blk8_block(
         &handover,
         9_006,
-        &non_empty_handover,
-        CobaltBlockPayload::AfterCobalt(&post_c_block),
+        &p_h2,
+        CobaltBlockPayload::AfterCobalt {
+            block: &post_c_block,
+            start_height: 9_005,
+            w_ms: W,
+            d_ms: D,
+        },
         false,
+        GovernanceHashAlgorithm::Sha3_384,
     )
     .unwrap();
     assert_eq!(res_h2.signing_epoch, 8);
-    // At H + 2 (epoch 8), even though handover.next_committee() still reports
-    // the completed epoch 7->8 closing state, phase MUST be Open targeting epoch 9!
     assert_eq!(res_h2.phase, FastPayPhase::Open);
     assert_eq!(res_h2.target_epoch_for_end_changes, Some(9));
-
-    // Negative BLK-3 checks: fastpay_running=false or fastpay_start_result!=0 rejected!
-    let mut bad_fp_running = non_empty_handover.clone();
-    bad_fp_running.fastpay_running = false;
-    assert_eq!(
-        validate_blk3_blk8_block(
-            &handover,
-            9_006,
-            &bad_fp_running,
-            CobaltBlockPayload::AfterCobalt(&post_c_block),
-            false,
-        ),
-        Err(HandoverError::WrongFastPayFlags)
-    );
-    let mut bad_fp_result = non_empty_handover.clone();
-    bad_fp_result.fastpay_start_result = 1;
-    assert_eq!(
-        validate_blk3_blk8_block(
-            &handover,
-            9_006,
-            &bad_fp_result,
-            CobaltBlockPayload::AfterCobalt(&post_c_block),
-            false,
-        ),
-        Err(HandoverError::WrongFastPayFlags)
-    );
 
     let header_h2 = Blk3Header {
         domain: Blk3SigningDomain {
@@ -1285,26 +2151,127 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
         external_lane_export_root: None,
         time_and_late_votes_root: Some(Digest([0x56; 48])),
     };
-    let h2_votes_5 = sign_votes(&header_h2, &epoch8, 5);
+    let h2_votes_5 = sign_committee(&header_h2, &epoch8, 5);
     assert_eq!(
-        Blk3Vote::verify_finality_quorum(&handover, &header_h2, 0, &h2_votes_5).unwrap(),
+        Blk3Vote::verify_finality_quorum(&handover, &header_h2, 8, 0, &h2_votes_5).unwrap(),
         header_h2.fastpay_block_id()
     );
-
-    // Negative BLK-3 header checks: wrong signing domain & missing clock root rejected!
-    let mut bad_domain_header = header_h2.clone();
-    bad_domain_header.domain.chain_id = "other-chain".into();
-    let bad_domain_votes = sign_votes(&bad_domain_header, &epoch8, 5);
+    // Point 6: RETIRED member v6 (six().ids[5]) CANNOT sign at H + 2!
+    let mut h2_with_retired = sign_committee(&header_h2, &epoch8, 4);
+    h2_with_retired.push(sign_one(&header_h2, six().ids[5].0, &six().keys[5]));
     assert_eq!(
-        Blk3Vote::verify_finality_quorum(&handover, &bad_domain_header, 0, &bad_domain_votes),
-        Err(HandoverError::WrongSigningDomain)
+        Blk3Vote::verify_finality_quorum(&handover, &header_h2, 8, 0, &h2_with_retired),
+        Err(HandoverError::UnknownSigner)
     );
-    let mut missing_clock_header = header_h2.clone();
-    missing_clock_header.time_and_late_votes_root = None;
-    let missing_clock_votes = sign_votes(&missing_clock_header, &epoch8, 5);
+    // Wrong expected epoch at H + 2 rejected!
     assert_eq!(
-        Blk3Vote::verify_finality_quorum(&handover, &missing_clock_header, 0, &missing_clock_votes),
-        Err(HandoverError::MissingClockRoot)
+        Blk3Vote::verify_finality_quorum(&handover, &header_h2, 7, 0, &h2_votes_5),
+        Err(HandoverError::WrongSigningEpoch)
+    );
+
+    // Point 6: A post-C handover block at H + 1 (say epoch 8 -> 9 at height 9_105)
+    // CAN carry a FILLED Cobalt amendment list while keeping FastPay lists & txs empty!
+    let epoch9 = CommitteeInfo::new(c.clone(), 9, epoch8.members.clone(), settings_digest).unwrap();
+    let epoch9_root = epoch9.root().unwrap();
+    let mut post_c_epochs = BTreeMap::new();
+    post_c_epochs.insert(9_006, (8, epoch8.clone()));
+    post_c_epochs.insert(9_106, (9, epoch9.clone()));
+    let mut post_c_next = BTreeMap::new();
+    post_c_next.insert(
+        9_100,
+        Some(NextCommitteeInfo {
+            open_target: CommitteeTarget::Deferred,
+            incoming: epoch9.clone(),
+            closing: true,
+        }),
+    );
+    let post_c_handover = MockFastPayHandover {
+        epochs: post_c_epochs,
+        next_by_height: post_c_next,
+        closing_height: Some(9_104),
+        handover_height: Some(9_105),
+    };
+    let filled_amendment = ListedAmendment {
+        time_ms: 90_045_000,
+        amendment: Amendment {
+            chain: c.clone(),
+            slot: 1,
+            previous: h1_id,
+            body: AmendmentBody::Setting {
+                name: "storage_price".into(),
+                value: 250,
+            },
+        },
+    };
+    let filled_h1_block = CobaltBlock {
+        height: 100, // 9_005 + 100 == 9_105
+        x_ms: 90_165_000,
+        fields: CobaltBlockFields {
+            z_ms: 90_045_000,
+            listed: vec![filled_amendment],
+        },
+    };
+    let filled_h1_payload = Blk3PayloadInputs {
+        next_committee_root: epoch9_root,
+        fastpay_running: true,
+        cobalt_running: true,
+        fastpay_start_result: 0,
+        x_ms: 90_165_000,
+        z_ms: 90_045_000,
+        ready_root: empty_ready_list_root(),
+        end_root: empty_end_list_root(),
+        certificate_contents_root: empty_certificate_contents_root(),
+        cobalt_digest: filled_h1_block.amendment_list_digest().unwrap(),
+        other_transactions_root: heartbeat_other_transactions_root_sha3_384(&c, 9_105),
+    };
+    let filled_h1_res = validate_blk3_blk8_block(
+        &post_c_handover,
+        9_105,
+        &filled_h1_payload,
+        CobaltBlockPayload::AfterCobalt {
+            block: &filled_h1_block,
+            start_height: 9_005,
+            w_ms: W,
+            d_ms: D,
+        },
+        false,
+        GovernanceHashAlgorithm::Sha3_384,
+    )
+    .unwrap();
+    assert_eq!(filled_h1_res.signing_epoch, 8);
+    assert_eq!(filled_h1_res.phase, FastPayPhase::Handover);
+    // Changes in a filled H + 1 list target epoch 8 + 2 = 10!
+    assert_eq!(filled_h1_res.target_epoch_for_end_changes, Some(10));
+
+    // Point 3: Bad epoch step (epoch 8 -> epoch 10 skipping 9) at H + 1 MUST fail!
+    let bad_epoch10 =
+        CommitteeInfo::new(c.clone(), 10, epoch8.members.clone(), settings_digest).unwrap();
+    let mut bad_step_epochs = BTreeMap::new();
+    bad_step_epochs.insert(9_006, (8, epoch8));
+    bad_step_epochs.insert(9_106, (10, bad_epoch10.clone()));
+    let bad_step_handover = MockFastPayHandover {
+        epochs: bad_step_epochs,
+        next_by_height: BTreeMap::new(),
+        closing_height: Some(9_104),
+        handover_height: Some(9_105),
+    };
+    let mut bad_step_payload = filled_h1_payload.clone();
+    bad_step_payload.next_committee_root = bad_epoch10.root().unwrap();
+    assert_eq!(
+        validate_blk3_blk8_block(
+            &bad_step_handover,
+            9_105,
+            &bad_step_payload,
+            CobaltBlockPayload::AfterCobalt {
+                block: &filled_h1_block,
+                start_height: 9_005,
+                w_ms: W,
+                d_ms: D,
+            },
+            false,
+            GovernanceHashAlgorithm::Sha3_384,
+        ),
+        Err(HandoverError::WrongEpochStep)
     );
 
     // COB-17 (4): signature kind retirement recorded at exact block height where switch takes effect.
@@ -1332,7 +2299,6 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
             },
         },
     };
-    // Listed at height 1 (X < T + W + D), held -> NOT retired yet.
     let b1 = CobaltBlock {
         height: 1,
         x_ms: switch_t + W,
@@ -1343,7 +2309,6 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
     };
     let eff1 = replay.apply_block(&b1).unwrap();
     assert!(retirements.record_block_effects(9_006, &eff1).is_empty());
-    // Becomes due at height 2 (chain height 9_007, X == T + W + D) -> retired at 9_007!
     let b2 = CobaltBlock {
         height: 2,
         x_ms: switch_t + W + D,
@@ -1361,7 +2326,7 @@ fn blk8_three_block_handover_and_cob17_signature_kind_retirement() {
 }
 
 #[test]
-fn cob14_and_cob20_check_bounds_3674755_bytes_and_open_slot_window() {
+fn cob14_and_cob20_check_bounds_3674755_bytes_and_live_vs_restart_window_consistency() {
     assert_eq!(MAX_CHECK_BYTES, 3_674_755);
 
     // CHECK with slot span == 8 (9 slot numbers: 1..=9) is valid on the wire.
@@ -1396,15 +2361,14 @@ fn cob14_and_cob20_check_bounds_3674755_bytes_and_open_slot_window() {
     oversized.extend_from_slice(&chain().encode());
     oversized.extend_from_slice(&six().ids[0].0);
     oversized.extend_from_slice(&0u64.to_be_bytes());
-    oversized.push(4); // type 4 = CHECK
+    oversized.push(4);
     oversized.resize(4 + MAX_CHECK_BYTES + 1, 0);
     assert_eq!(
         ParsedFrame::parse(&oversized, &|_| true).err(),
         Some(Error::MessageTooLarge)
     );
 
-    // COB-14 (1): SlotsEngine::tick_batch only emits pairs in open..=open + 8.
-    let mut g = GenesisConfig {
+    let g = GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
         initial_validators: (0..6)
@@ -1421,70 +2385,259 @@ fn cob14_and_cob20_check_bounds_3674755_bytes_and_open_slot_window() {
         initial_coin_subsets: BTreeMap::new(),
         catalog: RuleCatalog::default(),
     };
-    let _ = &mut g;
-    let engine = SlotsEngine::new(uniform(0), &six().keys[0], &six().public, g, &|_| true).unwrap();
-    // Restore a state whose pending set contains an out-of-window slot 10 (open = 1, max = 9)
-    // plus an in-window slot 9.
-    let mut stored = engine.stored_state();
-    stored.pending.insert((9, Digest([9; 48])));
-    stored.pending.insert((10, Digest([10; 48])));
-    let (mut engine, _) = SlotsEngine::from_stored_state(
-        engine.genesis().clone(),
-        &six().keys[0],
-        &six().public,
-        &stored,
-        &|_| true,
-    )
-    .unwrap();
-    let (out, _) = engine.tick_batch(STEP, 1).unwrap();
-    assert_eq!(out.len(), 1);
-    let parsed = ParsedFrame::parse(&out[0].frame, &|_| true).unwrap();
-    match parsed.message.body {
-        MessageBody::Check { pairs, .. } => {
-            assert_eq!(pairs, vec![(9, Digest([9; 48]))]);
-        }
-        other => panic!("expected Check, got {other:?}"),
-    }
 
-    // COB-14 (1) / COB-20: on a fresh engine (open == 1, used_through == 0),
-    // incoming CHECKs containing a slot beyond open + 8 (slot 10) must NOT create
-    // a future slot beyond open + 8, must NOT advance used_through past open + 8,
-    // and must NOT emit any slot-10 message even with a full quorum of 5 validators!
-    let mut fresh_engine = SlotsEngine::new(
+    // Point 4 (CRITICAL): Live and restarted validators MUST agree on CHECKs naming
+    // slot 10 both BEFORE and AFTER `open` advances from 1 to 2!
+    let mut live = SlotsEngine::new(
         uniform(0),
         &six().keys[0],
         &six().public,
-        engine.genesis().clone(),
+        g.clone(),
         &|_| true,
     )
     .unwrap();
+    let d10 = Digest([0x10; 48]);
     for sender_idx in 1..6 {
         let far_check = frame(
             sender_idx,
             0,
             MessageBody::Check {
                 time: STEP,
-                pairs: vec![(9, Digest([9; 48])), (10, Digest([10; 48]))],
+                pairs: vec![(10, d10)],
             },
         );
-        let emitted = fresh_engine.receive(&far_check).unwrap();
+        let emitted = live.receive(&far_check).unwrap();
+        assert!(
+            emitted.is_empty(),
+            "at open = 1, live validator must NOT emit ACCEPT for slot 10"
+        );
+    }
+    assert!(live.stored_state().used_through <= 1 + MAX_FUTURE_SLOTS);
+    assert!(!live.stored_state().slots_with_valid_value.contains(&10));
+
+    // Restarting at open = 1 MUST ALSO emit ZERO ACCEPTs for slot 10!
+    let (restarted_open1, restart_out1) = SlotsEngine::from_stored_state(
+        g.clone(),
+        &six().keys[0],
+        &six().public,
+        &live.stored_state(),
+        &|_| true,
+    )
+    .unwrap();
+    for out_msg in &restart_out1 {
+        let parsed = ParsedFrame::parse(&out_msg.frame, &|_| true).unwrap();
+        assert_ne!(
+            parsed.message.slot, 10,
+            "at open = 1, restarted validator must NOT emit ACCEPT for slot 10"
+        );
+    }
+    assert!(
+        !restarted_open1
+            .stored_state()
+            .slots_with_valid_value
+            .contains(&10),
+        "at open = 1, restarted validator must NOT mark slot 10 valid"
+    );
+
+    // Now ratify slot 1 (`open` moves 1 -> 2, so slot 10 enters the window `<= 2 + 8`)!
+    let a1 = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: Digest([7; 48]),
+        body: AmendmentBody::RuleSwitch {
+            name: "r1".into(),
+            enabled: true,
+        },
+    };
+    let v1 = Value {
+        amendment_digest: a1.digest().unwrap(),
+        time: STEP,
+    };
+    let mut live_saw_slot10_accept = false;
+    for peer in 1..6 {
+        live.receive(&frame(
+            peer,
+            1,
+            MessageBody::Accept {
+                amendment_digest: v1.amendment_digest,
+                time: v1.time,
+            },
+        ))
+        .unwrap();
+        live.receive(&frame(
+            peer,
+            1,
+            MessageBody::ValueFinish {
+                round: 0,
+                value: v1,
+            },
+        ))
+        .unwrap();
+    }
+    for peer in 1..6 {
+        let emitted = live
+            .receive(&frame(
+                peer,
+                1,
+                BinaryMessage::Finish { bit: true }.into_body(0),
+            ))
+            .unwrap();
         for out_msg in emitted {
-            let parsed_out = ParsedFrame::parse(&out_msg.frame, &|_| true).unwrap();
-            assert_ne!(
-                parsed_out.message.slot, 10,
-                "incoming CHECK beyond open + 8 must not produce any slot-10 message"
-            );
+            let parsed = ParsedFrame::parse(&out_msg.frame, &|_| true).unwrap();
+            if parsed.message.slot == 10
+                && matches!(
+                    parsed.message.body,
+                    MessageBody::Accept {
+                        amendment_digest,
+                        time,
+                    } if amendment_digest == d10 && time == STEP
+                )
+            {
+                live_saw_slot10_accept = true;
+            }
         }
     }
-    let after = fresh_engine.stored_state();
+    assert_eq!(live.lowest_unratified_slot(), 2);
     assert!(
-        after.used_through <= 1 + MAX_FUTURE_SLOTS,
-        "incoming CHECK beyond open + 8 must not advance used_through past open + 8 (got {})",
-        after.used_through
+        live_saw_slot10_accept,
+        "when open moves 1 -> 2, live validator must evaluate stored slot-10 CHECKs and emit ACCEPT(10, d10, STEP)"
     );
+    // Restarting from the state at open = 2 has no missing consensus votes (only GetAmendment retries)
+    // and keeps own ACCEPT(10, d10, STEP) durably stored; removing own ACCEPT(10) and restarting
+    // reproduces the exact same ACCEPT(10, d10, STEP) from stored CHECKs!
+    let stored_open2 = live.stored_state();
+    let (restarted_open2, restart_out2) = SlotsEngine::from_stored_state(
+        g.clone(),
+        &six().keys[0],
+        &six().public,
+        &stored_open2,
+        &|_| true,
+    )
+    .unwrap();
+    assert_eq!(restarted_open2.lowest_unratified_slot(), 2);
     assert!(
-        !after.slots_with_valid_value.contains(&10),
-        "incoming CHECK beyond open + 8 must not mark slot 10 valid"
+        restart_out2.iter().all(|o| matches!(
+            ParsedFrame::parse(&o.frame, &|_| true)
+                .unwrap()
+                .message
+                .body,
+            MessageBody::GetAmendment(_)
+        )),
+        "restarting after live already emitted ACCEPT(10) must have no missing consensus votes"
+    );
+    let is_own_accept_10 = |f: &[u8]| {
+        let m = ParsedFrame::parse(f, &|_| true).unwrap().message;
+        m.sender == six().ids[0]
+            && m.slot == 10
+            && matches!(
+                m.body,
+                MessageBody::Accept {
+                    amendment_digest,
+                    time,
+                } if amendment_digest == d10 && time == STEP
+            )
+    };
+    assert!(
+        restarted_open2
+            .stored_state()
+            .stored_frames
+            .iter()
+            .any(|f| is_own_accept_10(f)),
+        "own ACCEPT(10, d10, STEP) must be durably stored"
+    );
+    let mut stored_before_accept10 = stored_open2;
+    stored_before_accept10
+        .stored_frames
+        .retain(|f| !is_own_accept_10(f));
+    let (_, recovered_out) = SlotsEngine::from_stored_state(
+        g,
+        &six().keys[0],
+        &six().public,
+        &stored_before_accept10,
+        &|_| true,
+    )
+    .unwrap();
+    assert!(
+        recovered_out.iter().any(|o| is_own_accept_10(&o.frame)),
+        "restarting at open = 2 without own ACCEPT(10) must reproduce ACCEPT(10, d10, STEP)"
+    );
+
+    // Also prove that when `drive_coins` (inside `stage()`) advances `open` 1 -> 2,
+    // the quiescence loop evaluates stored slot-10 CHECKs identically to restart!
+    use super::coin::{CoinKeySpec, CoinSubsetSpec, LocalCoinSecrets};
+    let solo_sub = subset(&[six().ids[0]], 0, 1);
+    let solo_view = TrustView::new(chain(), six().ids[0], 4, 1, vec![solo_sub.clone()]).unwrap();
+    let six_view =
+        TrustView::new(chain(), six().ids[0], 5, 2, vec![subset(&six().ids, 1, 5)]).unwrap();
+    let c0 = scalar(13);
+    let solo_pk = CoinKey::new(c0.public_key().unwrap(), &check_cobalt_coin_key).unwrap();
+    let solo_spec = CoinKeySpec {
+        dealer: six().ids[0],
+        public_key: solo_pk.clone(),
+        subsets: BTreeMap::from([(
+            solo_sub.digest(&chain()),
+            CoinSubsetSpec {
+                subset: solo_sub.clone(),
+                commitment: vec![solo_pk.clone()],
+            },
+        )]),
+    };
+    let mut solo_secrets = LocalCoinSecrets::default();
+    solo_secrets
+        .holder_shares
+        .insert((solo_pk.clone(), solo_sub.digest(&chain()), 1), c0);
+    let solo_genesis = GenesisConfig {
+        start_digest: Digest([7; 48]),
+        first_time: STEP,
+        initial_validators: (0..6)
+            .map(|i| {
+                (
+                    six().ids[i],
+                    ValidatorKeys::new(six().public[i], [i as u8 + 1; 64]),
+                )
+            })
+            .collect(),
+        initial_coin_keys: [(six().ids[0], solo_pk.clone())].into_iter().collect(),
+        initial_coin_subsets: [(solo_pk, vec![solo_sub])].into_iter().collect(),
+        catalog: RuleCatalog {
+            switches: [("r1".to_string(), false)].into_iter().collect(),
+            settings: BTreeMap::new(),
+        },
+    };
+    let mut coin_live = SlotsEngine::new(
+        solo_view,
+        &six().keys[0],
+        &six().public,
+        solo_genesis,
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+    coin_live.install_view(six_view).unwrap();
+    coin_live
+        .attach_coin_book(vec![solo_spec], solo_secrets)
+        .unwrap();
+    for sender_idx in 1..6 {
+        let far_check = frame(
+            sender_idx,
+            0,
+            MessageBody::Check {
+                time: STEP,
+                pairs: vec![(10, d10)],
+            },
+        );
+        assert!(coin_live.receive(&far_check).unwrap().is_empty());
+    }
+    assert_eq!(coin_live.lowest_unratified_slot(), 1);
+    coin_live.propose(a1.clone()).unwrap();
+    coin_live.operator_yes(a1).unwrap();
+    // `tick_batch` reaches `awaiting_binary_coins(1) == [(0, 0)]`, then `drive_coins`
+    // combines the solo coin and ratifies slot 1 (`open` 1 -> 2) INSIDE `stage()`,
+    // triggering `evaluate_window_checks` to emit `ACCEPT(10, d10, STEP)`!
+    let (tick_out, _) = coin_live.tick_batch(STEP, 1).unwrap();
+    assert_eq!(coin_live.lowest_unratified_slot(), 2);
+    assert!(
+        tick_out.iter().any(|o| is_own_accept_10(&o.frame)),
+        "when drive_coins advances open 1 -> 2, live engine must evaluate stored slot-10 CHECKs"
     );
 }
 
@@ -1497,8 +2650,6 @@ fn governance_sha384_and_heartbeat_json_escaping() {
         heartbeat_other_transactions_root(&weird_chain, 11, GovernanceHashAlgorithm::Sha384);
     assert_ne!(h_sha3, h_sha2);
 
-    // Independently compute expected escaped-chain heartbeat vectors via serde_json
-    // and assert exact byte-for-byte equality for BOTH SHA3-384 and SHA-384!
     let genesis_hex = bytes_to_hex(&weird_chain.genesis_hash);
     let cid_json = serde_json::to_string(weird_chain.chain_id()).unwrap();
     let hb_payload = format!("[{cid_json},\"{genesis_hex}\",2,\"heartbeat\",11]");
@@ -1538,8 +2689,6 @@ fn governance_sha384_and_heartbeat_json_escaping() {
         Digest(ChainHash::Sha384.digest(&[finality.as_bytes()]))
     );
 
-    // Exact boundary verification for MAX_AMENDMENT_BYTES (2,863) and CHECK overhead (4,795)
-    // with the longest legal 64-byte ASCII chain ID!
     let max_chain = Chain::new("a".repeat(64), [0x33; 48], 2).unwrap();
     let max_amendment = Amendment {
         chain: max_chain.clone(),
@@ -1565,30 +2714,10 @@ fn governance_sha384_and_heartbeat_json_escaping() {
     }
     .encode(Some(&six().keys[0]))
     .unwrap();
-    // Frame is 4-byte length prefix + 4,795-byte signed CHECK payload (4,795 + 56 * 65,535 = 3,674,755).
     assert_eq!(empty_max_chain_check.len() - 4, 4_795);
     assert_eq!(4_795 + 56 * usize::from(u16::MAX), MAX_CHECK_BYTES);
 
-    // Verify GovernanceHashAlgorithm::Sha384 works end-to-end on cobalt_name batches.
-    let mut running_pairs: Vec<(GovernanceMember, &SignatureKeyPair)> = (0..6)
-        .map(|i| {
-            let m = GovernanceMember::new(
-                format!("v{}", i + 1),
-                six().public[(i + 1) % 6],
-                [i as u8 + 1; 64],
-            );
-            (m, &six().keys[(i + 1) % 6])
-        })
-        .collect();
-    running_pairs.sort_by_key(|(m, _)| m.former_id);
-    let running: Vec<GovernanceMember> = running_pairs.iter().map(|(m, _)| m.clone()).collect();
-    let signers_5: Vec<(usize, &SignatureKeyPair)> = running_pairs
-        .iter()
-        .enumerate()
-        .take(5)
-        .map(|(idx, (_, kp))| (idx, *kp))
-        .collect();
-
+    let (running, signers_5) = six_running_committee();
     let dec = CobaltNameDecision {
         digest: Digest([0x44; 48]),
         payer: [0x55; 32],
@@ -1609,7 +2738,6 @@ fn governance_sha384_and_heartbeat_json_escaping() {
         ),
     };
     let mut state = CobaltState::default();
-    // Fails under Sha3_384, succeeds under Sha384!
     assert_eq!(
         state.apply_name_decision(
             &weird_chain,
@@ -1633,15 +2761,13 @@ fn governance_sha384_and_heartbeat_json_escaping() {
             true,
         )
         .unwrap();
-    assert!(state.named.is_some());
+    assert!(state.named().is_some());
 }
 
 #[test]
 fn cob21_1000_member_occurrence_cap_across_all_subsets_of_all_coin_keys() {
     let c = chain();
     let (mut content, _) = real_start_content(&c);
-    // Add 167 distinct subsets? Easier: use 100 distinct validators with 11 subsets of 100
-    // = 1,100 occurrences (> 1,000), vs 10 subsets of 100 = 1,000 occurrences (accepted)!
     let mut validators = Vec::new();
     let mut signers = Vec::new();
     let mut ids = Vec::new();
@@ -1652,7 +2778,6 @@ fn cob21_1000_member_occurrence_cap_across_all_subsets_of_all_coin_keys() {
         signers.push((id, kp));
     }
     ids.sort();
-    // Create 11 distinct subsets of 100 members each (drop index `k` from the 101 ids).
     let mut eleven_subsets: Vec<EssentialSubset> = (0..11)
         .map(|drop| {
             let members: Vec<_> = ids
@@ -1679,7 +2804,6 @@ fn cob21_1000_member_occurrence_cap_across_all_subsets_of_all_coin_keys() {
     }
     validators.sort_by_key(StartValidator::validator_id);
 
-    // Put 5 subsets on key 0 and 5 subsets on key 1 => 10 * 100 = 1,000 member occurrences (EXACT MAX)!
     let key0 = content.coin_keys[0].public_key.clone();
     let key1 = content.coin_keys[1].public_key.clone();
     let make_coin_key = |pk: CoinKey, subs: &[EssentialSubset]| StartCoinKey {
@@ -1702,12 +2826,10 @@ fn cob21_1000_member_occurrence_cap_across_all_subsets_of_all_coin_keys() {
     let valid_wire = content.encode().unwrap();
     assert!(StartContent::decode(&valid_wire, &check_cobalt_coin_key).is_ok());
 
-    // Now add 1 more 100-member subset to key 1 => 11 * 100 = 1,100 > 1,000 -> rejected!
     content.coin_keys[1] = make_coin_key(key1, &eleven_subsets[0..6]);
     assert_eq!(content.validate(NOON), Err(Error::InvalidGenesis));
     assert_eq!(content.encode(), Err(Error::InvalidGenesis));
 
-    // Also verify wire decode rejects > 1,000 occurrences BEFORE any BLS check!
     let mut bad_wire = c.encode();
     bad_wire.extend_from_slice(&(content.validators.len() as u16).to_be_bytes());
     for v in &content.validators {

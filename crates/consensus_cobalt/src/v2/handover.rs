@@ -10,13 +10,14 @@ use postfiat_crypto_provider::{
 };
 
 use super::blocks::{AppliedBlockEffects, CobaltBlock, FastPayPhase};
+use super::slots::CHECK_INTERVAL_MS as STEP;
 use super::start_state::{
-    escape_json_str, CommitteeTarget, GovernanceHashAlgorithm, GovernanceMember,
-    ML_DSA_87_SCHEME_TAG,
+    escape_json_str, BlockCInstallation, CommitteeTarget, GovernanceHashAlgorithm,
+    GovernanceMember, ML_DSA_87_SCHEME_TAG,
 };
 use super::wire::{
-    amendment_list_digest, validate_bridge_key, AmendmentBody, BridgeKey, Chain, Digest, Error,
-    PublicKey, ValidatorId,
+    amendment_list_digest, validate_block_key, validate_bridge_key, AmendmentBody, BridgeKey,
+    Chain, Digest, Error, PublicKey, ValidatorId,
 };
 
 pub const FASTPAY_COMMITTEE_TAG: &str = "postfiat.fastpay.committee.v2";
@@ -60,7 +61,10 @@ pub enum HandoverError {
     WrongFastPayFlags,
     WrongCobaltRunningFlag,
     WrongCobaltDigest,
+    WrongBlockHeight,
+    WrongX,
     WrongZ,
+    WrongEpochStep,
     WrongSigningDomain,
     MissingClockRoot,
     WrongSigningEpoch,
@@ -181,7 +185,7 @@ impl CommitteeInfo {
         let mut block_keys = BTreeSet::new();
         let mut bridge_keys = BTreeSet::new();
         for m in &self.members {
-            signature::validate_public_key(MlDsa87, m.block_key.as_ref())
+            validate_block_key(m.block_key.as_ref())
                 .map_err(|_| HandoverError::InvalidCommittee)?;
             validate_bridge_key(&m.bridge_key).map_err(|_| HandoverError::InvalidCommittee)?;
             if !block_keys.insert(m.block_key.as_ref()) || !bridge_keys.insert(&m.bridge_key) {
@@ -288,7 +292,7 @@ pub struct NextCommitteeInfo {
 
 /// Small FastPay handover interface required by Cobalt STEP 7B (Issue #925):
 /// - epoch and committee at a height
-/// - next committee
+/// - next committee (and closing state) at a height
 /// - "this block is H" (closing height)
 /// - "this block is H + 1" (handover height)
 pub trait FastPayHandover {
@@ -297,8 +301,10 @@ pub trait FastPayHandover {
     /// At `H + 2`, this is the incoming epoch and committee.
     fn epoch_and_committee_at(&self, height: u64) -> Option<(u64, CommitteeInfo)>;
 
-    /// Next committee (incoming candidate and whether the current epoch is closing).
-    fn next_committee(&self) -> Option<NextCommitteeInfo>;
+    /// Next committee (incoming candidate and whether the current epoch is closing
+    /// as of `height`, after processing `height`'s Ready/End words). Taking `height`
+    /// ensures live execution and historical replay agree identically.
+    fn next_committee_at(&self, height: u64) -> Option<NextCommitteeInfo>;
 
     /// True if `height` is the closing height `H` (where End reaches quorum).
     fn is_closing_height(&self, height: u64) -> bool;
@@ -316,7 +322,7 @@ pub fn phase_at_height(handover: &dyn FastPayHandover, height: u64) -> FastPayPh
         FastPayPhase::Closing
     } else if let (Some((signing_epoch, _)), Some(next)) = (
         handover.epoch_and_committee_at(height),
-        handover.next_committee(),
+        handover.next_committee_at(height),
     ) {
         if next.closing && Some(next.incoming.epoch) == signing_epoch.checked_add(1) {
             FastPayPhase::Closing
@@ -329,26 +335,33 @@ pub fn phase_at_height(handover: &dyn FastPayHandover, height: u64) -> FastPayPh
 }
 
 /// Expected `next_committee_root` in the BLK-3 payload at `height`:
-/// - At `H + 1` (handover): incoming committee root for `H + 2`.
+/// - At `H + 1` (handover): incoming committee root for `H + 2` (and verifies epoch step `+ 1`).
 /// - Otherwise (including `H`): the running committee root signing `height`.
 pub fn expected_next_committee_root(
     handover: &dyn FastPayHandover,
     height: u64,
 ) -> Result<Digest, HandoverError> {
+    let (signing_epoch, running) = handover
+        .epoch_and_committee_at(height)
+        .ok_or(HandoverError::MissingCommittee { height })?;
+    if running.epoch != signing_epoch {
+        return Err(HandoverError::WrongEpochStep);
+    }
     if handover.is_handover_height(height) {
         let next_height = height
             .checked_add(1)
             .ok_or(HandoverError::MissingCommittee { height })?;
-        let (_, incoming) = handover.epoch_and_committee_at(next_height).ok_or(
+        let (incoming_epoch, incoming) = handover.epoch_and_committee_at(next_height).ok_or(
             HandoverError::MissingCommittee {
                 height: next_height,
             },
         )?;
+        if Some(incoming_epoch) != signing_epoch.checked_add(1) || incoming.epoch != incoming_epoch
+        {
+            return Err(HandoverError::WrongEpochStep);
+        }
         incoming.root()
     } else {
-        let (_, running) = handover
-            .epoch_and_committee_at(height)
-            .ok_or(HandoverError::MissingCommittee { height })?;
         running.root()
     }
 }
@@ -606,14 +619,21 @@ impl Blk3Vote {
     pub fn verify_finality_quorum(
         handover: &dyn FastPayHandover,
         header: &Blk3Header,
+        expected_epoch: u64,
         view: u64,
         votes: &[Blk3Vote],
     ) -> Result<Digest, HandoverError> {
-        let (expected_epoch, committee) = handover.epoch_and_committee_at(header.height).ok_or(
+        let (handover_epoch, committee) = handover.epoch_and_committee_at(header.height).ok_or(
             HandoverError::MissingCommittee {
                 height: header.height,
             },
         )?;
+        if handover_epoch != expected_epoch
+            || committee.epoch != expected_epoch
+            || header.domain.committee_epoch != expected_epoch
+        {
+            return Err(HandoverError::WrongSigningEpoch);
+        }
         if header.domain.chain_id != committee.chain.chain_id()
             || header.domain.genesis_hash != committee.chain.genesis_hash
             || header.domain.protocol_version != committee.chain.protocol_version
@@ -623,15 +643,20 @@ impl Blk3Vote {
         if header.time_and_late_votes_root.is_none() {
             return Err(HandoverError::MissingClockRoot);
         }
-        if header.domain.committee_epoch != expected_epoch {
-            return Err(HandoverError::WrongSigningEpoch);
-        }
         let expected_root = committee.root()?;
         if header.domain.committee_root != expected_root {
             return Err(HandoverError::WrongSigningCommitteeRoot);
         }
-        let block_id = header.fastpay_block_id();
+        // Cheap checks on quorum, vote fields, duplicates and membership BEFORE any ML-DSA verify.
+        let need = committee.quorum();
+        if votes.len() < need {
+            return Err(HandoverError::InsufficientVotes {
+                have: votes.len(),
+                need,
+            });
+        }
         let mut seen = BTreeSet::new();
+        let mut resolved = Vec::with_capacity(votes.len());
         for vote in votes {
             if vote.view != view {
                 return Err(HandoverError::WrongVoteHeight);
@@ -651,6 +676,10 @@ impl Blk3Vote {
             let member = committee
                 .member_by_id(&vote.validator_id)
                 .ok_or(HandoverError::UnknownSigner)?;
+            resolved.push((member, vote));
+        }
+        let block_id = header.fastpay_block_id();
+        for (member, vote) in resolved {
             let signing = Self::signing_bytes(
                 header,
                 block_id,
@@ -668,13 +697,6 @@ impl Blk3Vote {
             )
             .map_err(|_| HandoverError::InvalidSignature)?;
         }
-        let need = committee.quorum();
-        if seen.len() < need {
-            return Err(HandoverError::InsufficientVotes {
-                have: seen.len(),
-                need,
-            });
-        }
         Ok(block_id)
     }
 }
@@ -684,12 +706,20 @@ impl Blk3Vote {
 pub enum CobaltBlockPayload<'a> {
     /// Before Block C: `cobalt_running = 0`, `z_ms = 0`, `cobalt_digest = [0; 48]`.
     BeforeCobalt,
-    /// Block C itself (handover `H + 1` installing Cobalt): `cobalt_running = 1`,
-    /// `z_ms = floor((X_C - W) / 15_000) * 15_000`, `cobalt_digest = start_digest`.
-    StartBlockC { start_digest: Digest, z_ms: u64 },
-    /// After Block C: `cobalt_running = 1`, `z_ms = block.fields.z_ms`,
-    /// `cobalt_digest = amendment_list_digest(&block.fields.listed)`.
-    AfterCobalt(&'a CobaltBlock),
+    /// Block C itself (handover `H + 1` installing Cobalt): binds `height`, `x_ms`,
+    /// `z_ms = floor((X_C - W) / 15_000) * 15_000`, `W + D < X_C`, and `start_digest`.
+    StartBlockC(&'a BlockCInstallation),
+    /// After Block C: binds `height == start_height + block.height` (matching
+    /// `BlockReplayState`'s 1-based post-C heights), `x_ms`, 15 s grid and
+    /// `[Z + W, Z + W + D]` bounds of `z_ms`, and `postfiat.cobalt.amendments.v2`
+    /// digest of `listed`.
+    AfterCobalt {
+        block: &'a CobaltBlock,
+        /// Height of Block C (`cobalt.state.active.start_height`).
+        start_height: u64,
+        w_ms: u64,
+        d_ms: u64,
+    },
 }
 
 /// Summary returned by `validate_blk3_blk8_block` for a block at `height`.
@@ -702,13 +732,18 @@ pub struct Blk8ValidationSummary {
     pub payload_hash: Digest,
 }
 
+fn floor_step(x: u64) -> u64 {
+    x - x % STEP
+}
+
 /// Verify BLK-1 / BLK-3 / BLK-8 / COB-17 (5)-(6) / COB-21 (5) header and
 /// handover invariants against the small `FastPayHandover` interface:
 /// - At `H` (closing): outgoing epoch signs, `next_committee_root` stays outgoing,
 ///   end-of-block changes target `epoch + 2`.
-/// - At `H + 1` (handover): empty block (empty Ready, End, certificate lists and
-///   no non-heartbeat transactions), outgoing epoch still signs, `next_committee_root`
-///   names incoming epoch `epoch + 1`, end-of-block changes target `epoch + 2`.
+/// - At `H + 1` (handover): empty block (empty Ready, End, certificate lists,
+///   no non-heartbeat transactions, and heartbeat `other_transactions_root`),
+///   outgoing epoch still signs, `next_committee_root` names incoming epoch
+///   `epoch + 1`, end-of-block changes target `epoch + 2`.
 /// - At `H + 2`: incoming epoch `epoch + 1` signs.
 pub fn validate_blk3_blk8_block(
     handover: &dyn FastPayHandover,
@@ -716,10 +751,19 @@ pub fn validate_blk3_blk8_block(
     payload: &Blk3PayloadInputs,
     cobalt: CobaltBlockPayload<'_>,
     has_other_transactions: bool,
+    hash_alg: GovernanceHashAlgorithm,
 ) -> Result<Blk8ValidationSummary, HandoverError> {
-    let (signing_epoch, _) = handover
+    let (signing_epoch, running_committee) = handover
         .epoch_and_committee_at(height)
         .ok_or(HandoverError::MissingCommittee { height })?;
+    if running_committee.epoch != signing_epoch {
+        return Err(HandoverError::WrongEpochStep);
+    }
+    if let Some(next) = handover.next_committee_at(height) {
+        if Some(next.incoming.epoch) != signing_epoch.checked_add(1) {
+            return Err(HandoverError::WrongEpochStep);
+        }
+    }
     let expected_next_root = expected_next_committee_root(handover, height)?;
     if payload.next_committee_root != expected_next_root {
         return Err(HandoverError::WrongNextCommitteeRoot);
@@ -733,7 +777,9 @@ pub fn validate_blk3_blk8_block(
         && (has_other_transactions
             || payload.ready_root != empty_ready_list_root()
             || payload.end_root != empty_end_list_root()
-            || payload.certificate_contents_root != empty_certificate_contents_root())
+            || payload.certificate_contents_root != empty_certificate_contents_root()
+            || payload.other_transactions_root
+                != heartbeat_other_transactions_root(&running_committee.chain, height, hash_alg))
     {
         return Err(HandoverError::NonEmptyHandoverBlock);
     }
@@ -750,25 +796,53 @@ pub fn validate_blk3_blk8_block(
                 return Err(HandoverError::WrongCobaltDigest);
             }
         }
-        CobaltBlockPayload::StartBlockC { start_digest, z_ms } => {
-            if !is_handover {
+        CobaltBlockPayload::StartBlockC(inst) => {
+            if !is_handover || !payload.cobalt_running {
                 return Err(HandoverError::WrongCobaltRunningFlag);
             }
-            if !payload.cobalt_running {
-                return Err(HandoverError::WrongCobaltRunningFlag);
+            if inst.height() != height {
+                return Err(HandoverError::WrongBlockHeight);
             }
-            if payload.z_ms != z_ms {
+            if payload.x_ms != inst.x_ms() {
+                return Err(HandoverError::WrongX);
+            }
+            let w_ms = inst.content().w_ms;
+            let d_ms = inst.content().d_ms;
+            if w_ms.checked_add(d_ms).is_none_or(|sum| sum >= payload.x_ms) {
                 return Err(HandoverError::WrongZ);
             }
-            if payload.cobalt_digest != start_digest {
+            let expected_z = floor_step(payload.x_ms - w_ms);
+            if payload.z_ms != inst.z_ms()
+                || payload.z_ms != expected_z
+                || !payload.z_ms.is_multiple_of(STEP)
+            {
+                return Err(HandoverError::WrongZ);
+            }
+            if payload.cobalt_digest != inst.start_digest() {
                 return Err(HandoverError::WrongCobaltDigest);
             }
         }
-        CobaltBlockPayload::AfterCobalt(block) => {
+        CobaltBlockPayload::AfterCobalt {
+            block,
+            start_height,
+            w_ms,
+            d_ms,
+        } => {
             if !payload.cobalt_running {
                 return Err(HandoverError::WrongCobaltRunningFlag);
             }
-            if payload.z_ms != block.fields.z_ms {
+            if block.height == 0 || start_height.checked_add(block.height) != Some(height) {
+                return Err(HandoverError::WrongBlockHeight);
+            }
+            if payload.x_ms != block.x_ms {
+                return Err(HandoverError::WrongX);
+            }
+            if payload.z_ms != block.fields.z_ms || !payload.z_ms.is_multiple_of(STEP) {
+                return Err(HandoverError::WrongZ);
+            }
+            let earliest = u128::from(payload.z_ms) + u128::from(w_ms);
+            let latest = earliest + u128::from(d_ms);
+            if u128::from(payload.x_ms) < earliest || u128::from(payload.x_ms) > latest {
                 return Err(HandoverError::WrongZ);
             }
             let expected_digest = amendment_list_digest(&block.fields.listed)
