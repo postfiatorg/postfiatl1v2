@@ -9,6 +9,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use postfiat_crypto_provider::SignatureKeyPair;
+use postfiat_types::pq_proof_quota::{
+    validate_pq_quota_pair, validate_proof_count_step, GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
+    GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1, PQ_QUOTA_LAUNCH_PROOFS,
+    PQ_QUOTA_LAUNCH_VERIFY_UNITS, PQ_QUOTA_MAX_PROOFS, PQ_QUOTA_MAX_VERIFY_UNITS,
+    PQ_QUOTA_MIN_PROOFS, PQ_QUOTA_MIN_VERIFY_UNITS,
+};
 
 use super::binary::{BinaryRun, CoinDecision};
 pub use super::broadcast::Outbound;
@@ -68,8 +74,17 @@ pub struct SettingRule {
     pub widened: Option<(String, u64, u64)>,
 }
 
+/// COB-11 built-in PQ proof-count setting (`pq-proof-block-quota-v1.md` §B.3.4).
+pub const PQ_MAX_PROOFS_SETTING: &str = GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1;
+/// COB-11 built-in PQ verify-unit setting (`pq-proof-block-quota-v1.md` §B.3.4).
+pub const PQ_MAX_VERIFY_UNITS_SETTING: &str = GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1;
+
 /// Closed set of effects. Names are opaque. A switch can enable a setting
 /// or widen its bounds. Neither table can express a validator restriction.
+///
+/// Production chains construct this via [`RuleCatalog::built_in`],
+/// [`RuleCatalog::built_in_with_pq_quota`], or [`RuleCatalog::built_in_from_pq_quota`];
+/// custom struct literals exist for generic COB-11 switch/widening tests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleCatalog {
     pub switches: BTreeMap<String, bool>,
@@ -77,6 +92,95 @@ pub struct RuleCatalog {
 }
 
 impl RuleCatalog {
+    /// COB-11 built-in catalog initialized at the spec launch PQ quota `(4, 1_024)`.
+    /// Contains only the settings whose spec pins both exact ASCII name and static
+    /// bounds; every other setting or rule switch name is absent and refused as unknown.
+    pub fn built_in() -> Self {
+        const {
+            assert!(PQ_QUOTA_MIN_PROOFS == 1);
+            assert!(PQ_QUOTA_MAX_PROOFS == 16);
+            assert!(PQ_QUOTA_MIN_PROOFS <= PQ_QUOTA_LAUNCH_PROOFS);
+            assert!(PQ_QUOTA_LAUNCH_PROOFS <= PQ_QUOTA_MAX_PROOFS);
+            assert!(PQ_QUOTA_MIN_VERIFY_UNITS <= PQ_QUOTA_LAUNCH_VERIFY_UNITS);
+            assert!(PQ_QUOTA_LAUNCH_VERIFY_UNITS <= PQ_QUOTA_MAX_VERIFY_UNITS);
+            assert!(
+                PQ_QUOTA_LAUNCH_VERIFY_UNITS
+                    >= PQ_QUOTA_LAUNCH_PROOFS
+                        * postfiat_types::pq_proof_quota::PQ_VERIFY_UNITS_SHIELD
+            );
+        }
+        Self {
+            switches: BTreeMap::new(),
+            settings: BTreeMap::from([
+                (
+                    PQ_MAX_PROOFS_SETTING.to_string(),
+                    SettingRule {
+                        initial: PQ_QUOTA_LAUNCH_PROOFS,
+                        min: PQ_QUOTA_MIN_PROOFS,
+                        max: PQ_QUOTA_MAX_PROOFS,
+                        required_switch: None,
+                        widened: None,
+                    },
+                ),
+                (
+                    PQ_MAX_VERIFY_UNITS_SETTING.to_string(),
+                    SettingRule {
+                        initial: PQ_QUOTA_LAUNCH_VERIFY_UNITS,
+                        min: PQ_QUOTA_MIN_VERIFY_UNITS,
+                        max: PQ_QUOTA_MAX_VERIFY_UNITS,
+                        required_switch: None,
+                        widened: None,
+                    },
+                ),
+            ]),
+        }
+    }
+
+    /// COB-11 built-in catalog with explicit initial `(P, U_cap)` values validated
+    /// against `pq-proof-block-quota-v1.md` §B.3.4 bounds and `U_cap >= 255 * P` coupling.
+    pub fn built_in_with_pq_quota(
+        initial_proofs: u64,
+        initial_verify_units: u64,
+    ) -> Result<Self, Error> {
+        validate_pq_quota_pair(initial_proofs, initial_verify_units)
+            .map_err(|_| Error::InvalidGenesis)?;
+        let catalog = Self {
+            switches: BTreeMap::new(),
+            settings: BTreeMap::from([
+                (
+                    PQ_MAX_PROOFS_SETTING.to_string(),
+                    SettingRule {
+                        initial: initial_proofs,
+                        min: PQ_QUOTA_MIN_PROOFS,
+                        max: PQ_QUOTA_MAX_PROOFS,
+                        required_switch: None,
+                        widened: None,
+                    },
+                ),
+                (
+                    PQ_MAX_VERIFY_UNITS_SETTING.to_string(),
+                    SettingRule {
+                        initial: initial_verify_units,
+                        min: PQ_QUOTA_MIN_VERIFY_UNITS,
+                        max: PQ_QUOTA_MAX_VERIFY_UNITS,
+                        required_switch: None,
+                        widened: None,
+                    },
+                ),
+            ]),
+        };
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Initial setting values defined by this catalog, matching `SlotState::start`.
+    pub fn initial_settings(&self) -> BTreeMap<String, u64> {
+        self.settings
+            .iter()
+            .map(|(name, rule)| (name.clone(), rule.initial))
+            .collect()
+    }
+
     fn validate(&self) -> Result<(), Error> {
         for name in self.switches.keys().chain(self.settings.keys()) {
             if !name.is_ascii() || name.len() > u8::MAX as usize {
@@ -96,6 +200,29 @@ impl RuleCatalog {
             {
                 return Err(Error::InvalidGenesis);
             }
+        }
+        match (
+            self.settings.get(PQ_MAX_PROOFS_SETTING),
+            self.settings.get(PQ_MAX_VERIFY_UNITS_SETTING),
+        ) {
+            (Some(proofs), Some(units)) => {
+                if proofs.min < PQ_QUOTA_MIN_PROOFS
+                    || proofs.max > PQ_QUOTA_MAX_PROOFS
+                    || units.min < PQ_QUOTA_MIN_VERIFY_UNITS
+                    || units.max > PQ_QUOTA_MAX_VERIFY_UNITS
+                    || proofs.widened.as_ref().is_some_and(|(_, lo, hi)| {
+                        *lo < PQ_QUOTA_MIN_PROOFS || *hi > PQ_QUOTA_MAX_PROOFS
+                    })
+                    || units.widened.as_ref().is_some_and(|(_, lo, hi)| {
+                        *lo < PQ_QUOTA_MIN_VERIFY_UNITS || *hi > PQ_QUOTA_MAX_VERIFY_UNITS
+                    })
+                    || validate_pq_quota_pair(proofs.initial, units.initial).is_err()
+                {
+                    return Err(Error::InvalidGenesis);
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(Error::InvalidGenesis),
+            (None, None) => {}
         }
         Ok(())
     }
@@ -182,6 +309,33 @@ impl SlotState {
         })
     }
 
+    /// Check COB-11 eligibility of an amendment body against this projected slot state.
+    pub fn is_eligible(&self, catalog: &RuleCatalog, body: &AmendmentBody) -> bool {
+        self.eligible(catalog, body)
+    }
+
+    fn setting_transition_allowed(&self, name: &str, value: u64) -> bool {
+        match name {
+            PQ_MAX_PROOFS_SETTING => {
+                let (Some(&old_p), Some(&cur_u)) = (
+                    self.settings.get(PQ_MAX_PROOFS_SETTING),
+                    self.settings.get(PQ_MAX_VERIFY_UNITS_SETTING),
+                ) else {
+                    return false;
+                };
+                validate_proof_count_step(old_p, value).is_ok()
+                    && validate_pq_quota_pair(value, cur_u).is_ok()
+            }
+            PQ_MAX_VERIFY_UNITS_SETTING => {
+                let Some(&cur_p) = self.settings.get(PQ_MAX_PROOFS_SETTING) else {
+                    return false;
+                };
+                validate_pq_quota_pair(cur_p, value).is_ok()
+            }
+            _ => true,
+        }
+    }
+
     fn eligible(&self, catalog: &RuleCatalog, body: &AmendmentBody) -> bool {
         match body {
             // COB-11: this arm never consults any rule or setting.
@@ -234,6 +388,7 @@ impl SlotState {
                             .is_none_or(|s| self.switches.get(s) == Some(&true))
                             && r.in_range(*value, &self.switches)
                             && self.settings.get(name) != Some(value)
+                            && self.setting_transition_allowed(name, *value)
                     })
             }
         }

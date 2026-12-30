@@ -54,6 +54,17 @@ pub fn is_pq_quota_governance_kind(kind: &str) -> bool {
     )
 }
 
+/// PQ quota parameters whose ownership transfers from legacy governance to
+/// Cobalt v2 starting at Block C (COB-11). Activation-height gates stay outside
+/// Cobalt settings.
+pub fn is_cobalt_owned_pq_quota_setting(kind: &str) -> bool {
+    matches!(
+        kind,
+        GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1
+            | GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1
+    )
+}
+
 pub fn validate_quota_value(kind: &str, value: u32) -> Result<(), PqQuotaError> {
     let n = u64::from(value);
     let valid = match kind {
@@ -181,18 +192,7 @@ impl Default for PqBlockQuota {
 }
 impl PqBlockQuota {
     pub fn new(proofs: u64, units: u64) -> Result<Self, PqQuotaError> {
-        if !(1..=PQ_QUOTA_MAX_PROOFS).contains(&proofs)
-            || !(PQ_QUOTA_MIN_VERIFY_UNITS..=PQ_QUOTA_MAX_VERIFY_UNITS).contains(&units)
-        {
-            return Err(GovernanceRange);
-        }
-        if units
-            < proofs
-                .checked_mul(PQ_VERIFY_UNITS_SHIELD)
-                .ok_or(MeterOverflow)?
-        {
-            return Err(GovernanceCoupling);
-        }
+        validate_pq_quota_pair(proofs, units)?;
         Ok(Self {
             max_pq_proofs_per_block: proofs,
             max_pq_verify_units_per_block: units,
@@ -201,6 +201,21 @@ impl PqBlockQuota {
                 .ok_or(MeterOverflow)?,
         })
     }
+}
+pub fn validate_pq_quota_pair(proofs: u64, units: u64) -> Result<(), PqQuotaError> {
+    if !(1..=PQ_QUOTA_MAX_PROOFS).contains(&proofs)
+        || !(PQ_QUOTA_MIN_VERIFY_UNITS..=PQ_QUOTA_MAX_VERIFY_UNITS).contains(&units)
+    {
+        return Err(GovernanceRange);
+    }
+    if units
+        < proofs
+            .checked_mul(PQ_VERIFY_UNITS_SHIELD)
+            .ok_or(MeterOverflow)?
+    {
+        return Err(GovernanceCoupling);
+    }
+    Ok(())
 }
 pub fn validate_proof_count_step(old: u64, new: u64) -> Result<(), PqQuotaError> {
     if !(1..=16).contains(&new) {
@@ -676,6 +691,98 @@ impl GovernanceState {
         Ok(schedule[schedule.partition_point(|(due, _)| *due <= height) - 1].1)
     }
 
+    /// Carryover quota handed from legacy governance to Cobalt v2 at Block C.
+    /// Returns the active pre-C quota in force at height `C - 1`. Any pre-C
+    /// legacy amendment included in `[C - 64, C - 1]` (whose 64-block lead
+    /// would land at `due >= C`) remains valid historical pre-C inclusion data
+    /// but is NOT carried over and never takes effect once Cobalt owns the
+    /// parameters from Block C onward.
+    pub fn pq_block_quota_for_cobalt_start(
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        cobalt_start_height: u64,
+    ) -> Result<PqBlockQuota, PqQuotaError> {
+        let pre_c_height = cobalt_start_height.checked_sub(1).ok_or(LocalUnavailable)?;
+        self.pq_block_quota_at(chain, genesis, protocol, pre_c_height)
+    }
+
+    /// Single-owner PQ quota schedule across the Block C boundary (for congestion
+    /// pricing target `floor(U_cap / 2)` and checkpoint/recovery cache identity):
+    /// - Before Block C (`cobalt_start_height` is `None`): requires empty
+    ///   `cobalt_changes` (else fails closed with `LocalUnavailable`) and returns
+    ///   the pure legacy schedule.
+    /// - With Block C (`Some(c)`): truncates any legacy entry with `due >= c`
+    ///   and appends validated post-C Cobalt quota transitions (`h >= c`,
+    ///   strictly increasing heights, valid bounds and `U_cap >= 255 * P`).
+    pub fn pq_quota_schedule_with_cobalt(
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        cobalt_start_height: Option<u64>,
+        cobalt_changes: &[(u64, PqBlockQuota)],
+    ) -> Result<Vec<(u64, PqBlockQuota)>, PqQuotaError> {
+        let mut schedule = self.pq_quota_schedule(chain, genesis, protocol)?;
+        let Some(c) = cobalt_start_height else {
+            if !cobalt_changes.is_empty() {
+                return Err(LocalUnavailable);
+            }
+            return Ok(schedule);
+        };
+        if c == 0 {
+            return Err(LocalUnavailable);
+        }
+        schedule.retain(|(due, _)| *due < c);
+        let mut prev_h: Option<u64> = None;
+        for &(h, quota) in cobalt_changes {
+            if h < c || prev_h.is_some_and(|p| h <= p) {
+                return Err(LocalUnavailable);
+            }
+            let validated = PqBlockQuota::new(
+                quota.max_pq_proofs_per_block,
+                quota.max_pq_verify_units_per_block,
+            )
+            .map_err(|_| LocalUnavailable)?;
+            schedule.push((h, validated));
+            prev_h = Some(h);
+        }
+        Ok(schedule)
+    }
+
+    /// Single-owner PQ block quota resolver for a specific block height across
+    /// the Block C boundary:
+    /// - Before Block C (`cobalt_start_height` is `None` or `height < C`):
+    ///   owned by `GovernanceState` (ignores `cobalt_settings`).
+    /// - From Block C onward (`height >= C`): owned exclusively by Cobalt.
+    ///   The caller supplies the Cobalt `settings` map in force at `height`
+    ///   (e.g. `BlockReplayState::settings` at `height` or `CobaltActiveState::settings`
+    ///   at tip); any post-C legacy schedule entries are ignored. Multi-height
+    ///   historical pricing/recovery MUST use [`Self::pq_quota_schedule_with_cobalt`].
+    pub fn pq_block_quota_with_cobalt_at(
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        height: u64,
+        cobalt_start_height: Option<u64>,
+        cobalt_settings: Option<&std::collections::BTreeMap<String, u64>>,
+    ) -> Result<PqBlockQuota, PqQuotaError> {
+        if let Some(c) = cobalt_start_height {
+            if c == 0 {
+                return Err(LocalUnavailable);
+            }
+            if height >= c {
+                let settings = cobalt_settings.ok_or(LocalUnavailable)?;
+                let proofs = settings.get(PROOFS).copied().ok_or(LocalUnavailable)?;
+                let units = settings.get(UNITS).copied().ok_or(LocalUnavailable)?;
+                return PqBlockQuota::new(proofs, units).map_err(|_| LocalUnavailable);
+            }
+        }
+        self.pq_block_quota_at(chain, genesis, protocol, height)
+    }
+
     /// Structural binding of supporters to votes and authorizations. The node
     /// verifies signatures against the old registry before accepting the subset.
     pub fn validate_pq_quota_governance_subset(
@@ -686,6 +793,34 @@ impl GovernanceState {
         h: u64,
         active_validators: &[String],
         bft_quorum_active: bool,
+        amendments: &[&GovernanceAmendment],
+    ) -> Result<(), PqQuotaError> {
+        self.validate_pq_quota_governance_subset_with_cobalt_start(
+            chain,
+            genesis,
+            protocol,
+            h,
+            active_validators,
+            bft_quorum_active,
+            None,
+            amendments,
+        )
+    }
+
+    /// Same as [`Self::validate_pq_quota_governance_subset`], enforcing the
+    /// single-owner COB-11 boundary at Block C: once Cobalt is active
+    /// (`cobalt_start_height == Some(c)` with `h >= c`), legacy governance
+    /// refuses `pq_max_proofs_per_block_v1` and `pq_max_verify_units_per_block_v1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_pq_quota_governance_subset_with_cobalt_start(
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        h: u64,
+        active_validators: &[String],
+        bft_quorum_active: bool,
+        cobalt_start_height: Option<u64>,
         amendments: &[&GovernanceAmendment],
     ) -> Result<(), PqQuotaError> {
         let group: Vec<_> = amendments
@@ -777,6 +912,7 @@ impl GovernanceState {
         }
         if values.contains_key(PROOFS) || values.contains_key(UNITS) {
             if h < start
+                || cobalt_start_height.is_some_and(|c| h >= c)
                 || self
                     .parameter_heights(chain, genesis, protocol)?
                     .iter()
@@ -931,5 +1067,432 @@ impl PqFrame {
             effects: effects.to_vec(),
             metadata,
         })
+    }
+}
+
+#[cfg(test)]
+mod cobalt_ownership_tests {
+    use super::*;
+    use crate::{
+        GovernanceAmendment, GovernanceAmendmentActivationRecord, GovernanceVote,
+        SignedGovernanceAuthorizationV2, GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+        PQ_REHEARSAL_CHAIN_ID, PQ_REHEARSAL_GENESIS_HASH,
+        SIGNED_GOVERNANCE_AUTHORIZATION_SCHEMA_V2,
+    };
+    use std::collections::BTreeMap;
+
+    fn make_amendment(
+        id: &str,
+        kind: &str,
+        value: u32,
+        h: u64,
+        validators: &[String],
+    ) -> GovernanceAmendment {
+        let quorum = validators.len() * 2 / 3 + 1;
+        let support = validators[..quorum].to_vec();
+        let votes: Vec<_> = support
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| GovernanceVote {
+                vote_id: format!("vote-{id}-{idx}"),
+                validator: v.clone(),
+                accept: true,
+            })
+            .collect();
+        let signed_authorizations = votes
+            .iter()
+            .map(|v| SignedGovernanceAuthorizationV2 {
+                schema: SIGNED_GOVERNANCE_AUTHORIZATION_SCHEMA_V2.into(),
+                validator: v.validator.clone(),
+                vote_id: v.vote_id.clone(),
+                old_registry_root: "00".repeat(48),
+                committee_epoch: 0,
+                proposal_slot: h,
+                expires_at_height: h,
+                algorithm_id: "ML-DSA-65".into(),
+                signature_hex: "01".into(),
+            })
+            .collect();
+        GovernanceAmendment {
+            amendment_id: id.into(),
+            chain_id: PQ_REHEARSAL_CHAIN_ID.into(),
+            genesis_hash: PQ_REHEARSAL_GENESIS_HASH.into(),
+            protocol_version: 1,
+            instance_id: format!("inst-{id}"),
+            proposal_id: format!("prop-{id}"),
+            certificate_id: format!("cert-{id}"),
+            proposer: validators[0].clone(),
+            validators: validators.to_vec(),
+            quorum,
+            kind: kind.into(),
+            value,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support,
+            votes,
+            signed_authorizations,
+        }
+    }
+
+    fn apply_with_record(
+        gov: &mut GovernanceState,
+        amendment: GovernanceAmendment,
+        activated_height: u64,
+    ) {
+        let record = GovernanceAmendmentActivationRecord {
+            schema: "postfiat.governance_amendment_activation_record.v1".into(),
+            activation_record_id: format!("act-{}", amendment.amendment_id),
+            amendment_id: amendment.amendment_id.clone(),
+            chain_id: amendment.chain_id.clone(),
+            genesis_hash: amendment.genesis_hash.clone(),
+            protocol_version: amendment.protocol_version,
+            batch_id: format!("batch-{activated_height}"),
+            kind: amendment.kind.clone(),
+            value: amendment.value,
+            previous_value: 0,
+            new_value: amendment.value,
+            activation_height: 0,
+            veto_until_height: 0,
+            activated_height,
+        };
+        gov.apply(amendment);
+        gov.amendment_activation_records.push(record);
+    }
+
+    #[test]
+    fn single_owner_pq_quota_boundary_before_and_from_block_c() {
+        assert!(is_cobalt_owned_pq_quota_setting(PROOFS));
+        assert!(is_cobalt_owned_pq_quota_setting(UNITS));
+        assert!(!is_cobalt_owned_pq_quota_setting(QUOTA_START));
+        assert!(!is_cobalt_owned_pq_quota_setting(PRICE_START));
+        assert!(!is_cobalt_owned_pq_quota_setting("V"));
+
+        let chain = PQ_REHEARSAL_CHAIN_ID;
+        let genesis = PQ_REHEARSAL_GENESIS_HASH;
+        let validators: Vec<String> = (0..6).map(|i| format!("v{i}")).collect();
+        let block_c = 300u64;
+
+        let mut gov = GovernanceState::new(validators.len() as u32);
+        gov.apply(make_amendment(
+            "atomic",
+            GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+            1,
+            1,
+            &validators,
+        ));
+        apply_with_record(
+            &mut gov,
+            make_amendment("start", QUOTA_START, 164, 100, &validators),
+            100,
+        );
+
+        // Pre-C (h = C - 65 = 235 -> due = C - 1 = 299): legacy change due EXACTLY at C - 1
+        // MUST be accepted by legacy governance and carried over into Block C.
+        let pre_c_p = make_amendment("p-8", PROOFS, 8, block_c - 65, &validators);
+        let pre_c_u = make_amendment("u-2040", UNITS, 2040, block_c - 65, &validators);
+        gov.validate_pq_quota_governance_subset_with_cobalt_start(
+            chain,
+            genesis,
+            1,
+            block_c - 65,
+            &validators,
+            true,
+            Some(block_c),
+            &[&pre_c_p, &pre_c_u],
+        )
+        .unwrap();
+        apply_with_record(&mut gov, pre_c_p, block_c - 65); // due = 299 == C - 1
+        apply_with_record(&mut gov, pre_c_u, block_c - 65); // due = 299 == C - 1
+
+        // Pre-C admission at h = C - 1 (while no earlier change is pending past C - 1):
+        // legacy governance still owns the parameters at h = C - 1.
+        let pre_c_last_block_u =
+            make_amendment("u-3000-at-c-1", UNITS, 3000, block_c - 1, &validators);
+        gov.validate_pq_quota_governance_subset_with_cobalt_start(
+            chain,
+            genesis,
+            1,
+            block_c - 1,
+            &validators,
+            true,
+            Some(block_c),
+            &[&pre_c_last_block_u],
+        )
+        .unwrap();
+
+        // Record a late pre-C legacy amendment whose 64-block lead lands EXACTLY at Block C
+        // (h_incl = C - 64 = 236 -> due = 300 == block_c; applied on a separate state so we
+        // can also test the C - 1 inclusion above cleanly) to prove due == C NEVER fires
+        // once Cobalt owns the settings from C onward.
+        let mut gov_with_lame_duck = gov.clone();
+        let late_u = make_amendment("u-4096-at-c", UNITS, 4096, block_c - 64, &validators);
+        apply_with_record(&mut gov_with_lame_duck, late_u, block_c - 64); // due = 300 == C
+
+        // Carryover at Block C takes the exact pre-C active quota at C - 1 (8, 2040),
+        // including the due == C - 1 entry and EXCLUDING the due == C lame-duck entry (8, 4096).
+        let carryover = gov_with_lame_duck
+            .pq_block_quota_for_cobalt_start(chain, genesis, 1, block_c)
+            .unwrap();
+        assert_eq!(carryover, PqBlockQuota::new(8, 2040).unwrap());
+        assert_eq!(
+            gov_with_lame_duck.pq_block_quota_for_cobalt_start(chain, genesis, 1, 0),
+            Err(LocalUnavailable)
+        );
+
+        // Single-owner schedule across C (pricing / recovery): truncates legacy due == C
+        // entry and appends validated post-C Cobalt transitions at h >= C.
+        let cobalt_changes = [
+            (block_c + 1, PqBlockQuota::new(8, 4080).unwrap()),
+            (block_c + 2, PqBlockQuota::new(16, 4080).unwrap()),
+        ];
+        let merged_schedule = gov_with_lame_duck
+            .pq_quota_schedule_with_cobalt(chain, genesis, 1, Some(block_c), &cobalt_changes)
+            .unwrap();
+        assert_eq!(
+            merged_schedule,
+            vec![
+                (0, PqBlockQuota::default()),
+                (block_c - 1, PqBlockQuota::new(8, 2040).unwrap()),
+                (block_c + 1, PqBlockQuota::new(8, 4080).unwrap()),
+                (block_c + 2, PqBlockQuota::new(16, 4080).unwrap()),
+            ]
+        );
+        // Without Block C, schedule retains the legacy due == C entry when cobalt_changes is empty,
+        // and fails closed if inconsistent non-empty cobalt_changes are supplied.
+        assert_eq!(
+            gov_with_lame_duck
+                .pq_quota_schedule_with_cobalt(chain, genesis, 1, None, &[])
+                .unwrap()
+                .last()
+                .copied(),
+            Some((block_c, PqBlockQuota::new(8, 4096).unwrap()))
+        );
+        assert_eq!(
+            gov_with_lame_duck.pq_quota_schedule_with_cobalt(
+                chain,
+                genesis,
+                1,
+                None,
+                &cobalt_changes,
+            ),
+            Err(LocalUnavailable)
+        );
+        // Schedule validation rejects C == 0, pre-C Cobalt change, non-rising heights, and bad coupling.
+        assert_eq!(
+            gov_with_lame_duck.pq_quota_schedule_with_cobalt(chain, genesis, 1, Some(0), &[]),
+            Err(LocalUnavailable)
+        );
+        assert_eq!(
+            gov_with_lame_duck.pq_quota_schedule_with_cobalt(
+                chain,
+                genesis,
+                1,
+                Some(block_c),
+                &[(block_c - 1, PqBlockQuota::new(8, 4080).unwrap())],
+            ),
+            Err(LocalUnavailable)
+        );
+        assert_eq!(
+            gov_with_lame_duck.pq_quota_schedule_with_cobalt(
+                chain,
+                genesis,
+                1,
+                Some(block_c),
+                &[
+                    (block_c + 2, PqBlockQuota::new(8, 4080).unwrap()),
+                    (block_c + 2, PqBlockQuota::new(16, 4080).unwrap()),
+                ],
+            ),
+            Err(LocalUnavailable)
+        );
+        let uncoupled = PqBlockQuota {
+            max_pq_proofs_per_block: 16,
+            max_pq_proof_bytes_per_block: 16 * PQ_QUOTA_ARCHIVE_BYTES_PER_PROOF,
+            max_pq_verify_units_per_block: 1024,
+        };
+        assert_eq!(
+            gov_with_lame_duck.pq_quota_schedule_with_cobalt(
+                chain,
+                genesis,
+                1,
+                Some(block_c),
+                &[(block_c, uncoupled)],
+            ),
+            Err(LocalUnavailable)
+        );
+        let gov = gov_with_lame_duck;
+
+        // Before Block C (h = C - 1): resolver reads legacy governance and ignores Cobalt settings.
+        let cobalt_settings =
+            BTreeMap::from([(PROOFS.to_string(), 8u64), (UNITS.to_string(), 2040u64)]);
+        let bogus_cobalt =
+            BTreeMap::from([(PROOFS.to_string(), 16u64), (UNITS.to_string(), 4096u64)]);
+        assert_eq!(
+            gov.pq_block_quota_with_cobalt_at(
+                chain,
+                genesis,
+                1,
+                block_c - 1,
+                Some(block_c),
+                Some(&bogus_cobalt),
+            )
+            .unwrap(),
+            PqBlockQuota::new(8, 2040).unwrap()
+        );
+        // Without Block C (None), legacy schedule applies normally at h = 300.
+        assert_eq!(
+            gov.pq_block_quota_with_cobalt_at(chain, genesis, 1, block_c, None, None)
+                .unwrap(),
+            PqBlockQuota::new(8, 4096).unwrap()
+        );
+
+        // From Block C onward (h == C and h > C): Cobalt is the SOLE owner.
+        // The stale legacy due == 300 entry is ignored; Cobalt's (8, 2040) rules!
+        for h in [block_c, block_c + 1, block_c + 64] {
+            assert_eq!(
+                gov.pq_block_quota_with_cobalt_at(
+                    chain,
+                    genesis,
+                    1,
+                    h,
+                    Some(block_c),
+                    Some(&cobalt_settings),
+                )
+                .unwrap(),
+                PqBlockQuota::new(8, 2040).unwrap()
+            );
+        }
+        // After a Cobalt update to (16, 4080), resolver immediately reflects Cobalt's values.
+        let cobalt_updated =
+            BTreeMap::from([(PROOFS.to_string(), 16u64), (UNITS.to_string(), 4080u64)]);
+        assert_eq!(
+            gov.pq_block_quota_with_cobalt_at(
+                chain,
+                genesis,
+                1,
+                block_c + 1,
+                Some(block_c),
+                Some(&cobalt_updated),
+            )
+            .unwrap(),
+            PqBlockQuota::new(16, 4080).unwrap()
+        );
+
+        // Missing/incomplete/invalid Cobalt settings or cobalt_start_height == Some(0) fail closed.
+        assert_eq!(
+            gov.pq_block_quota_with_cobalt_at(chain, genesis, 1, block_c, Some(block_c), None),
+            Err(LocalUnavailable)
+        );
+        let missing_units = BTreeMap::from([(PROOFS.to_string(), 8u64)]);
+        assert_eq!(
+            gov.pq_block_quota_with_cobalt_at(
+                chain,
+                genesis,
+                1,
+                block_c,
+                Some(block_c),
+                Some(&missing_units),
+            ),
+            Err(LocalUnavailable)
+        );
+        let bad_coupling =
+            BTreeMap::from([(PROOFS.to_string(), 16u64), (UNITS.to_string(), 2040u64)]);
+        assert_eq!(
+            gov.pq_block_quota_with_cobalt_at(
+                chain,
+                genesis,
+                1,
+                block_c,
+                Some(block_c),
+                Some(&bad_coupling),
+            ),
+            Err(LocalUnavailable)
+        );
+        assert_eq!(
+            gov.pq_block_quota_with_cobalt_at(
+                chain,
+                genesis,
+                1,
+                1,
+                Some(0),
+                Some(&cobalt_settings),
+            ),
+            Err(LocalUnavailable)
+        );
+
+        // From Block C onward (h == C, C + 1, and C + 64): legacy governance MUST refuse
+        // pq_max_proofs_per_block_v1 and pq_max_verify_units_per_block_v1 (alone, paired, or mixed),
+        // while non-Cobalt activation height gates (pq_congestion_pricing_v1_activation_height) remain valid.
+        for h in [block_c, block_c + 1, block_c + 64] {
+            let post_c_p = make_amendment("post-c-p", PROOFS, 4, h, &validators);
+            let post_c_u = make_amendment("post-c-u", UNITS, 3000, h, &validators);
+            let post_c_price =
+                make_amendment("post-c-price", PRICE_START, (h + 64) as u32, h, &validators);
+
+            assert_eq!(
+                gov.validate_pq_quota_governance_subset_with_cobalt_start(
+                    chain,
+                    genesis,
+                    1,
+                    h,
+                    &validators,
+                    true,
+                    Some(block_c),
+                    &[&post_c_p],
+                ),
+                Err(GovernanceOrder)
+            );
+            assert_eq!(
+                gov.validate_pq_quota_governance_subset_with_cobalt_start(
+                    chain,
+                    genesis,
+                    1,
+                    h,
+                    &validators,
+                    true,
+                    Some(block_c),
+                    &[&post_c_u],
+                ),
+                Err(GovernanceOrder)
+            );
+            assert_eq!(
+                gov.validate_pq_quota_governance_subset_with_cobalt_start(
+                    chain,
+                    genesis,
+                    1,
+                    h,
+                    &validators,
+                    true,
+                    Some(block_c),
+                    &[&post_c_p, &post_c_u],
+                ),
+                Err(GovernanceOrder)
+            );
+            assert_eq!(
+                gov.validate_pq_quota_governance_subset_with_cobalt_start(
+                    chain,
+                    genesis,
+                    1,
+                    h,
+                    &validators,
+                    true,
+                    Some(block_c),
+                    &[&post_c_price, &post_c_p],
+                ),
+                Err(GovernanceOrder)
+            );
+            gov.validate_pq_quota_governance_subset_with_cobalt_start(
+                chain,
+                genesis,
+                1,
+                h,
+                &validators,
+                true,
+                Some(block_c),
+                &[&post_c_price],
+            )
+            .unwrap();
+        }
     }
 }

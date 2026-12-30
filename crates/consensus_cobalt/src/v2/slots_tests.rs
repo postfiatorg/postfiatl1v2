@@ -5104,3 +5104,552 @@ fn stage_rollback_covers_coin_book_coin_mail_and_rebuild_commit_guard() {
     assert!(!base2.stored_messages().contains(&future_coin));
     base2.assert_speculation_consistent();
 }
+
+#[test]
+fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unknown_names() {
+    use postfiat_types::pq_proof_quota::PqBlockQuota;
+
+    let built_in = RuleCatalog::built_in();
+    assert!(built_in.switches.is_empty());
+    assert_eq!(built_in.settings.len(), 2);
+    assert_eq!(
+        built_in.settings[PQ_MAX_PROOFS_SETTING],
+        SettingRule {
+            initial: 4,
+            min: 1,
+            max: 16,
+            required_switch: None,
+            widened: None,
+        }
+    );
+    assert_eq!(
+        built_in.settings[PQ_MAX_VERIFY_UNITS_SETTING],
+        SettingRule {
+            initial: 1_024,
+            min: 256,
+            max: 4_096,
+            required_switch: None,
+            widened: None,
+        }
+    );
+
+    // Carryover constructor validates bounds and U_cap >= 255 * P coupling.
+    for (p, u) in [(1, 256), (4, 1_020), (8, 2_040), (16, 4_080), (16, 4_096)] {
+        let cat = RuleCatalog::built_in_with_pq_quota(p, u).unwrap();
+        assert_eq!(cat.initial_settings()[PQ_MAX_PROOFS_SETTING], p);
+        assert_eq!(cat.initial_settings()[PQ_MAX_VERIFY_UNITS_SETTING], u);
+        assert_eq!(
+            RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(p, u).unwrap()).unwrap(),
+            cat
+        );
+    }
+    for (p, u) in [
+        (0, 1_024),
+        (17, 4_096),
+        (1, 255),
+        (1, 4_097),
+        (4, 1_019),
+        (8, 2_039),
+        (16, 4_079),
+    ] {
+        assert_eq!(
+            RuleCatalog::built_in_with_pq_quota(p, u),
+            Err(Error::InvalidGenesis)
+        );
+    }
+
+    // RuleCatalog::validate (via SlotsEngine::new) rejects half-configured or out-of-spec catalogs.
+    let make_genesis = |catalog: RuleCatalog| GenesisConfig {
+        catalog,
+        ..genesis()
+    };
+    let mut only_proofs = built_in.clone();
+    only_proofs.settings.remove(PQ_MAX_VERIFY_UNITS_SETTING);
+    assert!(matches!(
+        SlotsEngine::new(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            make_genesis(only_proofs),
+            &|_| true,
+        ),
+        Err(Error::InvalidGenesis)
+    ));
+    let mut only_units = built_in.clone();
+    only_units.settings.remove(PQ_MAX_PROOFS_SETTING);
+    assert!(matches!(
+        SlotsEngine::new(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            make_genesis(only_units),
+            &|_| true,
+        ),
+        Err(Error::InvalidGenesis)
+    ));
+    let mut bad_max = built_in.clone();
+    bad_max.settings.get_mut(PQ_MAX_PROOFS_SETTING).unwrap().max = 17;
+    assert!(matches!(
+        SlotsEngine::new(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            make_genesis(bad_max),
+            &|_| true,
+        ),
+        Err(Error::InvalidGenesis)
+    ));
+    let mut bad_initial_coupling = built_in.clone();
+    bad_initial_coupling
+        .settings
+        .get_mut(PQ_MAX_VERIFY_UNITS_SETTING)
+        .unwrap()
+        .initial = 1_000;
+    assert!(matches!(
+        SlotsEngine::new(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            make_genesis(bad_initial_coupling),
+            &|_| true,
+        ),
+        Err(Error::InvalidGenesis)
+    ));
+    // Out-of-range `widened` bounds on either PQ quota setting are also rejected.
+    for (target, lo, hi) in [
+        (PQ_MAX_PROOFS_SETTING, 0u64, 16u64),
+        (PQ_MAX_PROOFS_SETTING, 1, 17),
+        (PQ_MAX_VERIFY_UNITS_SETTING, 255, 4_096),
+        (PQ_MAX_VERIFY_UNITS_SETTING, 256, 4_097),
+    ] {
+        let mut bad_widened = built_in.clone();
+        bad_widened.switches.insert("widen".into(), false);
+        bad_widened.settings.get_mut(target).unwrap().widened = Some(("widen".into(), lo, hi));
+        assert!(
+            matches!(
+                SlotsEngine::new(
+                    uniform(0),
+                    &six().keys[0],
+                    &six().public,
+                    make_genesis(bad_widened),
+                    &|_| true,
+                ),
+                Err(Error::InvalidGenesis)
+            ),
+            "out-of-range widened ({lo}, {hi}) on {target} must fail validation"
+        );
+    }
+
+    // Build a 6-node network using the COB-11 built-in catalog.
+    let g = make_genesis(built_in.clone());
+    let mut net = Network::new();
+    net.nodes = (0..6)
+        .map(|i| {
+            SlotsEngine::new(
+                uniform(i),
+                &six().keys[i],
+                &six().public,
+                g.clone(),
+                &|_| true,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut prev = START;
+    let mut slot = 1u64;
+    let mut time = STEP;
+
+    // Helper: assert an amendment is refused by COB-11 / COB-13 even if a peer sends INIT
+    // and the local operator explicitly calls `operator_yes`: zero ECHO frames are emitted.
+    let assert_refused = |net: &mut Network, slot: u64, prev: Digest, body: AmendmentBody| {
+        assert!(
+            !net.nodes[1].slot_state().is_eligible(&built_in, &body),
+            "expected ineligible body: {body:?}"
+        );
+        let a = change(slot, prev, body);
+        let d = a.digest().unwrap();
+        let init_out = net.nodes[1]
+            .receive(&frame(LIAR, slot, Init(a.clone())))
+            .unwrap();
+        assert!(
+            init_out.is_empty(),
+            "peer INIT for ineligible amendment must not emit ECHO: {a:?}"
+        );
+        let yes_out = net.nodes[1].operator_yes(a).unwrap();
+        assert!(
+            yes_out.is_empty(),
+            "COB-13 must refuse support (no ECHO) even after operator_yes"
+        );
+        net.nodes[1].operator_withdraw_yes(d).unwrap();
+    };
+
+    // Helper: propose, approve on all 6 nodes, and ratify an eligible amendment through the network.
+    let ratify = |net: &mut Network,
+                  slot: &mut u64,
+                  prev: &mut Digest,
+                  time: &mut u64,
+                  body: AmendmentBody| {
+        let a = change(*slot, *prev, body);
+        let expected_d = a.digest().unwrap();
+        net.propose(0, &a);
+        net.drain();
+        for i in 0..6 {
+            net.tick(i, *time);
+        }
+        net.settle(*slot, false, false);
+        assert_eq!(net.nodes[0].slot_state().applied_through, *slot);
+        assert_eq!(net.nodes[0].slot_state().previous, expected_d);
+        *prev = expected_d;
+        *slot += 1;
+        *time += STEP;
+    };
+
+    // 1. Every other setting and switch name (including all 14 FastPay names and height gates)
+    //    MUST be refused as unknown.
+    for unknown_setting in [
+        "storage_price",
+        "V",
+        "load_limit",
+        "max_bytes",
+        "max_work",
+        "order_min_fee",
+        "fee_bytes_per_unit",
+        "order_ml_dsa_87_fee",
+        "order_slh_dsa_fee",
+        "deposit_min_fee",
+        "deposit_new_coin_fee",
+        "deposit_ml_dsa_87_fee",
+        "deposit_slh_dsa_fee",
+        "accepted_signature_kinds",
+        "pq_quota_v1_activation_height",
+        "pq_congestion_pricing_v1_activation_height",
+        "fee",
+        "capacity",
+    ] {
+        assert_refused(
+            &mut net,
+            slot,
+            prev,
+            AmendmentBody::Setting {
+                name: unknown_setting.into(),
+                value: 1,
+            },
+        );
+    }
+    for unknown_switch in [
+        "upgrade",
+        "fastpay_v2",
+        "pq_quota_v1",
+        "V",
+        "load_limit",
+        "max_bytes",
+        "storage_price",
+        "pq_quota_v1_activation_height",
+        "pq_congestion_pricing_v1_activation_height",
+    ] {
+        assert_refused(
+            &mut net,
+            slot,
+            prev,
+            AmendmentBody::RuleSwitch {
+                name: unknown_switch.into(),
+                enabled: true,
+            },
+        );
+    }
+
+    // 2. No-ops and out-of-range values at launch (P = 4, U_cap = 1_024).
+    for (name, bad_val) in [
+        (PQ_MAX_PROOFS_SETTING, 0),
+        (PQ_MAX_PROOFS_SETTING, 4),
+        (PQ_MAX_PROOFS_SETTING, 17),
+        (PQ_MAX_VERIFY_UNITS_SETTING, 255),
+        (PQ_MAX_VERIFY_UNITS_SETTING, 1_024),
+        (PQ_MAX_VERIFY_UNITS_SETTING, 4_097),
+    ] {
+        assert_refused(
+            &mut net,
+            slot,
+            prev,
+            AmendmentBody::Setting {
+                name: name.into(),
+                value: bad_val,
+            },
+        );
+    }
+
+    // 3. Coupling refuses raising P -> 8 while U_cap = 1_024 < 2_040,
+    //    and refuses lowering U_cap -> 1_019 < 255 * 4 = 1_020.
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 1_019,
+        },
+    );
+    assert!(net.nodes[0].slot_state().is_eligible(
+        &built_in,
+        &AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 1_020,
+        },
+    ));
+
+    // Slot 1: raise U_cap to 2_039 (still 1 unit short of 255 * 8 = 2_040).
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_039,
+        },
+    );
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+
+    // Slot 2: raise U_cap to 2_040; step rule still refuses 4 -> 5/6/7/9/16, permits 4 -> 8.
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_040,
+        },
+    );
+    for disallowed_p in [5, 6, 7, 9, 16] {
+        assert_refused(
+            &mut net,
+            slot,
+            prev,
+            AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: disallowed_p,
+            },
+        );
+    }
+
+    // Slot 3: raise P: 4 -> 8.
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+    // At (8, 2_040): lowering U_cap to 2_039 fails coupling; raising P to 16 fails coupling.
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_039,
+        },
+    );
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    );
+
+    // Slot 4: raise U_cap to 4_080; step rule refuses 8 -> 9/12/15, permits 8 -> 16.
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 4_080,
+        },
+    );
+    for disallowed_p in [9, 12, 15] {
+        assert_refused(
+            &mut net,
+            slot,
+            prev,
+            AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: disallowed_p,
+            },
+        );
+    }
+
+    // Slot 5: raise P: 8 -> 16.
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    );
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 4_079,
+        },
+    );
+
+    // Slot 6: decrease P: 16 -> 5 (decreases within bounds allowed).
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 5,
+        },
+    );
+    // At P = 5: increasing 5 -> 8 is refused (must drop to 4 before stepping 4 -> 8).
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+
+    // Slot 7: decrease P: 5 -> 1; increases <= 4 (1 -> 2/3/4) are allowed, 1 -> 8 refused.
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 1,
+        },
+    );
+    for allowed_p in [2, 3, 4] {
+        assert!(net.nodes[0].slot_state().is_eligible(
+            &built_in,
+            &AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: allowed_p,
+            },
+        ));
+    }
+    for disallowed_from_1 in 5..=16 {
+        assert_refused(
+            &mut net,
+            slot,
+            prev,
+            AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: disallowed_from_1,
+            },
+        );
+    }
+
+    // Verify 2 -> 4 and 3 -> 4 allowed, while 2 -> 8 and 3 -> 8 are refused.
+    for low_p in [2u64, 3u64] {
+        let low_cat = RuleCatalog::built_in_with_pq_quota(low_p, 4_080).unwrap();
+        let low_eng = SlotsEngine::new(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            make_genesis(low_cat.clone()),
+            &|_| true,
+        )
+        .unwrap();
+        assert!(low_eng.slot_state().is_eligible(
+            &low_cat,
+            &AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: 4,
+            },
+        ));
+        assert!(!low_eng.slot_state().is_eligible(
+            &low_cat,
+            &AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: 8,
+            },
+        ));
+    }
+
+    // Slot 8: lower U_cap: 4_080 -> 256 (allowed at P = 1); then P: 1 -> 2 fails coupling (256 < 510).
+    ratify(
+        &mut net,
+        &mut slot,
+        &mut prev,
+        &mut time,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 256,
+        },
+    );
+    assert_refused(
+        &mut net,
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 2,
+        },
+    );
+
+    // Once `rules_known` becomes false (e.g. after an unknown setting ratifies), PQ quota
+    // setting support is refused while validator and coin-key support stay eligible (COB-13).
+    let mut degraded = net.nodes[0].slot_state().clone();
+    degraded.rules_known = false;
+    assert!(!degraded.is_eligible(
+        &built_in,
+        &AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 1_024,
+        },
+    ));
+    assert!(!degraded.is_eligible(
+        &built_in,
+        &AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
+        },
+    ));
+    assert!(degraded.is_eligible(
+        &built_in,
+        &AmendmentBody::RemoveCoinKey {
+            dealer: six().ids[0],
+            key: coin_key(0),
+        },
+    ));
+}

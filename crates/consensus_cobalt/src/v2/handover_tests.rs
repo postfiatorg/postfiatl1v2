@@ -4689,3 +4689,348 @@ fn with_cobalt_ids_refuses_duplicate_former_id() {
         Err(HandoverError::InvalidCommittee)
     );
 }
+
+#[test]
+fn cobalt_state_block_c_handover_enforces_single_owner_pq_quota() {
+    use super::slots::{PQ_MAX_PROOFS_SETTING, PQ_MAX_VERIFY_UNITS_SETTING};
+    use postfiat_types::pq_proof_quota::{
+        PqBlockQuota, PqQuotaError, GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
+        GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
+        GOVERNANCE_KIND_PQ_QUOTA_V1_ACTIVATION_HEIGHT,
+    };
+    use postfiat_types::{
+        GovernanceAmendment, GovernanceAmendmentActivationRecord, GovernanceState, GovernanceVote,
+        SignedGovernanceAuthorizationV2, GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+        PQ_REHEARSAL_CHAIN_ID, PQ_REHEARSAL_GENESIS_HASH,
+        SIGNED_GOVERNANCE_AUTHORIZATION_SCHEMA_V2,
+    };
+
+    let c = chain();
+    let (content, _) = real_start_content(&c);
+    let raw = content.encode().unwrap();
+    let digest = content.digest();
+    let (running, signers_5) = six_running_committee();
+    let x_c = NOON + 7_500;
+    let block_c_height = 300u64;
+
+    let validators: Vec<String> = (0..6).map(|i| format!("v{i}")).collect();
+    let make_leg = |id: &str, kind: &str, value: u32, h: u64| {
+        let quorum = validators.len() * 2 / 3 + 1;
+        let support = validators[..quorum].to_vec();
+        let votes: Vec<_> = support
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| GovernanceVote {
+                vote_id: format!("vote-{id}-{idx}"),
+                validator: v.clone(),
+                accept: true,
+            })
+            .collect();
+        let signed_authorizations = votes
+            .iter()
+            .map(|v| SignedGovernanceAuthorizationV2 {
+                schema: SIGNED_GOVERNANCE_AUTHORIZATION_SCHEMA_V2.into(),
+                validator: v.validator.clone(),
+                vote_id: v.vote_id.clone(),
+                old_registry_root: "00".repeat(48),
+                committee_epoch: 0,
+                proposal_slot: h,
+                expires_at_height: h,
+                algorithm_id: "ML-DSA-65".into(),
+                signature_hex: "01".into(),
+            })
+            .collect();
+        GovernanceAmendment {
+            amendment_id: id.into(),
+            chain_id: PQ_REHEARSAL_CHAIN_ID.into(),
+            genesis_hash: PQ_REHEARSAL_GENESIS_HASH.into(),
+            protocol_version: 1,
+            instance_id: format!("inst-{id}"),
+            proposal_id: format!("prop-{id}"),
+            certificate_id: format!("cert-{id}"),
+            proposer: validators[0].clone(),
+            validators: validators.clone(),
+            quorum,
+            kind: kind.into(),
+            value,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support,
+            votes,
+            signed_authorizations,
+        }
+    };
+    let apply_leg = |gov: &mut GovernanceState, a: GovernanceAmendment, h: u64| {
+        let rec = GovernanceAmendmentActivationRecord {
+            schema: "postfiat.governance_amendment_activation_record.v1".into(),
+            activation_record_id: format!("act-{}", a.amendment_id),
+            amendment_id: a.amendment_id.clone(),
+            chain_id: a.chain_id.clone(),
+            genesis_hash: a.genesis_hash.clone(),
+            protocol_version: a.protocol_version,
+            batch_id: format!("batch-{h}"),
+            kind: a.kind.clone(),
+            value: a.value,
+            previous_value: 0,
+            new_value: a.value,
+            activation_height: 0,
+            veto_until_height: 0,
+            activated_height: h,
+        };
+        gov.apply(a);
+        gov.amendment_activation_records.push(rec);
+    };
+
+    let mut gov = GovernanceState::new(validators.len() as u32);
+    gov.apply(make_leg(
+        "atomic",
+        GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+        1,
+        1,
+    ));
+    apply_leg(
+        &mut gov,
+        make_leg(
+            "start",
+            GOVERNANCE_KIND_PQ_QUOTA_V1_ACTIVATION_HEIGHT,
+            164,
+            100,
+        ),
+        100,
+    );
+
+    // Before Block C: CobaltState has cobalt_start_height == None; legacy governance owns PQ quota.
+    let mut state = CobaltState::default();
+    assert_eq!(state.cobalt_start_height(), None);
+    let pre_p = make_leg("p-8", GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1, 8, 235);
+    let pre_u = make_leg(
+        "u-2040",
+        GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
+        2040,
+        235,
+    );
+    state
+        .validate_legacy_pq_quota_subset(
+            &gov,
+            PQ_REHEARSAL_CHAIN_ID,
+            PQ_REHEARSAL_GENESIS_HASH,
+            1,
+            235,
+            &validators,
+            true,
+            &[&pre_p, &pre_u],
+        )
+        .unwrap();
+    apply_leg(&mut gov, pre_p, 235); // due = 299 == C - 1
+    apply_leg(&mut gov, pre_u, 235);
+    assert_eq!(
+        state
+            .resolve_pq_block_quota(
+                &gov,
+                PQ_REHEARSAL_CHAIN_ID,
+                PQ_REHEARSAL_GENESIS_HASH,
+                1,
+                299
+            )
+            .unwrap(),
+        PqBlockQuota::new(8, 2040).unwrap()
+    );
+
+    // Install Block C at height 300 and carry over the active pre-C quota into CobaltState.
+    upload_and_approve_content(
+        &mut state,
+        &c,
+        &raw,
+        digest,
+        [0xaa; 32],
+        &running,
+        &signers_5,
+        250,
+        0,
+        CommitteeTarget::Next,
+    );
+    let HandoverStartOutcome::StartedCobalt(installed) =
+        state.advance_handover(block_c_height, x_c).unwrap()
+    else {
+        panic!("expected Block C start");
+    };
+    assert_eq!(state.cobalt_start_height(), Some(block_c_height));
+    // Before seeding initial PQ quota, built_in_rule_catalog and post-C resolution fail closed.
+    assert!(state.built_in_rule_catalog().is_err());
+    assert_eq!(
+        state.resolve_pq_block_quota(
+            &gov,
+            PQ_REHEARSAL_CHAIN_ID,
+            PQ_REHEARSAL_GENESIS_HASH,
+            1,
+            block_c_height,
+        ),
+        Err(PqQuotaError::LocalUnavailable)
+    );
+
+    let carryover = gov
+        .pq_block_quota_for_cobalt_start(
+            PQ_REHEARSAL_CHAIN_ID,
+            PQ_REHEARSAL_GENESIS_HASH,
+            1,
+            block_c_height,
+        )
+        .unwrap();
+    // Regression (Kimi P1): once `set_block_c_predecessor` runs (and even after an empty
+    // post-C block that leaves `last_slot == 0`), `install_pre_c_pq_quota` MUST be refused
+    // so settings can never be mutated outside COB-17 after Block C.
+    {
+        let mut late_seed_state = state.clone();
+        let late_block_c_id = Digest([0x77; 48]);
+        late_seed_state
+            .set_block_c_predecessor(late_block_c_id)
+            .unwrap();
+        let late_start = CobaltState::to_start_block(&installed, late_block_c_id).unwrap();
+        let mut late_replay =
+            BlockReplayState::new(late_start.clone(), BTreeMap::new(), BTreeMap::new()).unwrap();
+        let empty_b1 = CobaltBlock {
+            height: 1,
+            x_ms: late_start.first_check_t_ms() + W,
+            fields: CobaltBlockFields {
+                z_ms: late_start.first_check_t_ms(),
+                listed: Vec::new(),
+            },
+        };
+        let empty_eff = late_replay.apply_block(&empty_b1).unwrap();
+        late_seed_state
+            .apply_post_c_block(&empty_b1, &empty_eff, &late_replay.waiting)
+            .unwrap();
+        assert_eq!(late_seed_state.active().unwrap().last_slot, 0);
+        assert!(late_seed_state.install_pre_c_pq_quota(carryover).is_err());
+    }
+
+    state.install_pre_c_pq_quota(carryover).unwrap();
+    // Double-seeding is refused.
+    assert!(state.install_pre_c_pq_quota(carryover).is_err());
+    let cat = state.built_in_rule_catalog().unwrap();
+    assert_eq!(cat, RuleCatalog::built_in_from_pq_quota(carryover).unwrap());
+    let block_c_id = Digest([0x77; 48]);
+    state.set_block_c_predecessor(block_c_id).unwrap();
+    let start_block = CobaltState::to_start_block(&installed, block_c_id).unwrap();
+    let gen = state.block_c_genesis_built_in(&start_block).unwrap();
+    assert_eq!(gen, start_block.genesis_built_in(carryover).unwrap());
+    assert_eq!(gen.catalog, cat);
+
+    // At height C: legacy PQ parameter mutations are REFUSED; Cobalt resolves carried-over (8, 2040).
+    let post_c_leg = make_leg(
+        "post-c-p",
+        GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
+        4,
+        block_c_height,
+    );
+    assert_eq!(
+        state.validate_legacy_pq_quota_subset(
+            &gov,
+            PQ_REHEARSAL_CHAIN_ID,
+            PQ_REHEARSAL_GENESIS_HASH,
+            1,
+            block_c_height,
+            &validators,
+            true,
+            &[&post_c_leg],
+        ),
+        Err(PqQuotaError::GovernanceOrder)
+    );
+    assert_eq!(
+        state
+            .resolve_pq_block_quota(
+                &gov,
+                PQ_REHEARSAL_CHAIN_ID,
+                PQ_REHEARSAL_GENESIS_HASH,
+                1,
+                block_c_height,
+            )
+            .unwrap(),
+        PqBlockQuota::new(8, 2040).unwrap()
+    );
+
+    // Apply a post-C Cobalt block updating U_cap -> 4080 and P -> 16; resolve_pq_block_quota
+    // immediately reflects Cobalt's new values at C + 1 while pre-C height C - 1 still reads legacy.
+    let mut replay = BlockReplayState::new(
+        start_block.clone(),
+        cat.switches.clone(),
+        cat.initial_settings(),
+    )
+    .unwrap();
+    let a1 = Amendment {
+        chain: c.clone(),
+        slot: 1,
+        previous: block_c_id,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 4080,
+        },
+    };
+    let a2 = Amendment {
+        chain: c.clone(),
+        slot: 2,
+        previous: a1.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    };
+    let t1 = start_block.first_check_t_ms();
+    let post_c_block = CobaltBlock {
+        height: 1,
+        x_ms: t1 + STEP + W,
+        fields: CobaltBlockFields {
+            z_ms: t1 + STEP,
+            listed: vec![
+                ListedAmendment {
+                    time_ms: t1,
+                    amendment: a1,
+                },
+                ListedAmendment {
+                    time_ms: t1 + STEP,
+                    amendment: a2,
+                },
+            ],
+        },
+    };
+    let eff = replay.apply_block(&post_c_block).unwrap();
+    state
+        .apply_post_c_block(&post_c_block, &eff, &replay.waiting)
+        .unwrap();
+    // Regression (GLM-5.4 P1): after any post-C slot mutates `active.settings` (`last_slot > 0`),
+    // `built_in_rule_catalog()` and `block_c_genesis_built_in()` MUST fail closed so live post-C
+    // values are never mistaken for Block C genesis values on restart.
+    assert_eq!(
+        state.built_in_rule_catalog(),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongSlot))
+    );
+    assert_eq!(
+        state.block_c_genesis_built_in(&start_block),
+        Err(StartLedgerError::InvalidStartContent(Error::WrongSlot))
+    );
+    assert_eq!(
+        state
+            .resolve_pq_block_quota(
+                &gov,
+                PQ_REHEARSAL_CHAIN_ID,
+                PQ_REHEARSAL_GENESIS_HASH,
+                1,
+                block_c_height + 1,
+            )
+            .unwrap(),
+        PqBlockQuota::new(16, 4080).unwrap()
+    );
+    assert_eq!(
+        state
+            .resolve_pq_block_quota(
+                &gov,
+                PQ_REHEARSAL_CHAIN_ID,
+                PQ_REHEARSAL_GENESIS_HASH,
+                1,
+                block_c_height - 1,
+            )
+            .unwrap(),
+        PqBlockQuota::new(8, 2040).unwrap()
+    );
+}
