@@ -44,6 +44,17 @@ pub const MAX_GET_AMENDMENTS_PER_STEP: usize = 8;
 type Pair = (u64, Digest);
 type Checks = BTreeMap<ValidatorId, Arc<[Pair]>>;
 
+/// Evidence at the first gap in the COB-16 prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncompleteMarkStatus {
+    pub time_ms: u64,
+    /// Distinct CHECK senders across the current view, including senders
+    /// whose pairs still need ratification. Overlapping subsets count once.
+    pub check_signers: usize,
+    /// Lowest unratified slot named by any of those CHECKs, if any.
+    pub blocking_slot: Option<u64>,
+}
+
 /// A setting can be introduced by one switch and widened by another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingRule {
@@ -354,11 +365,23 @@ pub struct SlotsEngine<'a> {
     requested_keys: Validators,
     check: CheckCoinKey<'a>,
     state: State<'a>,
+    // Derived from the contiguous decisions, outside the per-message copy.
+    // Index i commits to slots 1..=i+1, including every winning time.
+    ratified_prefixes: Vec<Digest>,
     frames: Vec<Vec<u8>>,
     speculation: Speculation,
     log_revision: u64,
     checks: BTreeMap<u64, Checks>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
+}
+
+// Local comparison index only. Neither the wire digests nor StoredState
+// change. Recovery derives the index again from the verified decisions.
+pub(super) fn extend_prefix(previous: Digest, value: Value) -> Digest {
+    let mut bytes = [0; 104];
+    bytes[..48].copy_from_slice(&previous.0);
+    bytes[48..].copy_from_slice(&value.encode());
+    Digest(postfiat_crypto_provider::sha3_384_bytes(&bytes))
 }
 
 impl<'a> SlotsEngine<'a> {
@@ -417,6 +440,7 @@ impl<'a> SlotsEngine<'a> {
                 final_block_z: None,
                 listed_amendments: BTreeMap::new(),
             },
+            ratified_prefixes: Vec::new(),
             frames: Vec::new(),
             speculation: Speculation::default(),
             log_revision: 0,
@@ -439,6 +463,7 @@ impl<'a> SlotsEngine<'a> {
             requested_keys: Validators::new(),
             check: self.check,
             state: self.state.clone(),
+            ratified_prefixes: Vec::new(),
             frames: Vec::new(),
             speculation: Speculation::default(),
             log_revision: 0,
@@ -461,6 +486,7 @@ impl<'a> SlotsEngine<'a> {
         }
         self.checks.extend(next.checks);
         self.state = next.state;
+        self.index_ratifications();
         self.frames.extend(next.frames);
         Ok(out)
     }
@@ -572,6 +598,44 @@ impl<'a> SlotsEngine<'a> {
         &self.state.ratified
     }
 
+    fn index_ratifications(&mut self) {
+        if self.ratified_prefixes.len() > self.state.ratified.len() {
+            self.ratified_prefixes.clear();
+        }
+        if self.ratified_prefixes.len() == self.state.ratified.len() {
+            return;
+        }
+        let first = self.ratified_prefixes.len() as u64 + 1;
+        let mut prefix = self
+            .ratified_prefixes
+            .last()
+            .copied()
+            .unwrap_or(self.genesis.start_digest);
+        for (expected, (&slot, &value)) in (first..).zip(self.state.ratified.range(first..)) {
+            debug_assert_eq!(
+                slot, expected,
+                "ratified slots must form a contiguous prefix"
+            );
+            if slot != expected {
+                break;
+            }
+            prefix = extend_prefix(prefix, value);
+            self.ratified_prefixes.push(prefix);
+        }
+    }
+
+    pub(super) fn ratified_prefixes(&self) -> &[Digest] {
+        &self.ratified_prefixes
+    }
+
+    pub(super) fn coin_key_check(&self) -> CheckCoinKey<'a> {
+        self.check
+    }
+
+    pub(super) fn genesis(&self) -> &GenesisConfig {
+        &self.genesis
+    }
+
     pub fn lowest_unratified_slot(&self) -> u64 {
         self.state.ratified.len() as u64 + 1
     }
@@ -590,6 +654,17 @@ impl<'a> SlotsEngine<'a> {
 
     pub fn last_own_check_time(&self) -> Option<u64> {
         self.state.last_check_t.max(self.state.last_pruned_check)
+    }
+
+    /// Verified CHECKs still in the log, newest marks first.
+    pub fn check_times_since(
+        &self,
+        since_ms: u64,
+    ) -> impl Iterator<Item = (ValidatorId, u64)> + '_ {
+        self.checks
+            .range(since_ms..)
+            .rev()
+            .flat_map(|(&t, checks)| checks.keys().map(move |&sender| (sender, t)))
     }
 
     pub fn is_pruned(&self, slot: u64) -> bool {
@@ -1179,15 +1254,58 @@ impl<'a> SlotsEngine<'a> {
         z.is_multiple_of(CHECK_INTERVAL_MS) && self.first_incomplete_through(z).is_none()
     }
 
+    /// COB-16 evidence for a single T, independent of any final block.
+    pub fn is_complete_at_t(&self, t: u64) -> bool {
+        let Some(checks) = self.checks.get(&t) else {
+            return false;
+        };
+        let open = self.lowest_unratified_slot();
+        // A contiguous prefix and sorted pairs make the highest slot
+        // sufficient. Each subset may choose its own q complete senders.
+        let complete = checks
+            .iter()
+            .filter_map(|(&sender, pairs)| {
+                pairs
+                    .last()
+                    .is_none_or(|&(k, _)| k < open)
+                    .then_some(sender)
+            })
+            .collect();
+        self.view(open).has_strong_support(&complete)
+    }
+
     /// First CHECK time still needed under COB-16, or None if even the
     /// last representable interval is covered.
     pub fn first_incomplete_time(&self) -> Option<u64> {
         self.first_incomplete_through(u64::MAX)
     }
 
-    fn first_incomplete_through(&self, z: u64) -> Option<u64> {
+    /// Use the same subset quorums and finality coverage as GET-MESSAGES.
+    /// A stray unratified pair cannot make an otherwise complete mark a gap.
+    pub fn first_incomplete_mark(&self) -> Option<IncompleteMarkStatus> {
+        let time_ms = self.first_incomplete_time()?;
         let open = self.lowest_unratified_slot();
-        let view = self.view(open);
+        let mut mark = IncompleteMarkStatus {
+            time_ms,
+            check_signers: 0,
+            blocking_slot: None,
+        };
+        if let Some(checks) = self.checks.get(&time_ms) {
+            for sender in self.view(open).trusted_list() {
+                let Some(pairs) = checks.get(&sender) else {
+                    continue;
+                };
+                mark.check_signers += 1;
+                let first = pairs.partition_point(|&(k, _)| k < open);
+                if let Some(&(k, _)) = pairs.get(first) {
+                    mark.blocking_slot = Some(mark.blocking_slot.map_or(k, |old| old.min(k)));
+                }
+            }
+        }
+        Some(mark)
+    }
+
+    fn first_incomplete_through(&self, z: u64) -> Option<u64> {
         let covered = self.state.final_block_z.filter(|&t| self.final_matches(t));
         let unmatched = self
             .state
@@ -1195,21 +1313,7 @@ impl<'a> SlotsEngine<'a> {
             .filter(|&t| t <= z && covered.is_none());
         let mut next = self.first_after(covered);
         while let Some(t) = next.filter(|&t| t <= unmatched.unwrap_or(z)) {
-            let Some(checks) = self.checks.get(&t) else {
-                return Some(t);
-            };
-            // A contiguous prefix and sorted pairs make the highest slot
-            // sufficient. Each subset may choose its own q complete senders.
-            let complete = checks
-                .iter()
-                .filter_map(|(&sender, pairs)| {
-                    pairs
-                        .last()
-                        .is_none_or(|&(k, _)| k < open)
-                        .then_some(sender)
-                })
-                .collect();
-            if !view.has_strong_support(&complete) {
+            if !self.is_complete_at_t(t) {
                 return Some(t);
             }
             next = t.checked_add(CHECK_INTERVAL_MS);
@@ -1800,30 +1904,38 @@ impl<'a> SlotsEngine<'a> {
     /// Only authenticated non-coin member gossip qualifies for a free discard.
     /// A claimed sender (including a borrowed CONT header) proves nothing.
     pub fn drops_future_gossip(&self, peer: ValidatorId, frame: &[u8]) -> bool {
+        self.discarded_gossip(peer, frame).is_some()
+    }
+
+    /// Return the verified message on a free discard so the transport can
+    /// observe a peer's CHECK time without admitting it to the log.
+    pub fn discarded_gossip(&self, peer: ValidatorId, frame: &[u8]) -> Option<Message> {
         if !self.trusts_in_any_view(peer) {
-            return false;
+            return None;
         }
         if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
             if !self.too_far_ahead(cont.slot) && !self.exceeds_budget(cont.slot, cont.sender, frame)
             {
-                return false;
+                return None;
             }
         }
-        ParsedFrame::parse(frame, &|bytes| {
+        let parsed = ParsedFrame::parse(frame, &|bytes| {
             self.prepared_coin_key(bytes) || (self.check)(bytes)
         })
-        .is_ok_and(|parsed| {
-            let msg = &parsed.message;
-            !matches!(
-                msg.body,
-                MessageBody::Share { .. } | MessageBody::Coin { .. }
-            ) && self.listens(msg)
-                && (self.beyond_window(msg)
-                    || self.cross_slot_broadcast(msg)
-                    || (self.exceeds_budget(msg.slot, msg.sender, frame)
-                        && self.speculative(msg) == Some(true)))
-                && self.verify(parsed).is_ok()
-        })
+        .ok()?;
+        let msg = &parsed.message;
+        if !matches!(
+            msg.body,
+            MessageBody::Share { .. } | MessageBody::Coin { .. }
+        ) && self.listens(msg)
+            && (self.beyond_window(msg)
+                || self.cross_slot_broadcast(msg)
+                || (self.exceeds_budget(msg.slot, msg.sender, frame)
+                    && self.speculative(msg) == Some(true)))
+        {
+            return self.verify(parsed).ok();
+        }
+        None
     }
 
     // CHECK has no slot. An earlier view still matters while it can
@@ -2179,6 +2291,7 @@ impl<'a> SlotsEngine<'a> {
                 .filter(|&index| !engine.track_frame(index))
                 .collect();
             if excess.is_empty() {
+                engine.index_ratifications();
                 return Ok((engine, out));
             }
             // A legacy snapshot or loss of peer support can put previously

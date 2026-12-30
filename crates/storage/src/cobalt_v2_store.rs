@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 const SNAPSHOT: &str = "cobalt-v2.snapshot";
 const TEMP: &str = "cobalt-v2.snapshot.tmp";
+const LOCK: &str = "cobalt-v2.lock";
 const MAGIC: &[u8] = b"PFT-Cobalt-v2\x04";
 const CHECKSUM: usize = 32;
 
@@ -283,7 +284,8 @@ impl CobaltV2Snapshot {
 /// lock is released even if the process exits before the rename.
 pub struct CobaltV2DiskStore {
     root: PathBuf,
-    _lock: File,
+    lock: File,
+    fresh: bool,
 }
 
 fn ensure_directory(path: &Path) -> io::Result<()> {
@@ -307,13 +309,10 @@ impl CobaltV2DiskStore {
         Self::lock(root.into(), false)
     }
 
-    /// Reserve a never-used directory atomically, even across concurrent starts.
+    /// Reserve a never-used directory until the first snapshot is durable.
+    /// Dropping this reservation without committing leaves no identity marker.
     pub fn create_new(root: impl Into<PathBuf>) -> io::Result<Self> {
-        let root = root.into();
-        if root.join(SNAPSHOT).try_exists()? {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        Self::lock(root, true)
+        Self::lock(root.into(), true)
     }
 
     pub fn open_existing(root: impl Into<PathBuf>) -> io::Result<Self> {
@@ -326,22 +325,37 @@ impl CobaltV2DiskStore {
 
     fn lock(root: PathBuf, fresh: bool) -> io::Result<Self> {
         ensure_directory(&root)?;
-        let lock = File::options()
-            .create_new(fresh)
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(root.join("cobalt-v2.lock"))?;
-        lock.try_lock()?;
-        let store = Self { root, _lock: lock };
+        // Serialize first-start preparation with both kinds of open. An OS
+        // directory lock disappears on crash, unlike an empty lock file.
+        let directory = File::open(&root)?;
+        directory.try_lock()?;
+        let lock = if fresh {
+            for name in [SNAPSHOT, LOCK] {
+                match fs::symlink_metadata(root.join(name)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                    Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                }
+            }
+            directory
+        } else {
+            let lock = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(root.join(LOCK))?;
+            lock.try_lock()?;
+            lock
+        };
+        let store = Self { root, lock, fresh };
         // Never promote a temporary file, even one with a valid checksum.
         match fs::remove_file(store.root.join(TEMP)) {
             Ok(()) => File::open(&store.root)?.sync_all()?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        if store.load_existing()?.is_some() && fresh {
-            return Err(io::ErrorKind::AlreadyExists.into());
+        if !fresh {
+            store.load_existing()?;
         }
         Ok(store)
     }
@@ -379,7 +393,17 @@ impl CobaltV2DiskStore {
         self.replace(|file| {
             file.write_all(&data)?;
             file.write_all(&checksum)
-        })
+        })?;
+        if self.fresh {
+            // The snapshot alone is already a claim and can be reopened.
+            // Keep the directory locked until the permanent lock takes over.
+            let lock = File::create_new(self.root.join(LOCK))?;
+            lock.try_lock()?;
+            self.lock.sync_all()?;
+            self.lock = lock;
+            self.fresh = false;
+        }
+        Ok(())
     }
 
     fn replace(&self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
@@ -423,6 +447,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn exclusive_first_start_is_retryable_until_snapshot_publication() {
+        let dir = Directory::new();
+        let mut reserved = CobaltV2DiskStore::create_new(&dir.0).unwrap();
+        assert!(CobaltV2DiskStore::create_new(&dir.0).is_err());
+        assert!(CobaltV2DiskStore::open(&dir.0).is_err());
+        assert!(CobaltV2DiskStore::open_existing(&dir.0).is_err());
+        fs::write(dir.0.join(TEMP), b"interrupted").unwrap();
+        assert!(reserved.commit(&CobaltV2Snapshot::default()).is_err());
+        drop(reserved);
+        assert!(!dir.0.join(LOCK).exists());
+        assert!(!dir.0.join(SNAPSHOT).exists());
+        let mut retry = CobaltV2DiskStore::create_new(&dir.0).unwrap();
+        retry.commit(&CobaltV2Snapshot::default()).unwrap();
+        assert!(dir.0.join(LOCK).exists());
+        assert!(CobaltV2DiskStore::open_existing(&dir.0).is_err());
+        drop(retry);
+        assert!(CobaltV2DiskStore::create_new(&dir.0).is_err());
+        assert!(CobaltV2DiskStore::open_existing(&dir.0).is_ok());
     }
 
     #[test]

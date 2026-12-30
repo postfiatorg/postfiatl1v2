@@ -157,16 +157,16 @@ fn restart(n: &mut SlotsEngine<'static>, i: usize, schedule: &mut Schedule) -> V
 
 // Five honest senders. Node five also consumes the honest transcript so
 // that we can check all six local results. Only its injected lies go out.
-struct Network {
-    nodes: Vec<SlotsEngine<'static>>,
-    queue: VecDeque<(usize, Vec<u8>)>,
+pub(super) struct Network {
+    pub(super) nodes: Vec<SlotsEngine<'static>>,
+    pub(super) queue: VecDeque<(usize, Vec<u8>)>,
     delivery: Option<Schedule>,
     sent: BTreeSet<(usize, Digest)>,
     schedule: Schedule,
 }
 
 impl Network {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             nodes: (0..6).map(|i| node(i, uniform(i))).collect(),
             queue: VecDeque::new(),
@@ -176,7 +176,7 @@ impl Network {
         }
     }
 
-    fn send(&mut self, source: usize, out: Vec<Outbound>) {
+    pub(super) fn send(&mut self, source: usize, out: Vec<Outbound>) {
         for o in out {
             let m = parse(&o.frame).unwrap();
             assert_eq!(m.sender, six().ids[source]);
@@ -207,7 +207,7 @@ impl Network {
         self.send(i, out);
     }
 
-    fn drain(&mut self) {
+    pub(super) fn drain(&mut self) {
         while !self.queue.is_empty() {
             self.deliver_one();
         }
@@ -218,14 +218,14 @@ impl Network {
         self.send(i, out);
     }
 
-    fn lie(&mut self, recipient: usize, k: u64, body: MessageBody) {
+    pub(super) fn lie(&mut self, recipient: usize, k: u64, body: MessageBody) {
         let out = self.nodes[recipient]
             .receive(&frame(LIAR, k, body))
             .unwrap();
         self.send(recipient, out);
     }
 
-    fn propose(&mut self, proposer: usize, a: &Amendment) {
+    pub(super) fn propose(&mut self, proposer: usize, a: &Amendment) {
         for n in &mut self.nodes {
             assert!(n.operator_yes(a.clone()).unwrap().is_empty());
         }
@@ -234,12 +234,12 @@ impl Network {
         self.send(proposer, out);
     }
 
-    fn tick(&mut self, i: usize, now: u64) {
+    pub(super) fn tick(&mut self, i: usize, now: u64) {
         let out = self.nodes[i].tick(now).unwrap();
         self.send(i, out);
     }
 
-    fn settle(&mut self, k: u64, competing: bool, crash: bool) {
+    pub(super) fn settle(&mut self, k: u64, competing: bool, crash: bool) {
         self.drain();
         for _ in 0..12 {
             if self.nodes.iter().all(|n| n.ratified().contains_key(&k)) {
