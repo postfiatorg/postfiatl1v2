@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use postfiat_crypto_provider::{signature, SignatureKeyPair, SignatureScheme::MlDsa87};
+use postfiat_crypto_provider::SignatureKeyPair;
 
 use super::binary::{BinaryRun, CoinDecision};
 pub use super::broadcast::Outbound;
@@ -20,7 +20,7 @@ use super::view::Validators;
 use super::wire::{
     keyring, Amendment, AmendmentBody, CheckCoinKey, CheckedFrame, CoinKey, ContRef, Digest, Error,
     EssentialSubset, Keyring, Message, MessageBody, ParsedFrame, PublicKey, SignedTrustView,
-    TrustView, ValidatorAction, ValidatorId, Value,
+    TrustView, ValidatorAction, ValidatorId, ValidatorKeys, Value,
 };
 
 #[path = "coin.rs"]
@@ -115,8 +115,8 @@ impl SettingRule {
 pub struct GenesisConfig {
     pub start_digest: Digest,
     pub first_time: u64,
-    /// Keys for signing blocks, indexed by Cobalt ID.
-    pub initial_validators: BTreeMap<ValidatorId, Box<PublicKey>>,
+    /// Block (ML-DSA-87) and bridge (SLH-DSA-SHA2-256s) keys, indexed by Cobalt ID.
+    pub initial_validators: BTreeMap<ValidatorId, ValidatorKeys>,
     pub initial_coin_keys: BTreeSet<(ValidatorId, CoinKey)>,
     /// Sharing subsets from the start content, independent of later trust views.
     pub initial_coin_subsets: BTreeMap<CoinKey, Vec<EssentialSubset>>,
@@ -129,7 +129,7 @@ pub struct GenesisConfig {
 pub struct SlotState {
     pub applied_through: u64,
     pub previous: Digest,
-    pub validators: BTreeMap<ValidatorId, Box<PublicKey>>,
+    pub validators: BTreeMap<ValidatorId, ValidatorKeys>,
     pub coin_keys: BTreeSet<(ValidatorId, CoinKey)>,
     pub switches: BTreeMap<String, bool>,
     pub settings: BTreeMap<String, u64>,
@@ -147,10 +147,12 @@ impl SlotState {
         {
             return Err(Error::InvalidGenesis);
         }
-        let mut validator_keys = BTreeSet::new();
-        for pk in g.initial_validators.values() {
-            signature::validate_public_key(MlDsa87, pk.as_ref())?;
-            if !validator_keys.insert(pk.as_ref()) {
+        let mut block_keys = BTreeSet::new();
+        let mut bridge_keys = BTreeSet::new();
+        for keys in g.initial_validators.values() {
+            keys.validate()?;
+            if !block_keys.insert(keys.block_key.as_ref()) || !bridge_keys.insert(&keys.bridge_key)
+            {
                 return Err(Error::InvalidGenesis);
             }
         }
@@ -183,16 +185,36 @@ impl SlotState {
     fn eligible(&self, catalog: &RuleCatalog, body: &AmendmentBody) -> bool {
         match body {
             // COB-11: this arm never consults any rule or setting.
-            // A block key belongs to one validator only.
+            // Both block and bridge keys are nonzero and distinct across listed validators;
+            // replace must change at least one key.
             AmendmentBody::Validator { id, action } => match action {
-                ValidatorAction::Add(pk) => {
+                ValidatorAction::Add {
+                    block_key,
+                    bridge_key,
+                } => {
                     self.validators.len() < 255
                         && !self.validators.contains_key(id)
-                        && !self.validators.values().any(|existing| existing == pk)
+                        && super::wire::validate_block_key(block_key.as_ref()).is_ok()
+                        && super::wire::validate_bridge_key(bridge_key).is_ok()
+                        && !self.validators.values().any(|existing| {
+                            existing.block_key == *block_key || existing.bridge_key == *bridge_key
+                        })
                 }
-                ValidatorAction::Replace(pk) => {
-                    self.validators.contains_key(id)
-                        && !self.validators.values().any(|existing| existing == pk)
+                ValidatorAction::Replace {
+                    block_key,
+                    bridge_key,
+                } => {
+                    let Some(current) = self.validators.get(id) else {
+                        return false;
+                    };
+                    super::wire::validate_block_key(block_key.as_ref()).is_ok()
+                        && super::wire::validate_bridge_key(bridge_key).is_ok()
+                        && (current.block_key != *block_key || current.bridge_key != *bridge_key)
+                        && !self.validators.iter().any(|(other_id, existing)| {
+                            other_id != id
+                                && (existing.block_key == *block_key
+                                    || existing.bridge_key == *bridge_key)
+                        })
                 }
                 ValidatorAction::Remove => {
                     self.validators.len() > 1 && self.validators.contains_key(id)
@@ -222,8 +244,21 @@ impl SlotState {
     fn apply(&mut self, digest: Digest, a: &Amendment) {
         match &a.body {
             AmendmentBody::Validator { id, action } => match action {
-                ValidatorAction::Add(pk) | ValidatorAction::Replace(pk) => {
-                    self.validators.insert(*id, pk.clone());
+                ValidatorAction::Add {
+                    block_key,
+                    bridge_key,
+                }
+                | ValidatorAction::Replace {
+                    block_key,
+                    bridge_key,
+                } => {
+                    self.validators.insert(
+                        *id,
+                        ValidatorKeys {
+                            block_key: block_key.clone(),
+                            bridge_key: *bridge_key,
+                        },
+                    );
                 }
                 ValidatorAction::Remove => {
                     self.validators.remove(id);
@@ -1221,8 +1256,20 @@ impl<'a> SlotsEngine<'a> {
             engine: self,
             active: true,
         };
+        let mut evaluated_open = before_open;
         let mut out = change(&mut guard)?;
-        guard.drive_coins(&mut out)?;
+        loop {
+            if guard.lowest_unratified_slot() > evaluated_open {
+                guard.evaluate_window_checks(&mut evaluated_open, &mut out)?;
+            }
+            let before_coins = guard.lowest_unratified_slot();
+            guard.drive_coins(&mut out)?;
+            if guard.lowest_unratified_slot() == before_coins
+                && guard.lowest_unratified_slot() <= evaluated_open
+            {
+                break;
+            }
+        }
         #[cfg(test)]
         if let Some(limit) = guard.fail_after_stage_ops {
             if guard
@@ -2386,7 +2433,17 @@ impl<'a> SlotsEngine<'a> {
                 let Some(time) = next.filter(|&t| t <= now) else {
                     break;
                 };
-                let pairs: Vec<_> = engine.state.pending.iter().copied().collect();
+                // COB-14 (1) / COB-20 (4): include pairs only for slots still open in P,
+                // from the lowest unratified slot through MAX_FUTURE_SLOTS (8) above it.
+                let open = engine.lowest_unratified_slot();
+                let window_end = open.saturating_add(MAX_FUTURE_SLOTS);
+                let pairs: Vec<_> = engine
+                    .state
+                    .pending
+                    .iter()
+                    .copied()
+                    .filter(|&(k, _)| k >= open && k <= window_end)
+                    .collect();
                 let send = engine.outgoing(
                     None,
                     0,
@@ -2446,6 +2503,11 @@ impl<'a> SlotsEngine<'a> {
         out: &mut Vec<Outbound>,
     ) -> Result<(), Error> {
         for &(k, amendment_digest) in pairs {
+            // COB-20 (4): admit valid CHECKs from faster peers, but never
+            // evaluate or create slot state beyond our open + MAX_FUTURE_SLOTS window.
+            if self.too_far_ahead(k) {
+                continue;
+            }
             self.evaluate_stamp(
                 k,
                 Value {
@@ -2454,6 +2516,57 @@ impl<'a> SlotsEngine<'a> {
                 },
                 out,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Re-evaluate previously stored CHECK pairs that entered the active
+    /// `open + MAX_FUTURE_SLOTS` window when `open` advanced, keeping live
+    /// execution identical to `recover`.
+    fn evaluate_window_checks(
+        &mut self,
+        evaluated_open: &mut u64,
+        out: &mut Vec<Outbound>,
+    ) -> Result<(), Error> {
+        let owner = self.owner();
+        while self.lowest_unratified_slot() > *evaluated_open {
+            let target_open = self.lowest_unratified_slot();
+            let start_slot = evaluated_open
+                .saturating_add(MAX_FUTURE_SLOTS)
+                .saturating_add(1);
+            let end_slot = target_open.saturating_add(MAX_FUTURE_SLOTS);
+            *evaluated_open = target_open;
+            if start_slot > end_slot {
+                continue;
+            }
+            let mut stamps = BTreeSet::new();
+            let mut mentions = BTreeSet::new();
+            for (&time, checks) in &self.checks {
+                for (&sender, pairs) in checks {
+                    let from = pairs.partition_point(|&(slot, _)| slot < start_slot);
+                    for &(slot, amendment_digest) in &pairs[from..] {
+                        if slot > end_slot {
+                            break;
+                        }
+                        stamps.insert((
+                            slot,
+                            Value {
+                                amendment_digest,
+                                time,
+                            },
+                        ));
+                        if sender != owner {
+                            mentions.insert(((slot, amendment_digest), sender));
+                        }
+                    }
+                }
+            }
+            for (pair, sender) in mentions {
+                self.mention(pair, sender);
+            }
+            for (slot, v) in stamps {
+                self.evaluate_stamp(slot, v, out)?;
+            }
         }
         Ok(())
     }
@@ -3945,6 +4058,9 @@ impl<'a> SlotsEngine<'a> {
         engine.advance_prefix(&mut out)?;
         engine.validate_own_checks(&stored.pending)?;
         for (k, v) in store.stamps {
+            if engine.too_far_ahead(k) {
+                continue;
+            }
             engine.evaluate_stamp(k, v, &mut out)?;
         }
         for (index, msg) in coins {

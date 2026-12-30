@@ -9,7 +9,8 @@ use super::slots::{
 };
 use super::wire::{
     amendment_list_digest, Amendment, AmendmentBody, CheckCoinKey, CobaltBlockFields, CoinKey,
-    Digest, Error, ListedAmendment, PublicKey, StartContent, ValidatorAction, ValidatorId, Value,
+    Digest, Error, ListedAmendment, StartContent, ValidatorAction, ValidatorId, ValidatorKeys,
+    Value,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +29,28 @@ fn floor_step(x: u64) -> u64 {
 impl StartBlock {
     pub fn new(x_ms: u64, id: Digest, content: StartContent) -> Result<Self, Error> {
         content.validate(x_ms)?;
+        Self::from_approved(x_ms, id, content)
+    }
+
+    /// COB-21 (5): install start content already validated at `cobalt_start`
+    /// inclusion without repeating cryptographic checks. Restricted to the
+    /// Cobalt v2 module so external callers cannot bypass `StartBlock::new`.
+    pub(super) fn from_approved(
+        x_ms: u64,
+        id: Digest,
+        content: StartContent,
+    ) -> Result<Self, Error> {
+        StartContent::check_window_bounds(content.w_ms, content.d_ms)?;
+        if content
+            .w_ms
+            .checked_add(content.d_ms)
+            .is_none_or(|sum| sum >= x_ms)
+        {
+            return Err(Error::InvalidTime);
+        }
+        let diff = x_ms.checked_sub(content.w_ms).ok_or(Error::InvalidTime)?;
         // W + D < X, so rounding X - W down gives Z + W <= X < Z + W + step.
-        let z_ms = floor_step(x_ms - content.w_ms);
+        let z_ms = floor_step(diff);
         let first_check_t_ms = floor_step(x_ms)
             .checked_add(STEP)
             .ok_or(Error::InvalidTime)?;
@@ -55,7 +76,7 @@ impl StartBlock {
                 .content
                 .validators
                 .iter()
-                .map(|v| (v.validator_id(), Box::new(v.public_key_for_blocks)))
+                .map(|v| (v.validator_id(), v.committee_keys()))
                 .collect(),
             initial_coin_keys: self
                 .content
@@ -199,7 +220,7 @@ pub struct BlockReplayState {
     pub last_height: u64,
     pub last_x_ms: u64,
     pub last_z_ms: u64,
-    pub validators: BTreeMap<ValidatorId, PublicKey>,
+    pub validators: BTreeMap<ValidatorId, ValidatorKeys>,
     pub coin_keys: BTreeSet<CoinKey>,
     pub rule_switches: BTreeMap<String, bool>,
     pub settings: BTreeMap<String, u64>,
@@ -311,7 +332,7 @@ impl BlockReplayState {
                 .content
                 .validators
                 .iter()
-                .map(|v| (v.validator_id(), v.public_key_for_blocks))
+                .map(|v| (v.validator_id(), v.committee_keys()))
                 .collect(),
             coin_keys: start
                 .content
@@ -512,8 +533,21 @@ impl BlockReplayState {
             match &entry.amendment.body {
                 AmendmentBody::Validator { id, action } => {
                     match action {
-                        ValidatorAction::Add(key) | ValidatorAction::Replace(key) => {
-                            self.validators.insert(*id, **key);
+                        ValidatorAction::Add {
+                            block_key,
+                            bridge_key,
+                        }
+                        | ValidatorAction::Replace {
+                            block_key,
+                            bridge_key,
+                        } => {
+                            self.validators.insert(
+                                *id,
+                                ValidatorKeys {
+                                    block_key: block_key.clone(),
+                                    bridge_key: *bridge_key,
+                                },
+                            );
                         }
                         ValidatorAction::Remove => {
                             self.validators.remove(id);

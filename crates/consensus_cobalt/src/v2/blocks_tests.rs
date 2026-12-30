@@ -37,6 +37,7 @@ fn content(different: bool) -> StartContent {
         validators.push(StartValidator {
             cobalt_public_key: six().public[i],
             public_key_for_blocks: six().public[(i + 1) % 6],
+            bridge_public_key: [i as u8 + 1; 64],
             ledger_name: format!("v{}", i + 1),
             first_view: v.sign(&six().keys[i]).unwrap(),
         });
@@ -187,6 +188,7 @@ fn appendix_a_exact_bytes_digests_and_embedded_objects() {
         assert_eq!(v.validator_id().0, sha3_256_bytes(&v.cobalt_public_key));
         bytes.extend(v.cobalt_public_key);
         bytes.extend(v.public_key_for_blocks);
+        bytes.extend(v.bridge_public_key);
         bytes.push(2);
         bytes.extend(v.ledger_name.as_bytes());
         bytes.extend(v.first_view.encode());
@@ -372,7 +374,7 @@ fn start_checks_each_signed_view_once_and_rechecks_its_owner_on_reassembly() {
 fn fpay33_empty_ledger_name_is_rejected_on_wire_and_at_start() {
     let mut c = content(false);
     let mut bytes = c.encode().unwrap();
-    let name = c.chain.encode().len() + 2 + 2 * c.validators[0].cobalt_public_key.len();
+    let name = c.chain.encode().len() + 2 + 2 * c.validators[0].cobalt_public_key.len() + 64;
     bytes.splice(name..=name + c.validators[0].ledger_name.len(), [0]);
     assert_eq!(StartContent::decode(&bytes, &check), Err(Error::Length));
     c.validators[0].ledger_name.clear();
@@ -409,9 +411,12 @@ fn cob21_start_content_accepts_255_and_rejects_256_distinct_validators() {
         let signer = signature::keygen_from_seed(MlDsa87, &[i; 32]).unwrap();
         let owner = ValidatorId::from_public_key(&signer.public_key).unwrap();
         let public = signer.public_key.as_slice().try_into().unwrap();
+        let mut bridge_key = [1u8; 64];
+        bridge_key[0] = i;
         StartValidator {
             cobalt_public_key: public,
             public_key_for_blocks: public,
+            bridge_public_key: bridge_key,
             ledger_name: format!("v{}", usize::from(i) + 1),
             first_view: view(owner, vec![common.clone(), subset(&[owner], 0, 1)])
                 .sign(&signer)
@@ -451,6 +456,8 @@ fn cob21_rejects_noncanonical_content_bad_signatures_and_unsound_numbers() {
         |c| c.validators.reverse(),
         |c| c.validators[1] = c.validators[0].clone(),
         |c| c.validators[1].public_key_for_blocks = c.validators[0].public_key_for_blocks,
+        |c| c.validators[1].bridge_public_key = c.validators[0].bridge_public_key,
+        |c| c.validators[0].bridge_public_key = [0; 64],
         |c| c.validators[0].ledger_name = "é".into(),
         |c| c.validators[0].ledger_name = "x".repeat(256),
         |c| c.coin_keys.clear(),
@@ -573,7 +580,7 @@ fn cob21_rejects_noncanonical_content_bad_signatures_and_unsound_numbers() {
 
     let bytes = c.encode().unwrap();
     let offset = chain().encode().len() + 2;
-    let width = 2 * 2592 + 3 + first.first_view.encode().len();
+    let width = 2 * 2592 + 64 + 3 + first.first_view.encode().len();
     let mut bad = bytes.clone();
     bad[offset + width - ML_DSA_87_SIGNATURE_BYTES] ^= 1;
     assert!(matches!(
@@ -1403,8 +1410,21 @@ fn assert_effective(s: &BlockReplayState) {
                 expected.settings.insert(name.clone(), *value);
             }
             AmendmentBody::Validator { id, action } => match action {
-                ValidatorAction::Add(key) | ValidatorAction::Replace(key) => {
-                    expected.validators.insert(*id, **key);
+                ValidatorAction::Add {
+                    block_key,
+                    bridge_key,
+                }
+                | ValidatorAction::Replace {
+                    block_key,
+                    bridge_key,
+                } => {
+                    expected.validators.insert(
+                        *id,
+                        ValidatorKeys {
+                            block_key: block_key.clone(),
+                            bridge_key: *bridge_key,
+                        },
+                    );
                 }
                 ValidatorAction::Remove => {
                     expected.validators.remove(id);
@@ -1465,13 +1485,19 @@ fn all_judge_alike_and_replay_right_on_fixed_seed_mixed_schedule() {
         },
         AmendmentBody::Validator {
             id,
-            action: ValidatorAction::Add(Box::new(six().public[4])),
+            action: ValidatorAction::Add {
+                block_key: Box::new(six().public[4]),
+                bridge_key: [0xaa; 64],
+            },
         },
         fee(6),
         switch(false),
         AmendmentBody::Validator {
             id,
-            action: ValidatorAction::Replace(Box::new(fresh_key)),
+            action: ValidatorAction::Replace {
+                block_key: Box::new(fresh_key),
+                bridge_key: [0xbb; 64],
+            },
         },
         fee(9),
     ];
@@ -1631,14 +1657,15 @@ fn start_content_decode_orders_cheap_checks_before_deduped_points_and_signatures
     assert_eq!(dup_name.encode(), Err(Error::InvalidGenesis));
     let mut dup_name_wire = wire.clone();
     let v0_offset = chain().encode().len() + 2;
-    let v_width = 2 * 2592 + 3 + c.validators[0].first_view.encode().len();
-    let name_pos_0 = v0_offset + 2 * 2592 + 1;
-    let name_pos_1 = v0_offset + v_width + 2 * 2592 + 1;
+    let v_width = 2 * 2592 + 64 + 3 + c.validators[0].first_view.encode().len();
+    let name_pos_0 = v0_offset + 2 * 2592 + 64 + 1;
+    let name_pos_1 = v0_offset + v_width + 2 * 2592 + 64 + 1;
     dup_name_wire.copy_within(name_pos_0..name_pos_0 + 2, name_pos_1);
     reject_early(&dup_name_wire, Error::InvalidGenesis);
 
-    // Identity coin public key (on the last key so sorted order holds) rejected
-    // in validate and wire decode before any point check or ML-DSA verify.
+    // Identity coin public key (on the last key so sorted order holds): mutate
+    // BOTH public_key AND every subset's commitment[0] so commitment[0] == public_key
+    // passes and the identity-point check itself rejects it before any point check.
     let mut bad_id_key = c.clone();
     let mut id_point = [0u8; 96];
     id_point[0] = 0xc0;
@@ -1661,7 +1688,26 @@ fn start_content_decode_orders_cheap_checks_before_deduped_points_and_signatures
         .unwrap()
         + 32;
     identity_wire[last_pk_offset..last_pk_offset + 96].copy_from_slice(&id_point);
+    // Advance past public_key (96) + subset count (2) and mutate commitment[0] in every subset.
+    let mut cursor = last_pk_offset + 96 + 2;
+    for s in &c.coin_keys[1].subsets {
+        cursor += s.subset.encode().len();
+        identity_wire[cursor..cursor + 96].copy_from_slice(&id_point);
+        cursor += s.commitment.len() * 96;
+    }
     reject_early(&identity_wire, Error::InvalidKey);
+
+    // Higher commitment coefficient with bad header bits (non-canonical identity or
+    // uncompressed flag) rejected BEFORE validating the first G2 point (c_0).
+    let mut bad_higher_wire = wire.clone();
+    let mut higher_cursor =
+        last_pk_offset + 96 + 2 + c.coin_keys[1].subsets[0].subset.encode().len() + 96;
+    bad_higher_wire[higher_cursor] = 0x00; // missing compression bit
+    reject_early(&bad_higher_wire, Error::InvalidKey);
+    bad_higher_wire[higher_cursor] = 0xc0;
+    bad_higher_wire[higher_cursor + 1] = 0x01; // non-canonical infinity
+    reject_early(&bad_higher_wire, Error::InvalidKey);
+    let _ = &mut higher_cursor;
 
     // Bad first_slot rejected in decode before any point or signature check.
     let mut bad_slot = c.clone();

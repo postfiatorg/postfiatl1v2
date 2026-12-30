@@ -71,7 +71,12 @@ fn genesis(specs: &[CoinKeySpec]) -> GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
         initial_validators: (0..6)
-            .map(|i| (six().ids[i], Box::new(six().public[i])))
+            .map(|i| {
+                (
+                    six().ids[i],
+                    ValidatorKeys::new(six().public[i], [i as u8 + 1; 64]),
+                )
+            })
             .collect(),
         initial_coin_subsets: specs
             .iter()

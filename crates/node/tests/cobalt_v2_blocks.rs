@@ -72,6 +72,7 @@ fn setup(different: bool) -> BlockNodeConfig {
         validators.push(StartValidator {
             cobalt_public_key: public(i),
             public_key_for_blocks: public(i + 6),
+            bridge_public_key: [i as u8 + 1; 64],
             ledger_name: format!("v{}", i + 1),
             first_view: TrustView::new(chain(), id(i), 1, 1, subsets)
                 .unwrap()
@@ -1042,7 +1043,10 @@ fn differing_views_activation_reproposal_and_replay_at_every_height() {
         3,
         AmendmentBody::Validator {
             id: changed,
-            action: ValidatorAction::Replace(Box::new(public(REPLACEMENT))),
+            action: ValidatorAction::Replace {
+                block_key: Box::new(public(REPLACEMENT)),
+                bridge_key: [0x99; 64],
+            },
         },
         t + 2 * STEP,
     );
@@ -1090,7 +1094,13 @@ fn differing_views_activation_reproposal_and_replay_at_every_height() {
         commit(&mut voters, &b);
         assert_eq!(voters[0].state(), older.state());
         let s = older.state();
-        assert_eq!(s.validators[&changed], public(REPLACEMENT));
+        assert_eq!(
+            s.validators[&changed],
+            postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(
+                public(REPLACEMENT),
+                [0x99; 64]
+            )
+        );
         assert_eq!(s.validators.len(), 6);
         assert_eq!(
             s.coin_keys,
@@ -1460,14 +1470,35 @@ fn discard_preparation_and_reopen_enforce_store_bounds_and_refusals() {
         assert!(create(tmp.path(), 0, &c).is_err());
     }
 
-    // Oversized start file is rejected with bounded read on reopen.
+    // Oversized start file is rejected specifically by size (Error::Length),
+    // distinct from a 32-byte anchor mismatch (Error::InvalidGenesis).
     let tmp = tempfile::tempdir().unwrap();
     drop(create(tmp.path(), 0, &c).unwrap());
-    fs::write(tmp.path().join("0/cobalt-v2.blocks/start"), vec![0u8; 64]).unwrap();
-    assert!(matches!(
-        open(tmp.path(), 0, &c),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData
-    ));
+    let start_path = tmp.path().join("0/cobalt-v2.blocks/start");
+    let valid_anchor = fs::read(&start_path).unwrap();
+    assert_eq!(valid_anchor.len(), 32);
+
+    let mut wrong_anchor = valid_anchor.clone();
+    wrong_anchor[0] ^= 1;
+    fs::write(&start_path, &wrong_anchor).unwrap();
+    let err = open(tmp.path(), 0, &c).err().expect("mismatched anchor");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        err.get_ref()
+            .and_then(|e| e.downcast_ref::<postfiat_consensus_cobalt::v2::wire::Error>()),
+        Some(&postfiat_consensus_cobalt::v2::wire::Error::InvalidGenesis)
+    );
+
+    let mut oversized_anchor = valid_anchor.clone();
+    oversized_anchor.push(0);
+    fs::write(&start_path, &oversized_anchor).unwrap();
+    let err = open(tmp.path(), 0, &c).err().expect("oversized start file");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        err.get_ref()
+            .and_then(|e| e.downcast_ref::<postfiat_consensus_cobalt::v2::wire::Error>()),
+        Some(&postfiat_consensus_cobalt::v2::wire::Error::Length)
+    );
 }
 
 #[test]

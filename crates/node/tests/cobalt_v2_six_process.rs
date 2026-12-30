@@ -94,12 +94,10 @@ fn genesis() -> GenesisConfig {
         first_time: STEP,
         initial_validators: BTreeMap::from([(
             validator,
-            block
-                .public_key
-                .as_slice()
-                .try_into()
-                .map(Box::new)
-                .unwrap(),
+            postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(
+                block.public_key.as_slice().try_into().unwrap(),
+                [1; 64],
+            ),
         )]),
         initial_coin_subsets: BTreeMap::new(),
         initial_coin_keys: BTreeSet::from([(
@@ -797,8 +795,17 @@ fn cobalt_v2_child_worker() {
                 )
             })
             .collect();
-        config.genesis.initial_validators =
-            (0..7).map(|j| (id(j), Box::new(public()[j]))).collect();
+        config.genesis.initial_validators = (0..7)
+            .map(|j| {
+                (
+                    id(j),
+                    postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(
+                        public()[j],
+                        [j as u8 + 1; 64],
+                    ),
+                )
+            })
+            .collect();
         config.coin = Some(CoinNodeConfig {
             specs,
             store: CoinSecretStore::new(&cfg.dir),

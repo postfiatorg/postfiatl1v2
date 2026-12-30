@@ -123,7 +123,10 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
     let genesis = GenesisConfig {
         start_digest: Digest([0; 48]),
         first_time: CHECK_INTERVAL_MS,
-        initial_validators: BTreeMap::from([(ids[0], Box::new(public[0]))]),
+        initial_validators: BTreeMap::from([(
+            ids[0],
+            postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(public[0], [1; 64]),
+        )]),
         initial_coin_subsets: BTreeMap::new(),
         initial_coin_keys: BTreeSet::from([(ids[0], CoinKey::new([0x80; 96], &|_| true).unwrap())]),
         catalog: RuleCatalog::default(),

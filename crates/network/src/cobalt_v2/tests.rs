@@ -1621,7 +1621,10 @@ fn discarded_future_gossip_does_not_spend_the_connection_budget() {
         GenesisConfig {
             start_digest: Digest([0; 48]),
             first_time: CHECK_INTERVAL_MS,
-            initial_validators: BTreeMap::from([(Id(id(0)), Box::new(pk))]),
+            initial_validators: BTreeMap::from([(
+                Id(id(0)),
+                postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(pk, [1; 64]),
+            )]),
             initial_coin_subsets: BTreeMap::new(),
             initial_coin_keys: BTreeSet::from([(
                 Id(id(0)),

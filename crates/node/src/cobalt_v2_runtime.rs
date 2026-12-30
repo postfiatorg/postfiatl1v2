@@ -1834,7 +1834,7 @@ impl CobaltV2Node<'_> {
                 validators: state
                     .validators
                     .iter()
-                    .map(|(id, pk)| (id.0, pk.to_vec()))
+                    .map(|(id, keys)| (id.0, keys.block_key.to_vec()))
                     .collect(),
                 coin_keys: state
                     .coin_keys
@@ -1900,7 +1900,10 @@ mod tests {
                 first_time: 2 * STEP,
                 initial_validators: BTreeMap::from([(
                     id,
-                    Box::new(signer(3).public_key.as_slice().try_into().unwrap()),
+                    postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(
+                        signer(3).public_key.as_slice().try_into().unwrap(),
+                        [1; 64],
+                    ),
                 )]),
                 initial_coin_subsets: BTreeMap::new(),
                 initial_coin_keys: BTreeSet::from([(
