@@ -316,6 +316,33 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
+fn load_snapshot_from(root: &Path) -> io::Result<Option<CobaltV2Snapshot>> {
+    let bytes = match fs::read(root.join(SNAPSHOT)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let (data, checksum) = bytes.split_at(
+        bytes
+            .len()
+            .checked_sub(CHECKSUM)
+            .ok_or_else(invalid_snapshot)?,
+    );
+    if Sha3_256::digest(data)[..] != *checksum {
+        return Err(invalid_snapshot());
+    }
+    if let Some(body) = data.strip_prefix(MAGIC) {
+        CobaltV2Snapshot::decode_binary(body).map(Some)
+    } else if data.starts_with(MAGIC_V4) {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported Cobalt v2 snapshot format v4 (missing final_block_x); format v5 required",
+        ))
+    } else {
+        Err(invalid_snapshot())
+    }
+}
+
 impl CobaltV2DiskStore {
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         Self::lock(root.into(), false)
@@ -351,13 +378,27 @@ impl CobaltV2DiskStore {
             }
             directory
         } else {
-            let lock = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(root.join(LOCK))?;
-            lock.try_lock()?;
-            lock
+            // Check any existing snapshot format/integrity before creating a
+            // missing lock file or deleting a leftover `.tmp`, so a refused
+            // directory (e.g. legacy v4) is left completely untouched on disk.
+            match File::options().write(true).open(root.join(LOCK)) {
+                Ok(lock) => {
+                    lock.try_lock()?;
+                    load_snapshot_from(&root)?;
+                    lock
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    load_snapshot_from(&root)?;
+                    let lock = File::options()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .open(root.join(LOCK))?;
+                    lock.try_lock()?;
+                    lock
+                }
+                Err(e) => return Err(e),
+            }
         };
         let store = Self {
             root,
@@ -370,9 +411,6 @@ impl CobaltV2DiskStore {
             Ok(()) => File::open(&store.root)?.sync_all()?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-        }
-        if !fresh {
-            store.load_existing()?;
         }
         Ok(store)
     }
@@ -388,30 +426,7 @@ impl CobaltV2DiskStore {
 
     /// Callers resuming an existing validator must refuse a missing file.
     pub fn load_existing(&self) -> io::Result<Option<CobaltV2Snapshot>> {
-        let bytes = match fs::read(self.root.join(SNAPSHOT)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let (data, checksum) = bytes.split_at(
-            bytes
-                .len()
-                .checked_sub(CHECKSUM)
-                .ok_or_else(invalid_snapshot)?,
-        );
-        if Sha3_256::digest(data)[..] != *checksum {
-            return Err(invalid_snapshot());
-        }
-        if let Some(body) = data.strip_prefix(MAGIC) {
-            CobaltV2Snapshot::decode_binary(body).map(Some)
-        } else if data.starts_with(MAGIC_V4) {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported Cobalt v2 snapshot format v4 (missing final_block_x); format v5 required",
-            ))
-        } else {
-            Err(invalid_snapshot())
-        }
+        load_snapshot_from(&self.root)
     }
 
     /// Replace every field in one transaction. This is also the compaction
@@ -594,17 +609,67 @@ mod tests {
         v4_bytes.extend_from_slice(&v5_body[x_pos + 1..]);
         let checksum = Sha3_256::digest(&v4_bytes);
         v4_bytes.extend_from_slice(&checksum);
+
+        let dir_contents = |path: &Path| -> BTreeMap<String, Vec<u8>> {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    let bytes = fs::read(entry.path()).unwrap();
+                    (name, bytes)
+                })
+                .collect()
+        };
+
+        let assert_v4_refused = |res: io::Result<CobaltV2DiskStore>| {
+            let err = res
+                .err()
+                .expect("v4 snapshot without final_block_x must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("format v4")
+                    && msg.contains("final_block_x")
+                    && msg.contains("format v5"),
+                "unexpected error message for refused v4 snapshot: {msg}"
+            );
+        };
+
+        // Case 1: v4 snapshot + leftover .tmp, without an existing lock file.
         fs::create_dir_all(&dir.0).unwrap();
         fs::write(dir.0.join(SNAPSHOT), &v4_bytes).unwrap();
+        fs::write(dir.0.join(TEMP), b"leftover-v4-temp").unwrap();
+        let before_no_lock = dir_contents(&dir.0);
 
-        let err = CobaltV2DiskStore::open_existing(&dir.0)
-            .err()
-            .expect("v4 snapshot without final_block_x must be refused");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        let msg = err.to_string();
-        assert!(
-            msg.contains("format v4") && msg.contains("final_block_x") && msg.contains("format v5"),
-            "unexpected error message for refused v4 snapshot: {msg}"
+        assert_v4_refused(CobaltV2DiskStore::open_existing(&dir.0));
+        assert_eq!(
+            dir_contents(&dir.0),
+            before_no_lock,
+            "open_existing on a refused v4 directory must leave every file (including .tmp) untouched"
+        );
+        assert_v4_refused(CobaltV2DiskStore::open(&dir.0));
+        assert_eq!(
+            dir_contents(&dir.0),
+            before_no_lock,
+            "open on a refused v4 directory must leave every file (including .tmp) untouched"
+        );
+
+        // Case 2: v4 snapshot + leftover .tmp + pre-existing lock file.
+        fs::write(dir.0.join(LOCK), b"").unwrap();
+        let before_with_lock = dir_contents(&dir.0);
+
+        assert_v4_refused(CobaltV2DiskStore::open_existing(&dir.0));
+        assert_eq!(
+            dir_contents(&dir.0),
+            before_with_lock,
+            "open_existing on a refused v4 directory with lock must leave .tmp and snapshot untouched"
+        );
+        assert_v4_refused(CobaltV2DiskStore::open(&dir.0));
+        assert_eq!(
+            dir_contents(&dir.0),
+            before_with_lock,
+            "open on a refused v4 directory with lock must leave .tmp and snapshot untouched"
         );
     }
 

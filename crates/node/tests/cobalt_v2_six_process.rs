@@ -1741,7 +1741,7 @@ fn newcomer(c: &mut Cluster, expected: &Status) {
         .iter()
         .map(|(&k, (d, time))| (k, d.clone(), *time))
         .collect();
-    c.call(6, Control::MarkBlockFinal(z, entries));
+    c.call(6, Control::MarkBlockFinal(z, z, entries));
     let checked = c.call(6, Control::Tick(z + STEP));
     assert_eq!(checked.last_check, Some(z + STEP));
     let newcomer = c.stop_and_load(6);
@@ -2162,7 +2162,7 @@ fn six_process_threshold_coins_survive_liar_dealer_loss_restarts_and_removal() {
                     .iter()
                     .map(|(&slot, (d, t))| (slot, d.clone(), *t))
                     .collect();
-                c.call(i, Control::MarkBlockFinal(2 * STEP, listed));
+                c.call(i, Control::MarkBlockFinal(2 * STEP, 2 * STEP, listed));
             }
             for i in [0, 1, LIAR] {
                 c.processes[i].stop();
