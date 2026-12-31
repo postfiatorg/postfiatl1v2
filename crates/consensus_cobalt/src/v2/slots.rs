@@ -238,13 +238,25 @@ impl SettingRule {
     }
 }
 
+/// B.3.4 / COB-11 proof-count step applicability for block application and
+/// ratified slot replay. Same-value no-op amendments (`4 -> 4`) change nothing
+/// and are applicable; upward steps ending above 4 permit only `(4, 8)` and
+/// `(8, 16)`. Proposal-time support still rejects no-op changes via COB-11's
+/// `settings.get(name) != Some(value)` check in `SlotState::eligible`.
+pub(super) fn pq_proof_step_applicable(old: u64, new: u64) -> bool {
+    (PQ_QUOTA_MIN_PROOFS..=PQ_QUOTA_MAX_PROOFS).contains(&new)
+        && (new <= old || new <= PQ_QUOTA_LAUNCH_PROOFS || matches!((old, new), (4, 8) | (8, 16)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisConfig {
     pub start_digest: Digest,
     pub first_time: u64,
-    /// COB-17 rule-switch delay `D` (ms): a listed `RuleSwitch` and any following
-    /// `Setting` stay held in `BlockReplayState::waiting` until `X >= T + W + D`
-    /// (guaranteed on finalized blocks once `T + D <= final_block_z`).
+    /// COB-15/COB-17 find delay `W` (ms).
+    pub find_delay_ms: u64,
+    /// COB-15/COB-17 rule-switch install delay `D` (ms): a listed `RuleSwitch`
+    /// and any following `Setting` stay held until a final block has
+    /// `X >= T + W + D` (matching `blocks::classify()`).
     pub rule_switch_delay_ms: u64,
     /// Block (ML-DSA-87) and bridge (SLH-DSA-SHA2-256s) keys, indexed by Cobalt ID.
     pub initial_validators: BTreeMap<ValidatorId, ValidatorKeys>,
@@ -339,8 +351,8 @@ impl SlotState {
                 // B.3.4: upward steps above 4 must also be a valid single step
                 // from the value currently in force on finalized blocks so
                 // `4 -> 8 -> 16` cannot chain before `8` takes effect.
-                let in_force_ok = in_force_pq_proofs
-                    .is_none_or(|p0| value <= p0 || validate_proof_count_step(p0, value).is_ok());
+                let in_force_ok =
+                    in_force_pq_proofs.is_none_or(|p0| pq_proof_step_applicable(p0, value));
                 in_force_ok
                     && validate_proof_count_step(old_p, value).is_ok()
                     && validate_pq_quota_pair(value, cur_u).is_ok()
@@ -470,21 +482,11 @@ impl SlotState {
                     if let Some(old) = self.settings.get_mut(name) {
                         let prev = *old;
                         *old = *value;
-                        if name == PQ_MAX_PROOFS_SETTING
-                            && validate_proof_count_step(prev, *value).is_err()
+                        if name == PQ_MAX_PROOFS_SETTING && !pq_proof_step_applicable(prev, *value)
                         {
                             self.rules_known = false;
                         }
                     } else {
-                        self.rules_known = false;
-                    }
-                    if (name == PQ_MAX_PROOFS_SETTING || name == PQ_MAX_VERIFY_UNITS_SETTING)
-                        && self
-                            .settings
-                            .get(PQ_MAX_PROOFS_SETTING)
-                            .zip(self.settings.get(PQ_MAX_VERIFY_UNITS_SETTING))
-                            .is_some_and(|(&p, &u)| validate_pq_quota_pair(p, u).is_err())
-                    {
                         self.rules_known = false;
                     }
                 } else {
@@ -524,6 +526,7 @@ pub struct StoredState {
     /// Once a slot has a valid value, it can never re-enter P.
     pub slots_with_valid_value: BTreeSet<u64>,
     pub final_block_z: Option<u64>,
+    pub final_x_ms: Option<u64>,
     pub listed_amendments: BTreeMap<u64, Value>,
 }
 
@@ -566,6 +569,7 @@ struct State<'a> {
     in_force_through: u64,
     in_force_pq_proofs: Option<u64>,
     final_block_z: Option<u64>,
+    final_x_ms: Option<u64>,
     listed_amendments: BTreeMap<u64, Value>,
 }
 
@@ -737,6 +741,9 @@ struct StageUndo {
     projection: Arc<SlotState>,
     in_force_through: u64,
     in_force_pq_proofs: Option<u64>,
+    final_block_z: Option<u64>,
+    final_x_ms: Option<u64>,
+    listed_added: Vec<u64>,
     frames_len: usize,
     ops: Vec<StageOp>,
 }
@@ -749,6 +756,11 @@ impl StageUndo {
         engine.state.projection = self.projection;
         engine.state.in_force_through = self.in_force_through;
         engine.state.in_force_pq_proofs = self.in_force_pq_proofs;
+        engine.state.final_block_z = self.final_block_z;
+        engine.state.final_x_ms = self.final_x_ms;
+        for slot in self.listed_added {
+            engine.state.listed_amendments.remove(&slot);
+        }
         engine.frames.truncate(self.frames_len);
         for op in self.ops.into_iter().rev() {
             match op {
@@ -947,6 +959,7 @@ pub(super) struct FullMemorySnapshot {
     in_force_through: u64,
     in_force_pq_proofs: Option<u64>,
     final_block_z: Option<u64>,
+    final_x_ms: Option<u64>,
     listed_amendments: BTreeMap<u64, Value>,
     frames: Vec<Vec<u8>>,
     speculation: SpeculationSnapshot,
@@ -1002,6 +1015,7 @@ pub(super) struct CanonicalMemorySnapshot {
     in_force_through: u64,
     in_force_pq_proofs: Option<u64>,
     final_block_z: Option<u64>,
+    final_x_ms: Option<u64>,
     listed_amendments: BTreeMap<u64, Value>,
     frames: Vec<CanonicalFrame>,
     speculation: SpeculationSnapshot,
@@ -1082,6 +1096,7 @@ impl FullMemorySnapshot {
             in_force_through: self.in_force_through,
             in_force_pq_proofs: self.in_force_pq_proofs,
             final_block_z: self.final_block_z,
+            final_x_ms: self.final_x_ms,
             listed_amendments: self.listed_amendments.clone(),
             frames: canonicalize(&self.frames),
             speculation: self.speculation.clone(),
@@ -1224,6 +1239,7 @@ impl<'a> SlotsEngine<'a> {
                 in_force_through: 0,
                 in_force_pq_proofs,
                 final_block_z: None,
+                final_x_ms: None,
                 listed_amendments: BTreeMap::new(),
             },
             ratified_prefixes: Vec::new(),
@@ -1374,6 +1390,7 @@ impl<'a> SlotsEngine<'a> {
             in_force_through,
             in_force_pq_proofs,
             final_block_z,
+            final_x_ms,
             listed_amendments,
         } = state;
         FullMemorySnapshot {
@@ -1435,6 +1452,7 @@ impl<'a> SlotsEngine<'a> {
             in_force_through: *in_force_through,
             in_force_pq_proofs: *in_force_pq_proofs,
             final_block_z: *final_block_z,
+            final_x_ms: *final_x_ms,
             listed_amendments: listed_amendments.clone(),
             frames: frames.clone(),
             speculation: self.speculation_snapshot(),
@@ -1495,6 +1513,9 @@ impl<'a> SlotsEngine<'a> {
             projection: self.state.projection.clone(),
             in_force_through: self.state.in_force_through,
             in_force_pq_proofs: self.state.in_force_pq_proofs,
+            final_block_z: self.state.final_block_z,
+            final_x_ms: self.state.final_x_ms,
+            listed_added: Vec::new(),
             frames_len: before_frames_len,
             ops: Vec::new(),
         });
@@ -1771,6 +1792,7 @@ impl<'a> SlotsEngine<'a> {
                 .filter_map(|(&k, slot)| slot.has_valid_value.then_some(k))
                 .collect(),
             final_block_z: self.state.final_block_z,
+            final_x_ms: self.state.final_x_ms,
             listed_amendments: self.state.listed_amendments.clone(),
         }
     }
@@ -2241,12 +2263,18 @@ impl<'a> SlotsEngine<'a> {
             .ratified
             .get(&(self.slot_state().applied_through + 1))
         {
+            let k = self.slot_state().applied_through + 1;
             let d = v.amendment_digest;
             // Restore any surviving operator decision in its original
-            // context for late INITs. It has no bearing on ratification or
-            // application, which both proceed without local support.
-            if self.state.yeses.contains_key(&d) {
-                self.activate_yes(d, out)?;
+            // context for late INITs, or void an ineligible yes for an
+            // already-ratified slot so live execution, prune rebuilds, and
+            // cold recovery stay identical.
+            if let Some(yes) = self.state.yeses.get(&d).cloned() {
+                if self.fits_projection(&yes) {
+                    self.activate_yes(d, out)?;
+                } else {
+                    self.remove_yes(k, d);
+                }
             }
             let Some(a) = self
                 .state
@@ -2256,7 +2284,7 @@ impl<'a> SlotsEngine<'a> {
             else {
                 break;
             };
-            if a.slot != self.slot_state().applied_through + 1 {
+            if a.slot != k {
                 break;
             }
             if matches!(a.body, AmendmentBody::RemoveCoinKey { .. })
@@ -2267,8 +2295,8 @@ impl<'a> SlotsEngine<'a> {
                 return Err(Error::InvalidKey);
             }
             Arc::make_mut(&mut self.state.projection).apply(&self.genesis.catalog, d, a);
+            self.advance_in_force();
         }
-        self.advance_in_force();
         let applied_after = self.slot_state().applied_through;
         let newly_requested: Vec<_> = self
             .state
@@ -2508,10 +2536,14 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn advance_in_force(&mut self) {
-        let Some(final_z) = self.state.final_block_z else {
+        let Some(final_x) = self.state.final_x_ms else {
             return;
         };
-        let delay = u128::from(self.genesis.rule_switch_delay_ms);
+        // COB-15 / COB-17: exact same threshold as `blocks::classify()`:
+        // a listed RuleSwitch (and any Setting listed after it) takes effect
+        // in the first final block with `X >= T + W + D`.
+        let delay =
+            u128::from(self.genesis.find_delay_ms) + u128::from(self.genesis.rule_switch_delay_ms);
         while self.state.in_force_through < self.state.projection.applied_through {
             let next = self.state.in_force_through + 1;
             let Some(&listed_v) = self.state.listed_amendments.get(&next) else {
@@ -2526,12 +2558,8 @@ impl<'a> SlotsEngine<'a> {
             else {
                 break;
             };
-            // COB-17: a listed RuleSwitch (and any Setting listed after it) stays
-            // held until X >= T + W + D. Because every final block has X >= Z + W,
-            // waiting until `T + D <= final_z` guarantees the switch and following
-            // settings have taken effect in `BlockReplayState`.
             if matches!(a.body, AmendmentBody::RuleSwitch { .. })
-                && u128::from(listed_v.time) + delay > u128::from(final_z)
+                && u128::from(listed_v.time) + delay > u128::from(final_x)
             {
                 break;
             }
@@ -2548,9 +2576,22 @@ impl<'a> SlotsEngine<'a> {
         &mut self,
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Outbound>, Error> {
+        let min_x = z.saturating_add(self.genesis.find_delay_ms);
+        let x = self.state.final_x_ms.map_or(min_x, |old| old.max(min_x));
+        self.mark_block_final_at(x, z, listed)
+    }
+
+    pub fn mark_block_final_at(
+        &mut self,
+        x: u64,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<Vec<Outbound>, Error> {
         if !z.is_multiple_of(CHECK_INTERVAL_MS)
             || self.state.final_block_z.is_some_and(|old| z < old)
+            || self.state.final_x_ms.is_some_and(|old| x < old)
+            || u128::from(x) < u128::from(z) + u128::from(self.genesis.find_delay_ms)
         {
             return Err(Error::InvalidTime);
         }
@@ -2575,12 +2616,35 @@ impl<'a> SlotsEngine<'a> {
                 return Err(Error::InconsistentLog);
             }
         }
-        self.state.listed_amendments.extend(additions);
-        self.state.final_block_z = Some(z);
+        let out = self.stage(|engine| {
+            let new_slots: Vec<u64> = additions
+                .keys()
+                .copied()
+                .filter(|k| !engine.state.listed_amendments.contains_key(k))
+                .collect();
+            if let Some(undo) = &mut engine.stage_undo {
+                undo.listed_added.extend(new_slots);
+            }
+            engine.state.listed_amendments.extend(additions);
+            engine.state.final_block_z = Some(z);
+            engine.state.final_x_ms = Some(x);
+            engine.state.used_through = engine
+                .state
+                .used_through
+                .max(engine.lowest_unratified_slot());
+            let prev_in_force = engine.state.in_force_pq_proofs;
+            engine.advance_in_force();
+            let mut out = Vec::new();
+            if engine.state.in_force_pq_proofs != prev_in_force && !engine.state.yeses.is_empty() {
+                engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
+            }
+            Ok(out)
+        })?;
+        // Advance time (and release expired speculative CHECK charges) ONLY
+        // after the staged transition commits, so a failed stage never mutates
+        // `self.speculation`.
         self.advance_time(z);
-        self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
-        self.advance_in_force();
-        Ok(())
+        Ok(out)
     }
 
     fn first_after(&self, z: Option<u64>) -> Option<u64> {
@@ -2722,20 +2786,11 @@ impl<'a> SlotsEngine<'a> {
         // COB-14 / COB-19 (3): skip times already on disk or covered by a final block.
         let floor = self.last_own_check_time().max(self.state.final_block_z);
         let mut next = self.first_after(floor);
-        let open = self.lowest_unratified_slot();
-        let has_ready_yes = self
-            .state
-            .yeses
-            .values()
-            .any(|a| a.slot == open && !self.supports(a) && self.fits_projection(a));
-        if next.is_none_or(|t| t > now) && !has_ready_yes {
+        if next.is_none_or(|t| t > now) {
             return Ok((Vec::new(), false));
         }
         let out = self.stage(|engine| {
             let mut out = Vec::new();
-            if has_ready_yes {
-                engine.activate_slot(open, &mut out)?;
-            }
             for _ in 0..max_checks {
                 let Some(time) = next.filter(|&t| t <= now) else {
                     break;
@@ -4227,8 +4282,15 @@ impl<'a> SlotsEngine<'a> {
             return Err(Error::WrongSlot);
         }
         if let Some(z) = stored.final_block_z {
-            engine.mark_block_final(z, stored.listed_amendments.iter().map(|(&k, &v)| (k, v)))?;
-        } else if !stored.listed_amendments.is_empty() {
+            let x = stored
+                .final_x_ms
+                .unwrap_or_else(|| z.saturating_add(engine.genesis.find_delay_ms));
+            let _ = engine.mark_block_final_at(
+                x,
+                z,
+                stored.listed_amendments.iter().map(|(&k, &v)| (k, v)),
+            )?;
+        } else if !stored.listed_amendments.is_empty() || stored.final_x_ms.is_some() {
             return Err(Error::InconsistentLog);
         }
         for a in &stored.operator_yeses {

@@ -92,6 +92,7 @@ fn genesis() -> GenesisConfig {
     GenesisConfig {
         start_digest: START,
         first_time: STEP,
+        find_delay_ms: 0,
         rule_switch_delay_ms: 0,
         initial_validators: BTreeMap::from([(
             validator,

@@ -496,6 +496,9 @@ pub struct CobaltV2Transport<'a> {
     listener: TcpListener,
     local: Identity<'a>,
     view_members: BTreeSet<ValidatorId>,
+    /// COB-9 (c)-(d) / COB-20 (3): dealers and named holders of active coin
+    /// keys receive K-scaled point allowances even when outside `view_members`.
+    coin_participants: BTreeSet<ValidatorId>,
     keys: BTreeMap<ValidatorId, Box<PublicKey>>,
     dials: BTreeMap<SocketAddr, Dial>,
     pending: BTreeMap<SocketAddr, Handshake>,
@@ -538,6 +541,7 @@ impl<'a> CobaltV2Transport<'a> {
             listener,
             local,
             view_members: view_members.into_iter().map(Into::into).collect(),
+            coin_participants: BTreeSet::new(),
             config,
             base_charges,
             active_coin_keys,
@@ -553,6 +557,10 @@ impl<'a> CobaltV2Transport<'a> {
         })
     }
 
+    fn gets_scaled_charges(&self, id: &ValidatorId) -> bool {
+        self.view_members.contains(id) || self.coin_participants.contains(id)
+    }
+
     pub fn set_view_members(&mut self, members: BTreeSet<impl Into<ValidatorId>>) {
         self.view_members = members.into_iter().map(Into::into).collect();
         let mut remaining = self.config.max_strangers;
@@ -561,23 +569,46 @@ impl<'a> CobaltV2Transport<'a> {
         let member_cfg = self.config.charges;
         let base_cfg = self.base_charges;
         self.peers.retain(|addr, p| {
+            let scaled =
+                self.view_members.contains(&p.id) || self.coin_participants.contains(&p.id);
+            let target = if scaled { member_cfg } else { base_cfg };
+            p.charges.update_config(target, ms);
             if self.view_members.contains(&p.id) {
-                p.charges.update_config(member_cfg, ms);
                 return true;
             }
-            p.charges.update_config(base_cfg, ms);
             if remaining == 0 {
-                p.meter(
-                    PeerCharge::Requested,
-                    now,
-                    self.start,
-                    Some((&mut self.stranger_charges, addr.ip().to_canonical())),
-                );
+                if !scaled {
+                    p.meter(
+                        PeerCharge::Requested,
+                        now,
+                        self.start,
+                        Some((&mut self.stranger_charges, addr.ip().to_canonical())),
+                    );
+                }
                 return false;
             }
             remaining -= 1;
             true
         });
+    }
+
+    /// COB-9 (c)-(d) / COB-20 (3): dealers and named holders of active coin
+    /// keys keep the K-scaled point allowance even when outside `view_members`.
+    pub fn set_coin_participants(&mut self, participants: BTreeSet<impl Into<ValidatorId>>) {
+        self.coin_participants = participants.into_iter().map(Into::into).collect();
+        let ms = Instant::now().duration_since(self.start).as_millis() as u64;
+        let scaled = self.config.charges;
+        let base = self.base_charges;
+        for peer in self.peers.values_mut() {
+            let target = if self.view_members.contains(&peer.id)
+                || self.coin_participants.contains(&peer.id)
+            {
+                scaled
+            } else {
+                base
+            };
+            peer.charges.update_config(target, ms);
+        }
     }
 
     pub fn active_coin_keys(&self) -> usize {
@@ -589,8 +620,8 @@ impl<'a> CobaltV2Transport<'a> {
     }
 
     /// COB-20 (3): scale connection point allowances to the active coin-key
-    /// count `K` for view members only. Strangers and `member_answers` keep
-    /// the unscaled base allowance.
+    /// count `K` for view members and active coin dealers/holders. Unrelated
+    /// strangers and `member_answers` keep the unscaled base allowance.
     pub fn set_active_coin_keys(&mut self, active_coin_keys: usize) {
         let active_coin_keys = active_coin_keys.max(1);
         if self.active_coin_keys == active_coin_keys {
@@ -601,7 +632,7 @@ impl<'a> CobaltV2Transport<'a> {
         self.config.charges = scaled;
         let ms = Instant::now().duration_since(self.start).as_millis() as u64;
         for peer in self.peers.values_mut() {
-            if self.view_members.contains(&peer.id) {
+            if self.view_members.contains(&peer.id) || self.coin_participants.contains(&peer.id) {
                 peer.charges.update_config(scaled, ms);
             }
         }
@@ -778,7 +809,7 @@ impl<'a> CobaltV2Transport<'a> {
 
     fn remove_peer(&mut self, addr: SocketAddr, now: Instant) {
         if let Some(mut peer) = self.peers.remove(&addr) {
-            if !self.view_members.contains(&peer.id) {
+            if !self.gets_scaled_charges(&peer.id) {
                 peer.meter(
                     PeerCharge::Requested,
                     now,
@@ -876,19 +907,21 @@ impl<'a> CobaltV2Transport<'a> {
             let h = self.pending.remove(&addr).unwrap();
             let id = peer.id;
             let member = self.view_members.contains(&id);
-            let mut charges = PeerChargeTracker::new(if member {
+            let scaled = self.gets_scaled_charges(&id);
+            let target_cfg = if scaled {
                 self.config.charges
             } else {
                 self.base_charges
-            });
-            if !member {
+            };
+            let mut charges = PeerChargeTracker::new(target_cfg);
+            if !scaled {
                 if let Some(&(previous, seen)) =
                     self.stranger_charges.get(&addr.ip().to_canonical())
                 {
                     if now.duration_since(seen) < STRANGER_MEMORY {
                         charges = previous;
                         let ms = now.duration_since(self.start).as_millis() as u64;
-                        charges.update_config(self.base_charges, ms);
+                        charges.update_config(target_cfg, ms);
                         if charges.charge(PeerCharge::Requested, ms) == ChargeResult::ShouldDrop {
                             self.charge_drops += 1;
                             continue;
@@ -1011,6 +1044,7 @@ impl<'a> CobaltV2Transport<'a> {
         if let Some(a) = answer {
             let cost = PeerCharge::AnswerBytes(size);
             let member = self.view_members.contains(&peer.id);
+            let scaled = member || self.coin_participants.contains(&peer.id);
             if member && requests::is_portion_resume(&a.frame, &self.local.chain) {
                 // Pace members' catch-up separately from invalid traffic.
                 // Each queued answer waits for its excess points to decay.
@@ -1025,7 +1059,7 @@ impl<'a> CobaltV2Transport<'a> {
                 cost,
                 now,
                 self.start,
-                (!member).then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
+                (!scaled).then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
             ) == ChargeResult::ShouldDrop
             {
                 self.peers.remove(&addr);
@@ -1079,7 +1113,8 @@ impl<'a> CobaltV2Transport<'a> {
             PeerCharge::Duplicate if !received.repeated_live => PeerCharge::Requested,
             other => other,
         };
-        let stranger = !self.view_members.contains(&peer.id);
+        let stranger =
+            !self.view_members.contains(&peer.id) && !self.coin_participants.contains(&peer.id);
         let result = peer.meter(
             event,
             Instant::now(),
@@ -1245,11 +1280,12 @@ impl<'a> CobaltV2Transport<'a> {
                         } else {
                             PeerCharge::Valid
                         };
+                        let scaled = member || self.coin_participants.contains(&p.id);
                         if p.meter(
                             charge,
                             now,
                             self.start,
-                            (!member)
+                            (!scaled)
                                 .then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
                         ) == ChargeResult::ShouldDrop
                         {

@@ -25,6 +25,7 @@ fn genesis() -> GenesisConfig {
     GenesisConfig {
         start_digest: START,
         first_time: STEP,
+        find_delay_ms: 0,
         rule_switch_delay_ms: 0,
         initial_validators: (0..2)
             .map(|i| {
@@ -4743,6 +4744,7 @@ fn stage_rollback_covers_coin_book_coin_mail_and_rebuild_commit_guard() {
     let coin_genesis = GenesisConfig {
         start_digest: START,
         first_time: STEP,
+        find_delay_ms: 0,
         rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {
@@ -5760,15 +5762,19 @@ fn followup_956_2_slots_engine_checks_pq_proof_step_against_in_force_value() {
         "in_force_through and in_force_pq_proofs must survive cold snapshot recovery"
     );
 
-    // Late RuleSwitch holding P = 8 behind COB-17 delay D: even after block 1 finalizes
-    // [slot 1: RuleSwitch, slot 2: P = 8] at Z = STEP, P = 16 in slot 3 MUST stay blocked
-    // until final_block_z >= T_switch + D, preventing [P -> 8, P -> 16] from releasing
-    // together in the same block!
+    // Late RuleSwitch holding P = 8 behind COB-15/COB-17 delay W + D:
+    // - Block 1 at X = 2 * STEP + W, Z = 2 * STEP lists [slot 1: RuleSwitch, slot 2: P = 8].
+    //   Because X < T_switch + W + D, RuleSwitch and P = 8 are still held -> P = 16 blocked.
+    // - Block 2 at X = T_switch + W + D with Z STILL 2 * STEP puts both switch and P = 8 in
+    //   force immediately -> P = 16 MUST become eligible immediately (not wait another D for
+    //   Z to reach T_switch + D!), and cold recovery must agree!
     let mut delayed_cat = cat;
     delayed_cat.switches.insert("gate".into(), false);
-    let delay = 4 * STEP;
+    let w_delay = 2 * STEP;
+    let d_delay = 4 * STEP;
     let delayed_genesis = GenesisConfig {
-        rule_switch_delay_ms: delay,
+        find_delay_ms: w_delay,
+        rule_switch_delay_ms: d_delay,
         catalog: delayed_cat,
         ..genesis()
     };
@@ -5826,24 +5832,33 @@ fn followup_956_2_slots_engine_checks_pq_proof_step_against_in_force_value() {
     };
     let v_sw = dnet.nodes[0].ratified()[&1];
     let v_p8 = dnet.nodes[0].ratified()[&2];
-    // Finalize at Z = 2 * STEP (< T_switch + D = 5 * STEP): RuleSwitch is still held,
-    // so P = 8 is NOT yet in force and P = 16 MUST remain ineligible.
+    // Block 1: X = 2 * STEP + W < T_switch + W + D (= 7 * STEP) -> still held!
     dnet.nodes[0]
-        .mark_block_final(2 * STEP, [(1, v_sw), (2, v_p8)])
+        .mark_block_final_at(2 * STEP + w_delay, 2 * STEP, [(1, v_sw), (2, v_p8)])
         .unwrap();
     assert!(
         !dnet.nodes[0].eligible(&p16),
         "must keep 8 -> 16 blocked while P = 8 is still held behind a late RuleSwitch"
     );
-    // Advance final_block_z to T_switch + D (5 * STEP): switch and P = 8 are now guaranteed
-    // effective in BlockReplayState, so P = 16 becomes eligible!
+    // Block 2: X reaches T_switch + W + D while Z stays at 2 * STEP (does NOT wait D for Z!).
     dnet.nodes[0]
-        .mark_block_final(v_sw.time + delay, [])
+        .mark_block_final_at(v_sw.time + w_delay + d_delay, 2 * STEP, [])
         .unwrap();
     assert!(
         dnet.nodes[0].eligible(&p16),
-        "must allow 8 -> 16 once final_block_z >= T_switch + D"
+        "must allow 8 -> 16 as soon as final block X >= T_switch + W + D even when Z < T_switch + D"
     );
+    let (restored, rec_sends) = SlotsEngine::from_stored_state_at(
+        delayed_genesis,
+        &six().keys[0],
+        &six().public,
+        &dnet.nodes[0].stored_state(),
+        &|_| true,
+        v_sw.time + w_delay + d_delay,
+    )
+    .unwrap();
+    assert!(rec_sends.is_empty());
+    assert!(restored.eligible(&p16));
 }
 
 #[test]
@@ -5913,15 +5928,202 @@ fn followup_956_3_out_of_range_ratified_setting_sets_rules_known_false() {
         !local.slot_state().rules_known,
         "ratifying out-of-range P = 32 must set rules_known = false"
     );
-    // Support for later setting changes must stop too, while validator/coin-key changes stay eligible.
-    let next_setting = Amendment {
+    // Test an otherwise-eligible setting WITH operator_yes: on old code where
+    // `rules_known` stayed `true`, `eligible(&valid_next)` and `supports(&valid_next)`
+    // would BOTH be `true` (P = 4 is a valid decrease from 32 and (4, 1024) is valid!).
+    let valid_next = Amendment {
         chain: chain(),
         slot: 2,
         previous: a.digest().unwrap(),
         body: AmendmentBody::Setting {
-            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
-            value: 2_048,
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
         },
     };
-    assert!(!local.supports(&next_setting));
+    local.operator_yes(valid_next.clone()).unwrap();
+    assert!(
+        !local.eligible(&valid_next),
+        "rules_known = false must make an otherwise-valid setting ineligible"
+    );
+    assert!(
+        !local.supports(&valid_next),
+        "rules_known = false must stop support even after operator_yes"
+    );
+}
+
+#[test]
+fn review_964_point1_mark_block_final_activates_queued_yes_without_prune_halt() {
+    let cat = RuleCatalog::built_in_with_pq_quota(4, 4_080).unwrap();
+    let make_genesis = |catalog: RuleCatalog| GenesisConfig {
+        catalog,
+        ..genesis()
+    };
+    let mut net = Network::new();
+    net.nodes = (0..6)
+        .map(|i| {
+            SlotsEngine::new(
+                uniform(i),
+                &six().keys[i],
+                &six().public,
+                make_genesis(cat.clone()),
+                &|_| true,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    // Slot 1 raises P: 4 -> 8 and is ratified (in_force is still 4).
+    let p8 = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    };
+    net.propose(0, &p8);
+    net.drain();
+    for i in 0..6 {
+        net.tick(i, STEP);
+    }
+    net.settle(1, false, false);
+    let v1 = net.nodes[0].ratified()[&1];
+
+    // Operator says yes to P = 16 for slot 2 AND INIT arrives before slot 1 is final.
+    let p16 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: p8.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    };
+    net.nodes[0].operator_yes(p16.clone()).unwrap();
+    let init_p16 = frame(1, 2, Init(p16.clone()));
+    net.nodes[0].receive(&init_p16).unwrap();
+    assert!(
+        !net.nodes[0].supports(&p16),
+        "before mark_block_final, 8 -> 16 must not be supported yet"
+    );
+
+    // Final block lists slot 1 (with NO tick in between).
+    let _ = net.nodes[0].mark_block_final(STEP, [(1, v1)]).unwrap();
+
+    // 1. Live state and cold recovery MUST be equal immediately after mark_block_final.
+    let stored = net.nodes[0].stored_state();
+    let (recovered, rec_sends) = SlotsEngine::from_stored_state_at(
+        make_genesis(cat.clone()),
+        &six().keys[0],
+        &six().public,
+        &stored,
+        &|_| true,
+        STEP,
+    )
+    .unwrap();
+    assert!(
+        rec_sends.is_empty(),
+        "cold recovery right after mark_block_final must not emit unexpected sends: {rec_sends:?}"
+    );
+    assert_eq!(
+        net.nodes[0].stored_state(),
+        recovered.stored_state(),
+        "live state and from_stored_state_at must match right after mark_block_final"
+    );
+
+    // 2. prune_finalized() immediately after mark_block_final MUST NOT fail with InconsistentLog!
+    net.nodes[0].prune_finalized().unwrap();
+
+    // 3. Audit edge case: if slot 2 (P = 16) is ratified via peer proof AFTER operator_yes(P = 16)
+    //    and INIT(P = 16) arrived while P = 8 was NOT yet in force, committing Block 1 later MUST
+    //    NOT emit an unexpected ECHO on cold recovery or fail prune_finalized()!
+    let mut node_b = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        make_genesis(cat.clone()),
+        &|_| true,
+    )
+    .unwrap();
+    for f in net.nodes[0].slot_proof(1).unwrap().frames {
+        let _ = node_b.receive(&f).unwrap();
+    }
+    node_b.receive(&frame(1, 1, Init(p8.clone()))).unwrap();
+    assert_eq!(node_b.slot_state().applied_through, 1);
+    node_b.operator_yes(p16.clone()).unwrap();
+    node_b.receive(&init_p16).unwrap();
+    // Ratify slot 2 via peer proof BEFORE Block 1 lists slot 1.
+    let v2 = val(&p16, 2 * STEP);
+    for body in [
+        ValueFinish {
+            round: 1,
+            value: v2,
+        },
+        BinaryMessage::Finish { bit: true }.into_body(1),
+        finish(false),
+        accept(v2),
+    ] {
+        for i in 1..=4 {
+            let _ = node_b.receive(&frame(i, 2, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(node_b.slot_state().applied_through, 2);
+    // Now Block 1 lists slot 1: live, cold recovery, and prune_finalized must all agree with 0 sends!
+    let sends = node_b.mark_block_final(STEP, [(1, v1)]).unwrap();
+    assert!(sends.is_empty());
+    let (rec_b, rec_b_sends) = SlotsEngine::from_stored_state_at(
+        make_genesis(cat),
+        &six().keys[0],
+        &six().public,
+        &node_b.stored_state(),
+        &|_| true,
+        STEP,
+    )
+    .unwrap();
+    assert!(rec_b_sends.is_empty());
+    assert_eq!(node_b.stored_state(), rec_b.stored_state());
+    node_b.prune_finalized().unwrap();
+}
+
+#[test]
+fn review_964_point4a_same_value_pq_proofs_does_not_mark_rules_unknown() {
+    let built_in = RuleCatalog::built_in();
+    let a = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
+        },
+    };
+    let v = val(&a, STEP);
+    let mut local = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        GenesisConfig {
+            catalog: built_in,
+            ..genesis()
+        },
+        &|_| true,
+    )
+    .unwrap();
+    local.receive(&frame(1, 1, Init(a.clone()))).unwrap();
+    for body in [
+        ValueFinish { round: 1, value: v },
+        BinaryMessage::Finish { bit: true }.into_body(1),
+        finish(false),
+        accept(v),
+    ] {
+        for i in 1..=4 {
+            local.receive(&frame(i, 1, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(local.slot_state().applied_through, 1);
+    assert!(
+        local.slot_state().rules_known,
+        "same-value 4 -> 4 amendment changes nothing and must keep rules_known = true"
+    );
 }

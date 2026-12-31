@@ -2350,9 +2350,9 @@ fn followup_956_1_may_vote_abstains_on_pq_quota_coupling_violation() {
         PqBlockQuota::new(8, 2_040).unwrap()
     );
 
-    // Case 4 (GLM-5.4 audit): Raising P = 8 BEFORE raising U_cap = 2_040 in the same block
-    // violates coupling at slot 1 (where SlotState::apply marks rules_known = false) -> MUST abstain!
-    let (outcome, _, _) = build_and_vote(vec![
+    // Case 4 (COB-17 (4) / B.3.4): Raising P = 8 AND U_cap = 2_040 in the SAME block from
+    // (4, 1024) applies together -> end-of-block pair (8, 2040) is valid -> MUST Vote!
+    let (outcome, mut replay, proposed) = build_and_vote(vec![
         AmendmentBody::Setting {
             name: PQ_MAX_PROOFS_SETTING.into(),
             value: 8,
@@ -2362,10 +2362,30 @@ fn followup_956_1_may_vote_abstains_on_pq_quota_coupling_violation() {
             value: 2_040,
         },
     ]);
-    assert!(
-        matches!(outcome, VoteOutcome::AbstainUnknownChange(ref r) if r.len() == 1 && r[0].slot == 1),
-        "expected AbstainUnknownChange on slot 1 for [P->8, U->2040] from (4, 1024), got {outcome:?}"
+    assert_eq!(
+        outcome,
+        VoteOutcome::Vote,
+        "simultaneous [P->8, U->2040] in one block from (4, 1024) must be allowed"
     );
+    replay.apply_block(&proposed).unwrap();
+    assert_eq!(
+        replay.pq_block_quota().unwrap(),
+        PqBlockQuota::new(8, 2_040).unwrap()
+    );
+    assert!(replay.unknown_effective_changes(&built_in_caps).is_empty());
+
+    // Case 4b (Point 4a): Same-value no-op amendment 4 -> 4 changes nothing -> MUST Vote!
+    let (outcome, mut replay, proposed) = build_and_vote(vec![AmendmentBody::Setting {
+        name: PQ_MAX_PROOFS_SETTING.into(),
+        value: 4,
+    }]);
+    assert_eq!(
+        outcome,
+        VoteOutcome::Vote,
+        "same-value 4 -> 4 amendment changes nothing and must not abstain"
+    );
+    replay.apply_block(&proposed).unwrap();
+    assert!(replay.unknown_effective_changes(&built_in_caps).is_empty());
 
     // Case 5 (GLM-5.4 audit): Out-of-range P = 32, U_cap = 8_160 MUST abstain before voting
     // and stay flagged in unknown_effective_changes after replay.
@@ -2572,5 +2592,151 @@ fn followup_956_2_in_force_step_rule_prevents_4_to_8_to_16_in_one_block() {
     assert_eq!(
         replay.pq_block_quota().unwrap(),
         PqBlockQuota::new(16, 4_080).unwrap()
+    );
+}
+
+#[test]
+fn review_964_point3_illegal_pq_step_and_pair_remembered_across_later_blocks_and_replay() {
+    use super::slots::{PQ_MAX_PROOFS_SETTING, PQ_MAX_VERIFY_UNITS_SETTING};
+    use postfiat_types::pq_proof_quota::PqBlockQuota;
+
+    let s = start();
+    let built_in_caps = ProgramCapabilities::built_in();
+    let t1 = s.first_check_t_ms();
+    let t2 = t1 + STEP;
+
+    // Subcase A: Block 1 jumps 4 -> 16 (illegal step, even with U = 4080), then Block 2 sets
+    // P back to 4 (making current value look valid again). Validator MUST keep abstaining both
+    // live and after full replay_from_start!
+    let cat_a = RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(4, 4_080).unwrap()).unwrap();
+    let a1 = amendment(
+        1,
+        ID,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    );
+    let a2 = amendment(
+        2,
+        a1.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
+        },
+    );
+    let b1 = block(
+        1,
+        t1 + W,
+        t1,
+        vec![ListedAmendment {
+            time_ms: t1,
+            amendment: a1,
+        }],
+    );
+    let b2 = block(
+        2,
+        t2 + W,
+        t2,
+        vec![ListedAmendment {
+            time_ms: t2,
+            amendment: a2,
+        }],
+    );
+    let mut replay_a =
+        BlockReplayState::new(s.clone(), cat_a.switches.clone(), cat_a.initial_settings()).unwrap();
+    replay_a.apply_block(&b1).unwrap();
+    assert_eq!(
+        replay_a
+            .unknown_effective_changes(&built_in_caps)
+            .iter()
+            .map(|r| r.slot)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "illegal 4 -> 16 step must be recorded in unknown_effective_changes after Block 1"
+    );
+    replay_a.apply_block(&b2).unwrap();
+    assert_eq!(
+        replay_a.pq_block_quota().unwrap(),
+        PqBlockQuota::new(4, 4_080).unwrap()
+    );
+    assert_eq!(
+        replay_a
+            .unknown_effective_changes(&built_in_caps)
+            .iter()
+            .map(|r| r.slot)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "later valid P = 4 block must NOT clear previously unapplicable 4 -> 16 step"
+    );
+    let replayed_a = replay_from_start(
+        s.clone(),
+        cat_a.switches.clone(),
+        cat_a.initial_settings(),
+        &[b1, b2],
+    )
+    .unwrap();
+    assert_eq!(
+        replayed_a
+            .unknown_effective_changes(&built_in_caps)
+            .iter()
+            .map(|r| r.slot)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "replaying blocks from start must preserve unapplicable 4 -> 16 step"
+    );
+
+    // Subcase B: Block 1 breaks coupling (4, 1024) -> (8, 1024), then Block 2 sets U = 2040.
+    // Validator MUST still report slot 1 live and after replay!
+    let cat_b = RuleCatalog::built_in();
+    let c1 = amendment(
+        1,
+        ID,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+    let c2 = amendment(
+        2,
+        c1.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_040,
+        },
+    );
+    let cb1 = block(
+        1,
+        t1 + W,
+        t1,
+        vec![ListedAmendment {
+            time_ms: t1,
+            amendment: c1,
+        }],
+    );
+    let cb2 = block(
+        2,
+        t2 + W,
+        t2,
+        vec![ListedAmendment {
+            time_ms: t2,
+            amendment: c2,
+        }],
+    );
+    let replayed_b = replay_from_start(
+        s,
+        cat_b.switches.clone(),
+        cat_b.initial_settings(),
+        &[cb1, cb2],
+    )
+    .unwrap();
+    assert_eq!(
+        replayed_b
+            .unknown_effective_changes(&built_in_caps)
+            .iter()
+            .map(|r| r.slot)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "later U = 2040 block must NOT clear Block 1's invalid (8, 1024) coupling state"
     );
 }

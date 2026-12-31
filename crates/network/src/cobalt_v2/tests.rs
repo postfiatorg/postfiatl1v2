@@ -1621,6 +1621,7 @@ fn discarded_future_gossip_does_not_spend_the_connection_budget() {
         GenesisConfig {
             start_digest: Digest([0; 48]),
             first_time: CHECK_INTERVAL_MS,
+            find_delay_ms: 0,
             rule_switch_delay_ms: 0,
             initial_validators: BTreeMap::from([(
                 Id(id(0)),
@@ -2750,22 +2751,53 @@ fn followup_955_1_only_members_get_k_scaled_allowance() {
 }
 
 #[test]
-fn followup_955_2_multi_subset_and_five_round_catchup_hits_queue_depth_64() {
+fn followup_955_2_multi_subset_and_five_round_catchup_exceeds_old_512_limit() {
+    // K = 32 active coin keys, S = 3 subsets per key (up to 4 msgs/key/round), R = 5 catch-up
+    // rounds = 5 * 4 * 32 = 640 messages (> old unscaled 512 drop threshold!).
+    const TOTAL_MSGS: u64 = 640;
+
+    // 1. Prove the burst genuinely FAILS (drops connection) under the old unscaled K = 1 (512) limit.
+    {
+        let mut cfg = TransportConfig::default();
+        cfg.charges.decay_per_sec = 0;
+        let mut receiver = server(0, cfg);
+        let mut sender = server(1, TransportConfig::default());
+        receiver.set_view_members(BTreeSet::from([id(1)]));
+        receiver.set_active_coin_keys(1);
+        assert_eq!(receiver.effective_charges().drop_threshold, 512);
+        let (_, send_addr) = connect(&mut receiver, &mut sender);
+        let mut next_to_send = 1u64;
+        until(|| {
+            sender.poll().unwrap();
+            while next_to_send <= TOTAL_MSGS {
+                match sender.try_send(send_addr, &vote(1, next_to_send)) {
+                    Ok(()) => next_to_send += 1,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            let _ = receiver.poll().unwrap();
+            receiver.charge_drops() > 0
+        });
+        assert!(
+            receiver.charge_drops() > 0,
+            "640-frame catch-up must exceed the old 512 limit and drop at K = 1"
+        );
+    }
+
+    // 2. With K = 32 (drop_threshold = 512 + 8 * 31 = 760), queuing hits queue_depth = 64 first,
+    //    and draining all 640 frames succeeds with zero charge drops!
     let mut cfg = TransportConfig::default();
     cfg.charges.decay_per_sec = 0;
     let mut receiver = server(0, cfg);
     let mut sender = server(1, TransportConfig::default());
     receiver.set_view_members(BTreeSet::from([id(1)]));
-    // K = 8 active coin keys, S = 3 subsets per key (up to 4 msgs/key/round), R = 5 catch-up rounds
-    // = 5 * 4 * 8 = 160 messages.
-    receiver.set_active_coin_keys(8);
-    assert_eq!(receiver.effective_charges().drop_threshold, 512 + 8 * 7);
+    receiver.set_active_coin_keys(32);
+    assert_eq!(receiver.effective_charges().drop_threshold, 512 + 8 * 31);
 
     let (recv_addr, send_addr) = connect(&mut receiver, &mut sender);
     assert_eq!(sender.config.queue_depth, 64);
 
-    // 1. Queuing the 160-frame burst without draining hits `queue_depth = 64` first (WouldBlock on #65),
-    //    well before the receiver's 568-point budget is reached.
     for idx in 0..64u64 {
         sender.try_send(send_addr, &vote(1, idx + 1)).unwrap();
     }
@@ -2774,13 +2806,11 @@ fn followup_955_2_multi_subset_and_five_round_catchup_hits_queue_depth_64() {
         ErrorKind::WouldBlock
     );
 
-    // 2. Draining all 160 messages across the 5-round, 3-subset-per-key catch-up burst succeeds
-    //    without dropping the honest member (160 <= 568).
     let mut delivered = 0usize;
     let mut next_to_send = 65u64;
     until(|| {
         sender.poll().unwrap();
-        while next_to_send <= 160 {
+        while next_to_send <= TOTAL_MSGS {
             match sender.try_send(send_addr, &vote(1, next_to_send)) {
                 Ok(()) => next_to_send += 1,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -2788,11 +2818,78 @@ fn followup_955_2_multi_subset_and_five_round_catchup_hits_queue_depth_64() {
             }
         }
         delivered += receiver.poll().unwrap().len();
-        delivered == 160
+        delivered == TOTAL_MSGS as usize
     });
     assert_eq!(receiver.charge_drops(), 0);
     assert_eq!(receiver.peer_id(recv_addr), Some(id(1)));
-    assert_eq!(receiver.peers[&recv_addr].charges.score, 160_000);
+    assert_eq!(
+        receiver.peers[&recv_addr].charges.score,
+        u128::from(TOTAL_MSGS) * 1_000
+    );
+}
+
+#[test]
+fn review_964_point2_coin_holder_outside_view_keeps_k_scaled_allowance() {
+    // COB-9 (c)-(d) / COB-20 (3): at K = 300, one honest round costs 600 points (> 512).
+    // A coin dealer/holder outside `view_members` MUST receive the K-scaled allowance (2_904)
+    // and survive 600 points, while an unrelated stranger still drops at 512.
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut receiver = server(0, cfg);
+    let mut holder = server(1, TransportConfig::default());
+    let mut stranger = server(2, TransportConfig::default());
+    // Neither `holder` nor `stranger` is in `view_members`, only `holder` is a coin participant.
+    receiver.set_view_members(BTreeSet::from([id(0)]));
+    receiver.set_coin_participants(BTreeSet::from([id(1)]));
+    receiver.set_active_coin_keys(300);
+    assert_eq!(receiver.effective_charges().drop_threshold, 512 + 8 * 299);
+
+    let (holder_addr, holder_send) = connect(&mut receiver, &mut holder);
+    assert!(!receiver.is_member(id(1)));
+    assert_eq!(
+        receiver.peers[&holder_addr].charges.config().drop_threshold,
+        2_904
+    );
+    let mut delivered = 0usize;
+    let mut next = 1u64;
+    until(|| {
+        holder.poll().unwrap();
+        while next <= 600 {
+            match holder.try_send(holder_send, &vote(1, next)) {
+                Ok(()) => next += 1,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected holder send error: {e}"),
+            }
+        }
+        delivered += receiver.poll().unwrap().len();
+        delivered == 600
+    });
+    assert_eq!(receiver.charge_drops(), 0);
+    assert_eq!(receiver.peer_id(holder_addr), Some(id(1)));
+
+    // Meanwhile, an unrelated stranger stays capped at 512 and drops before 600 points.
+    let (stranger_addr, stranger_send) = connect(&mut receiver, &mut stranger);
+    assert_eq!(
+        receiver.peers[&stranger_addr]
+            .charges
+            .config()
+            .drop_threshold,
+        512
+    );
+    let mut next_s = 1u64;
+    until(|| {
+        stranger.poll().unwrap();
+        while next_s <= 600 {
+            match stranger.try_send(stranger_send, &vote(2, next_s)) {
+                Ok(()) => next_s += 1,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        let _ = receiver.poll().unwrap();
+        receiver.charge_drops() > 0
+    });
+    assert!(receiver.charge_drops() > 0);
 }
 
 #[test]

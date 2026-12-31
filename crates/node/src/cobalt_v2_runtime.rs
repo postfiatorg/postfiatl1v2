@@ -122,6 +122,7 @@ pub fn encode_snapshot(state: StoredState) -> Result<CobaltV2Snapshot, Error> {
         pending: state.pending.into_iter().map(|(k, d)| (k, d.0)).collect(),
         slots_with_valid_value: state.slots_with_valid_value,
         final_block_z: state.final_block_z,
+        final_block_x: state.final_x_ms,
         listed_amendments: state
             .listed_amendments
             .into_iter()
@@ -213,6 +214,7 @@ pub fn decode_snapshot(
             .collect(),
         slots_with_valid_value: snapshot.slots_with_valid_value,
         final_block_z: snapshot.final_block_z,
+        final_x_ms: snapshot.final_block_x,
         listed_amendments: snapshot
             .listed_amendments
             .into_iter()
@@ -570,6 +572,7 @@ impl<'a> CobaltV2Node<'a> {
             engine.active_view_members(),
         )?;
         transport.set_active_coin_keys(engine.slot_state().coin_keys.len());
+        transport.set_coin_participants(engine.active_coin_participants());
         // Only the first snapshot claims a new identity. Configuration,
         // coin loading and binding failures leave the reservation retryable.
         let mut node = Self {
@@ -680,6 +683,8 @@ impl<'a> CobaltV2Node<'a> {
         self.store.commit(&snapshot)?;
         self.transport
             .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
+        self.transport
+            .set_coin_participants(self.engine.active_coin_participants());
         let keys = self.engine.known_keys();
         if self.key_count != keys.len() {
             self.transport
@@ -851,6 +856,13 @@ impl<'a> CobaltV2Node<'a> {
     fn refresh_members(&mut self) {
         let members = self.engine.active_view_members();
         self.peer_marks.latest.retain(|id, _| members.contains(id));
+        // Update active coin keys & participants BEFORE `set_view_members`, so
+        // any peer simultaneously retiring from both sets records its penalty
+        // into `stranger_charges` if evicted.
+        self.transport
+            .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
+        self.transport
+            .set_coin_participants(self.engine.active_coin_participants());
         self.transport.set_view_members(members.clone());
         self.configured_peers.retain(|id, target| {
             if members.contains(id) {
@@ -870,10 +882,18 @@ impl<'a> CobaltV2Node<'a> {
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> io::Result<()> {
-        self.change(|e| {
-            e.mark_block_final(z, listed)?;
-            Ok(Vec::new())
-        })?;
+        self.change(|e| e.mark_block_final(z, listed))?;
+        self.refresh_members();
+        Ok(())
+    }
+
+    pub fn mark_block_final_at(
+        &mut self,
+        x: u64,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> io::Result<()> {
+        self.change(|e| e.mark_block_final_at(x, z, listed))?;
         self.refresh_members();
         Ok(())
     }
@@ -1901,6 +1921,7 @@ mod tests {
             GenesisConfig {
                 start_digest: Digest([7; 48]),
                 first_time: 2 * STEP,
+                find_delay_ms: 0,
                 rule_switch_delay_ms: 0,
                 initial_validators: BTreeMap::from([(
                     id,
@@ -3309,6 +3330,7 @@ mod tests {
         state.pending = BTreeSet::from([(2, Digest([1; 48])), (2, Digest([2; 48]))]);
         state.slots_with_valid_value.insert(3);
         state.final_block_z = Some(3 * STEP);
+        state.final_x_ms = Some(3 * STEP);
         state.listed_amendments.insert(
             1,
             Value {
@@ -4941,11 +4963,16 @@ mod tests {
             assert_eq!(scaled.oversized, 512 + 8 * extra + 1);
         }
 
-        // Verify a stranger (not in the trust view) stays on the unscaled base 512 budget
-        // even at K = 2 (`1 + 2 * 256 = 513 > 512 -> ShouldDrop`), while a view member gets
-        // the K = 2 scaled 520 budget (`513 <= 520 -> Keep`, 3rd BadSignature -> ShouldDrop)!
+        // COB-9 (c)-(d) / COB-20 (3): `remote` is an active coin dealer/holder OUTSIDE
+        // `active_view_members()`, so it MUST still receive the K = 2 scaled 520 budget
+        // (`1 + 2 * 256 = 513 <= 520 -> Keep`, 3rd BadSignature -> ShouldDrop), while
+        // an unrelated stranger (neither in view nor a coin dealer/holder) stays at 512!
         assert_eq!(node.peers().count(), 1);
         assert!(!node.transport.is_member(id(&remote).0));
+        assert!(node
+            .engine
+            .active_coin_participants()
+            .contains(&id(&remote)));
         let live_frame = encoded(
             &remote,
             99,
@@ -4965,6 +4992,10 @@ mod tests {
                 );
                 assert_eq!(
                     node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
                     ChargeResult::ShouldDrop
                 );
                 true
@@ -4973,6 +5004,43 @@ mod tests {
             }
         });
         drop(client);
+
+        // An unrelated stranger (neither view member nor coin participant) stays on the
+        // unscaled base 512 budget (`1 + 2 * 256 = 513 > 512 -> ShouldDrop`).
+        let stranger = signer(4);
+        assert!(!node.transport.is_member(id(&stranger).0));
+        assert!(!node
+            .engine
+            .active_coin_participants()
+            .contains(&id(&stranger)));
+        let (mut s_client, s_req) = peer(&mut node, &stranger);
+        let stranger_frame = encoded(
+            &stranger,
+            99,
+            MessageBody::Accept {
+                amendment_digest: Digest([0xcc; 48]),
+                time: STEP,
+            },
+        );
+        s_client.try_send(s_req.addr, &stranger_frame).unwrap();
+        drive_until(|| {
+            s_client.poll().unwrap();
+            let mut got = node.transport.poll().unwrap();
+            if let Some(f) = got.pop() {
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::ShouldDrop
+                );
+                true
+            } else {
+                false
+            }
+        });
+        drop(s_client);
 
         // Now connect a view member at K = 2 and confirm it gets the scaled 520 budget.
         let member = signer(3);

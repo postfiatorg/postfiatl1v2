@@ -70,6 +70,7 @@ fn genesis(specs: &[CoinKeySpec]) -> GenesisConfig {
     GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
+        find_delay_ms: 0,
         rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {

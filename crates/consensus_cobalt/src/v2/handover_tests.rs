@@ -3001,6 +3001,7 @@ fn cob14_and_cob20_check_bounds_3674755_bytes_and_live_vs_restart_window_consist
     let g = GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
+        find_delay_ms: 0,
         rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {
@@ -3220,6 +3221,7 @@ fn cob14_and_cob20_check_bounds_3674755_bytes_and_live_vs_restart_window_consist
     let solo_genesis = GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
+        find_delay_ms: 0,
         rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {
@@ -4693,6 +4695,7 @@ fn evaluate_window_checks_injected_failure_rolls_back_all_stage_writes() {
     let g = GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
+        find_delay_ms: 0,
         rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {

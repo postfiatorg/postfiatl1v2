@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use postfiat_types::pq_proof_quota::{
-    validate_pq_quota_pair, validate_proof_count_step, PqBlockQuota, PqQuotaError,
-    GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1, GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
+    validate_pq_quota_pair, PqBlockQuota, PqQuotaError, GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
+    GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
 };
 
 use super::slots::{
-    extend_prefix, GenesisConfig, RuleCatalog, SlotsEngine, CHECK_INTERVAL_MS as STEP,
+    extend_prefix, pq_proof_step_applicable, GenesisConfig, RuleCatalog, SlotsEngine,
+    CHECK_INTERVAL_MS as STEP,
 };
 use super::wire::{
     amendment_list_digest, Amendment, AmendmentBody, CheckCoinKey, CobaltBlockFields, CoinKey,
@@ -77,6 +78,7 @@ impl StartBlock {
         GenesisConfig {
             start_digest: self.id,
             first_time: self.first_check_t_ms(),
+            find_delay_ms: self.content.w_ms,
             rule_switch_delay_ms: self.content.d_ms,
             initial_validators: self
                 .content
@@ -281,6 +283,18 @@ pub struct BlockReplayState {
     // overwritten values, so only unsupported slots need to be visited.
     activated_rules: BTreeMap<String, Vec<u64>>,
     activated_settings: BTreeMap<String, BTreeMap<u64, Vec<u64>>>,
+    // Initial launch/carryover PQ quota and per-block batches of due PQ
+    // setting changes, so COB-18 remembers unapplicable PQ steps/pairs across
+    // subsequent blocks and full replays.
+    initial_pq_quota: (Option<u64>, Option<u64>),
+    activated_pq_batches: Vec<Vec<PqDueChange>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PqDueChange {
+    slot: u64,
+    is_proofs: bool,
+    value: u64,
 }
 
 struct CheckedList<'a> {
@@ -347,6 +361,57 @@ fn pq_quota_known(capabilities: &ProgramCapabilities) -> bool {
             .contains_key(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1)
 }
 
+/// Single source of truth for evaluating one block's simultaneous due PQ quota
+/// setting changes (COB-17 (4), COB-18, B.3.4). Used identically for candidate
+/// block voting (`may_vote`) and replayed effective history
+/// (`unknown_effective_changes`).
+///
+/// - Same-value no-op amendments (`4 -> 4`) are valid (`pq_proof_step_applicable`).
+/// - Upward proof-count steps are checked against both the preceding due value
+///   and the pre-block in-force value (blocking `4 -> 8 -> 16` in one block).
+/// - All due PQ changes in the block apply together before checking the pair
+///   coupling `U_cap >= 255 * P` (allowing `[P -> 8, U -> 2040]` in one block
+///   from `(4, 1024)`).
+fn eval_pq_block_transition(
+    cur_p: &mut Option<u64>,
+    cur_u: &mut Option<u64>,
+    pq_proofs_known: bool,
+    pq_known: bool,
+    batch: &[PqDueChange],
+) -> Vec<u64> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let in_force_p = *cur_p;
+    let mut bad_slots = Vec::new();
+    for change in batch {
+        if change.is_proofs {
+            if pq_proofs_known {
+                let step_ok = cur_p.is_some_and(|p| pq_proof_step_applicable(p, change.value))
+                    && in_force_p.is_some_and(|p0| pq_proof_step_applicable(p0, change.value));
+                if !step_ok {
+                    bad_slots.push(change.slot);
+                }
+            }
+            *cur_p = Some(change.value);
+        } else {
+            *cur_u = Some(change.value);
+        }
+    }
+    if pq_known {
+        let pair_ok = matches!(
+            (*cur_p, *cur_u),
+            (Some(p), Some(u)) if validate_pq_quota_pair(p, u).is_ok()
+        );
+        if !pair_ok {
+            if let Some(last) = batch.last() {
+                bad_slots.push(last.slot);
+            }
+        }
+    }
+    bad_slots
+}
+
 fn unknown_due_changes<'a>(
     capabilities: &ProgramCapabilities,
     state: &BlockReplayState,
@@ -356,21 +421,23 @@ fn unknown_due_changes<'a>(
         .settings
         .contains_key(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1);
     let pq_known = pq_quota_known(capabilities);
-    let in_force_p = state
+    let mut cur_p = state
         .settings
         .get(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1)
         .copied();
-    let mut cur_p = in_force_p;
     let mut cur_u = state
         .settings
         .get(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1)
         .copied();
     let mut reports: BTreeMap<u64, UnknownAmendmentReport> = BTreeMap::new();
+    let mut by_slot: BTreeMap<u64, &'a ListedAmendment> = BTreeMap::new();
+    let mut pq_batch: Vec<PqDueChange> = Vec::new();
 
     for (e, status) in classified {
         if status != Status::Due {
             continue;
         }
+        by_slot.insert(e.amendment.slot, e);
         if !capabilities.is_known_for_activation(&e.amendment) {
             reports.insert(
                 e.amendment.slot,
@@ -380,54 +447,34 @@ fn unknown_due_changes<'a>(
                     change: e.amendment.body.clone(),
                 },
             );
-            continue;
         }
         if let AmendmentBody::Setting { name, value } = &e.amendment.body {
-            if pq_proofs_known && name == GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1 {
-                // B.3.4: check proof-count step against both the immediately
-                // preceding value and the value currently in force before this
-                // block, so `4 -> 8 -> 16` cannot land in a single block.
-                let step_ok = cur_p.is_some_and(|p| validate_proof_count_step(p, *value).is_ok())
-                    && in_force_p.is_some_and(|p0| {
-                        *value <= p0 || validate_proof_count_step(p0, *value).is_ok()
-                    });
-                cur_p = Some(*value);
-                // COB-11 / B.3.4 coupling: check the pair after each due PQ
-                // setting so an intermediate violation (e.g. `[P->8, U->2040]`
-                // from `(4, 1024)`) abstains rather than voting on a sequence
-                // where `SlotState::apply` marks `rules_known = false`.
-                let pair_ok = !pq_known
-                    || matches!(
-                        (cur_p, cur_u),
-                        (Some(p), Some(u)) if validate_pq_quota_pair(p, u).is_ok()
-                    );
-                if !step_ok || !pair_ok {
-                    reports.insert(
-                        e.amendment.slot,
-                        UnknownAmendmentReport {
-                            slot: e.amendment.slot,
-                            time_ms: e.time_ms,
-                            change: e.amendment.body.clone(),
-                        },
-                    );
-                }
-            } else if pq_known && name == GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1 {
-                cur_u = Some(*value);
-                let pair_ok = matches!(
-                    (cur_p, cur_u),
-                    (Some(p), Some(u)) if validate_pq_quota_pair(p, u).is_ok()
-                );
-                if !pair_ok {
-                    reports.insert(
-                        e.amendment.slot,
-                        UnknownAmendmentReport {
-                            slot: e.amendment.slot,
-                            time_ms: e.time_ms,
-                            change: e.amendment.body.clone(),
-                        },
-                    );
-                }
+            if name == GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1 {
+                pq_batch.push(PqDueChange {
+                    slot: e.amendment.slot,
+                    is_proofs: true,
+                    value: *value,
+                });
+            } else if name == GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1 {
+                pq_batch.push(PqDueChange {
+                    slot: e.amendment.slot,
+                    is_proofs: false,
+                    value: *value,
+                });
             }
+        }
+    }
+    for slot in
+        eval_pq_block_transition(&mut cur_p, &mut cur_u, pq_proofs_known, pq_known, &pq_batch)
+    {
+        if let Some(e) = by_slot.get(&slot) {
+            reports
+                .entry(slot)
+                .or_insert_with(|| UnknownAmendmentReport {
+                    slot: e.amendment.slot,
+                    time_ms: e.time_ms,
+                    change: e.amendment.body.clone(),
+                });
         }
     }
     reports.into_values().collect()
@@ -445,9 +492,18 @@ impl BlockReplayState {
             .content
             .check_layout()
             .map_err(BlockApplyError::InvalidEncoding)?;
-        let (fastpay_settings, settings) = initial_settings
-            .into_iter()
-            .partition(|(name, _)| is_fastpay_setting(name));
+        let (fastpay_settings, settings): (BTreeMap<String, u64>, BTreeMap<String, u64>) =
+            initial_settings
+                .into_iter()
+                .partition(|(name, _)| is_fastpay_setting(name));
+        let initial_pq_quota = (
+            settings
+                .get(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1)
+                .copied(),
+            settings
+                .get(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1)
+                .copied(),
+        );
         Ok(Self {
             last_height: 0,
             last_x_ms: start.x_ms,
@@ -473,6 +529,8 @@ impl BlockReplayState {
             prefixes: Vec::new(),
             activated_rules: BTreeMap::new(),
             activated_settings: BTreeMap::new(),
+            initial_pq_quota,
+            activated_pq_batches: Vec::new(),
         })
     }
 
@@ -532,23 +590,20 @@ impl BlockReplayState {
                 _ => slots.extend(values.values().flatten()),
             }
         }
-        if pq_quota_known(capabilities) && self.pq_block_quota().is_err() {
-            let latest_pq_slot = [
-                GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
-                GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
-            ]
-            .into_iter()
-            .filter_map(|name| {
-                self.activated_settings
-                    .get(name)?
-                    .values()
-                    .flatten()
-                    .copied()
-                    .max()
-            })
-            .max();
-            if let Some(slot) = latest_pq_slot {
-                slots.push(slot);
+        let pq_proofs_known = capabilities
+            .settings
+            .contains_key(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1);
+        let pq_known = pq_quota_known(capabilities);
+        if pq_proofs_known || pq_known {
+            let (mut cur_p, mut cur_u) = self.initial_pq_quota;
+            for batch in &self.activated_pq_batches {
+                slots.extend(eval_pq_block_transition(
+                    &mut cur_p,
+                    &mut cur_u,
+                    pq_proofs_known,
+                    pq_known,
+                    batch,
+                ));
             }
         }
         slots.sort_unstable();
@@ -678,6 +733,7 @@ impl BlockReplayState {
             self.coin_keys.remove(key);
         }
         let mut effects = AppliedBlockEffects::default();
+        let mut pq_batch = Vec::new();
         let waiting = std::mem::take(&mut self.waiting);
         let pool = waiting.iter().chain(&block.fields.listed);
         for (entry, status) in classify(&self.start.content, block.x_ms, pool) {
@@ -729,6 +785,19 @@ impl BlockReplayState {
                         .entry(*value)
                         .or_default()
                         .push(entry.amendment.slot);
+                    if name == GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1 {
+                        pq_batch.push(PqDueChange {
+                            slot: entry.amendment.slot,
+                            is_proofs: true,
+                            value: *value,
+                        });
+                    } else if name == GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1 {
+                        pq_batch.push(PqDueChange {
+                            slot: entry.amendment.slot,
+                            is_proofs: false,
+                            value: *value,
+                        });
+                    }
                     if is_fastpay_setting(name) {
                         self.fastpay_settings.insert(name.clone(), *value);
                         effects.fastpay_settings_at_end.push(entry.clone());
@@ -739,6 +808,9 @@ impl BlockReplayState {
                 }
                 AmendmentBody::RemoveCoinKey { .. } => unreachable!("coin keys are never due"),
             }
+        }
+        if !pq_batch.is_empty() {
+            self.activated_pq_batches.push(pq_batch);
         }
         let mut prefix = self.prefixes.last().copied().unwrap_or(self.start.id);
         assert_eq!(checked.values.len(), block.fields.listed.len());

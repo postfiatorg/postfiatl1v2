@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 const SNAPSHOT: &str = "cobalt-v2.snapshot";
 const TEMP: &str = "cobalt-v2.snapshot.tmp";
 const LOCK: &str = "cobalt-v2.lock";
-const MAGIC: &[u8] = b"PFT-Cobalt-v2\x04";
+const MAGIC_V4: &[u8] = b"PFT-Cobalt-v2\x04";
+const MAGIC: &[u8] = b"PFT-Cobalt-v2\x05";
 const CHECKSUM: usize = 32;
 
 /// Storage representation of an Appendix A value.
@@ -37,6 +38,7 @@ pub struct CobaltV2Snapshot {
     pub pending: Vec<(u64, [u8; 48])>,
     pub slots_with_valid_value: BTreeSet<u64>,
     pub final_block_z: Option<u64>,
+    pub final_block_x: Option<u64>,
     pub listed_amendments: BTreeMap<u64, ([u8; 48], u64)>,
     pub pruned_slots: BTreeMap<u64, (Value, u32)>,
     pub pruned_checks_through: Option<u64>,
@@ -148,7 +150,11 @@ impl CobaltV2Snapshot {
         for slot in &self.slots_with_valid_value {
             out.extend_from_slice(&slot.to_be_bytes());
         }
+        if self.final_block_z.is_none() && self.final_block_x.is_some() {
+            return Err(invalid_snapshot());
+        }
         put_opt_u64(out, self.final_block_z);
+        put_opt_u64(out, self.final_block_x);
         put_u32(out, self.listed_amendments.len())?;
         for (slot, (digest, time)) in &self.listed_amendments {
             out.extend_from_slice(&slot.to_be_bytes());
@@ -173,7 +179,12 @@ impl CobaltV2Snapshot {
         Ok(())
     }
 
-    fn decode_binary(mut input: &[u8]) -> io::Result<Self> {
+    #[cfg(test)]
+    fn decode_binary(input: &[u8]) -> io::Result<Self> {
+        Self::decode_binary_versioned(input, true)
+    }
+
+    fn decode_binary_versioned(mut input: &[u8], has_final_x: bool) -> io::Result<Self> {
         let frames = read_blobs(&mut input)?;
         let coin_slots = read_u32(&mut input)?;
         if coin_slots > input.len() / 12 {
@@ -220,6 +231,14 @@ impl CobaltV2Snapshot {
             slots_with_valid_value.insert(slot);
         }
         let final_block_z = read_opt_u64(&mut input)?;
+        let final_block_x = if has_final_x {
+            read_opt_u64(&mut input)?
+        } else {
+            None
+        };
+        if final_block_z.is_none() && final_block_x.is_some() {
+            return Err(invalid_snapshot());
+        }
         let mut listed_amendments = BTreeMap::new();
         for _ in 0..read_u32(&mut input)? {
             let slot = read_u64(&mut input)?;
@@ -272,6 +291,7 @@ impl CobaltV2Snapshot {
             pending,
             slots_with_valid_value,
             final_block_z,
+            final_block_x,
             listed_amendments,
             pruned_slots,
             pruned_checks_through,
@@ -380,8 +400,13 @@ impl CobaltV2DiskStore {
         if Sha3_256::digest(data)[..] != *checksum {
             return Err(invalid_snapshot());
         }
-        CobaltV2Snapshot::decode_binary(data.strip_prefix(MAGIC).ok_or_else(invalid_snapshot)?)
-            .map(Some)
+        if let Some(body) = data.strip_prefix(MAGIC) {
+            CobaltV2Snapshot::decode_binary_versioned(body, true).map(Some)
+        } else if let Some(body) = data.strip_prefix(MAGIC_V4) {
+            CobaltV2Snapshot::decode_binary_versioned(body, false).map(Some)
+        } else {
+            Err(invalid_snapshot())
+        }
     }
 
     /// Replace every field in one transaction. This is also the compaction
@@ -537,6 +562,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v4_snapshot_loads_with_none_final_x_and_upgrades_to_v5() {
+        let dir = Directory::new();
+        let mut expected = CobaltV2Snapshot {
+            frames: vec![vec![1, 2, 3]],
+            used_through: 2,
+            final_block_z: Some(30_000),
+            listed_amendments: BTreeMap::from([(1, ([0xaa; 48], 15_000))]),
+            ..Default::default()
+        };
+        // Construct an exact legacy v4 binary body (no final_block_x field).
+        let mut v5_body = Vec::new();
+        expected.encode_binary(&mut v5_body).unwrap();
+        // Strip the single `0x00` byte for `final_block_x: None` immediately after `final_block_z`.
+        let z_tag = [1, 0, 0, 0, 0, 0, 0, 0x75, 0x30];
+        let z_pos = v5_body
+            .windows(z_tag.len())
+            .position(|w| w == z_tag)
+            .expect("z tag");
+        let x_pos = z_pos + z_tag.len();
+        assert_eq!(v5_body[x_pos], 0);
+        let mut v4_bytes = MAGIC_V4.to_vec();
+        v4_bytes.extend_from_slice(&v5_body[..x_pos]);
+        v4_bytes.extend_from_slice(&v5_body[x_pos + 1..]);
+        let checksum = Sha3_256::digest(&v4_bytes);
+        v4_bytes.extend_from_slice(&checksum);
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.0.join(SNAPSHOT), &v4_bytes).unwrap();
+
+        let mut store = CobaltV2DiskStore::open_existing(&dir.0).unwrap();
+        let loaded = store.load_existing().unwrap().unwrap();
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded.final_block_x, None);
+
+        // Committing upgrades on disk to v5 with final_block_x preserved.
+        expected.final_block_x = Some(150_000);
+        store.commit(&expected).unwrap();
+        assert!(fs::read(dir.0.join(SNAPSHOT)).unwrap().starts_with(MAGIC));
+        assert_eq!(store.load_existing().unwrap().as_ref(), Some(&expected));
+    }
+
+    #[test]
     fn committed_damage_is_an_error_even_with_a_good_temp() {
         let dir = Directory::new();
         dir.open().commit(&CobaltV2Snapshot::default()).unwrap();
@@ -602,6 +668,7 @@ mod tests {
         expected.extend([0, 0, 0, 0, 0, 0, 0, 1]);
         expected.extend([0, 0, 0, 0, 0, 0, 1, 2]);
         expected.extend([1, 0, 0, 0, 0, 0, 0, 0x75, 0x30]);
+        expected.push(0); // final_block_x: None
         expected.extend([0, 0, 0, 2]);
         let listed = expected.len();
         expected.extend([0, 0, 0, 0, 0, 0, 0, 1]);
