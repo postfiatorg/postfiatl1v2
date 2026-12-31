@@ -221,6 +221,27 @@ impl PeerChargeTracker {
         self.config = config;
     }
 
+    /// Transfer a remembered IP penalty across peers with different point
+    /// allowances (e.g. a non-view coin participant at a K-scaled threshold vs
+    /// an unrelated stranger at base 512 on the same IP). Preserves fractional
+    /// budget usage symmetrically in both directions (`div_ceil`) so neither a
+    /// banned stranger nor an abusive coin holder can launder penalty debt
+    /// across an allowance mismatch, while leaving same-threshold transfers
+    /// untouched.
+    fn rescale_for_config(&mut self, config: PeerChargeConfig, now_ms: u64) {
+        self.decay_to(now_ms);
+        let old_t = u128::from(self.config.drop_threshold);
+        let new_t = u128::from(config.drop_threshold);
+        if self.score > 0 && old_t > 0 && new_t > 0 && new_t != old_t {
+            let q = self.score / old_t;
+            let r = self.score % old_t;
+            self.score = q
+                .saturating_mul(new_t)
+                .saturating_add(r.saturating_mul(new_t).div_ceil(old_t));
+        }
+        self.config = config;
+    }
+
     pub fn charge(&mut self, event: PeerCharge, now_ms: u64) -> ChargeResult {
         self.decay_to(now_ms);
         let cfg = self.config;
@@ -332,7 +353,8 @@ struct Queued {
 type StrangerCharges = BTreeMap<IpAddr, (PeerChargeTracker, Instant)>;
 
 // Keep the IP's current score across disconnects, including when multiple
-// stranger IDs from the same IP are connected at the same time.
+// non-view IDs (strangers or non-view coin participants) share an IP. Preserve
+// each connection's active allowance config when carrying prior penalty debt.
 fn meter_stranger(
     memory: &mut StrangerCharges,
     ip: IpAddr,
@@ -345,8 +367,10 @@ fn meter_stranger(
         if now.duration_since(*seen) < STRANGER_MEMORY {
             previous.charge(PeerCharge::Requested, ms);
             charges.charge(PeerCharge::Requested, ms);
-            if previous.score > charges.score {
-                *charges = *previous;
+            let mut carried = *previous;
+            carried.rescale_for_config(charges.config, ms);
+            if carried.score > charges.score {
+                charges.score = carried.score;
             }
         }
     } else if memory.len() >= MAX_STRANGER_IPS {
@@ -577,14 +601,12 @@ impl<'a> CobaltV2Transport<'a> {
                 return true;
             }
             if remaining == 0 {
-                if !scaled {
-                    p.meter(
-                        PeerCharge::Requested,
-                        now,
-                        self.start,
-                        Some((&mut self.stranger_charges, addr.ip().to_canonical())),
-                    );
-                }
+                p.meter(
+                    PeerCharge::Requested,
+                    now,
+                    self.start,
+                    Some((&mut self.stranger_charges, addr.ip().to_canonical())),
+                );
                 return false;
             }
             remaining -= 1;
@@ -809,7 +831,7 @@ impl<'a> CobaltV2Transport<'a> {
 
     fn remove_peer(&mut self, addr: SocketAddr, now: Instant) {
         if let Some(mut peer) = self.peers.remove(&addr) {
-            if !self.gets_scaled_charges(&peer.id) {
+            if !self.view_members.contains(&peer.id) {
                 peer.meter(
                     PeerCharge::Requested,
                     now,
@@ -914,14 +936,14 @@ impl<'a> CobaltV2Transport<'a> {
                 self.base_charges
             };
             let mut charges = PeerChargeTracker::new(target_cfg);
-            if !scaled {
+            if !member {
                 if let Some(&(previous, seen)) =
                     self.stranger_charges.get(&addr.ip().to_canonical())
                 {
                     if now.duration_since(seen) < STRANGER_MEMORY {
                         charges = previous;
                         let ms = now.duration_since(self.start).as_millis() as u64;
-                        charges.update_config(target_cfg, ms);
+                        charges.rescale_for_config(target_cfg, ms);
                         if charges.charge(PeerCharge::Requested, ms) == ChargeResult::ShouldDrop {
                             self.charge_drops += 1;
                             continue;
@@ -1044,7 +1066,6 @@ impl<'a> CobaltV2Transport<'a> {
         if let Some(a) = answer {
             let cost = PeerCharge::AnswerBytes(size);
             let member = self.view_members.contains(&peer.id);
-            let scaled = member || self.coin_participants.contains(&peer.id);
             if member && requests::is_portion_resume(&a.frame, &self.local.chain) {
                 // Pace members' catch-up separately from invalid traffic.
                 // Each queued answer waits for its excess points to decay.
@@ -1059,7 +1080,7 @@ impl<'a> CobaltV2Transport<'a> {
                 cost,
                 now,
                 self.start,
-                (!scaled).then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
+                (!member).then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
             ) == ChargeResult::ShouldDrop
             {
                 self.peers.remove(&addr);
@@ -1113,8 +1134,7 @@ impl<'a> CobaltV2Transport<'a> {
             PeerCharge::Duplicate if !received.repeated_live => PeerCharge::Requested,
             other => other,
         };
-        let stranger =
-            !self.view_members.contains(&peer.id) && !self.coin_participants.contains(&peer.id);
+        let stranger = !self.view_members.contains(&peer.id);
         let result = peer.meter(
             event,
             Instant::now(),
@@ -1280,12 +1300,11 @@ impl<'a> CobaltV2Transport<'a> {
                         } else {
                             PeerCharge::Valid
                         };
-                        let scaled = member || self.coin_participants.contains(&p.id);
                         if p.meter(
                             charge,
                             now,
                             self.start,
-                            (!scaled)
+                            (!member)
                                 .then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
                         ) == ChargeResult::ShouldDrop
                         {

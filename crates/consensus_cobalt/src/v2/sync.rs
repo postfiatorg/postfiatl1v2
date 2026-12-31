@@ -331,13 +331,18 @@ impl SlotsEngine<'_> {
     }
 
     /// COB-9 (c)-(d) / COB-20 (3): dealers and named holders of every active
-    /// coin key (and any key whose removal is not yet listed in a final block
-    /// and pruned). They receive K-scaled connection point allowances even
-    /// outside the trust view.
+    /// coin key (and any key whose removal is not yet listed in a final block).
+    /// They receive K-scaled connection point allowances even outside the trust
+    /// view, and lose the larger allowance as soon as a final block lists the
+    /// removal (without waiting for slot pruning).
     pub fn active_coin_participants(&self) -> Validators {
         let mut active_keys = self.slot_state().coin_keys.clone();
-        for (&slot, &val) in &self.state.ratified {
-            if !self.state.listed_amendments.contains_key(&slot) || !self.is_pruned(slot) {
+        for (&slot, &val) in self
+            .state
+            .ratified
+            .range(..=self.slot_state().applied_through)
+        {
+            if self.state.listed_amendments.get(&slot) != Some(&val) {
                 if let Some(a) = self.amendment(val.amendment_digest) {
                     if let super::AmendmentBody::RemoveCoinKey { dealer, key } = &a.body {
                         active_keys.insert((*dealer, key.clone()));

@@ -5410,6 +5410,16 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
         },
     ));
 
+    let finalize_through = |net: &mut Network, through: u64| {
+        let listed: Vec<_> = (1..=through)
+            .map(|k| (k, net.nodes[0].ratified()[&k]))
+            .collect();
+        let final_z = listed.last().unwrap().1.time;
+        for n in &mut net.nodes {
+            n.mark_block_final(final_z, listed.iter().copied()).unwrap();
+        }
+    };
+
     // Slot 1: raise U_cap to 2_039 (still 1 unit short of 255 * 8 = 2_040).
     ratify(
         &mut net,
@@ -5430,6 +5440,17 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             value: 8,
         },
     );
+    // B.3.4: a second open U_cap change is refused while slot 1 is still open.
+    let second_open_u = change(
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_040,
+        },
+    );
+    assert!(!net.nodes[1].eligible(&second_open_u));
+    finalize_through(&mut net, slot - 1);
 
     // Slot 2: raise U_cap to 2_040; step rule still refuses 4 -> 5/6/7/9/16, permits 4 -> 8.
     ratify(
@@ -5454,7 +5475,8 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
         );
     }
 
-    // Slot 3: raise P: 4 -> 8.
+    // Slot 3: raise P: 4 -> 8 while U_cap = 2_040 is still open (one open change of each
+    // setting is allowed simultaneously and checked on the combined pair (8, 2_040)).
     ratify(
         &mut net,
         &mut slot,
@@ -5465,7 +5487,7 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             value: 8,
         },
     );
-    // At (8, 2_040): lowering U_cap to 2_039 fails coupling; raising P to 16 fails coupling.
+    // At (8, 2_040) with both open: another U_cap or P change is refused.
     assert_refused(
         &mut net,
         slot,
@@ -5484,6 +5506,9 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             value: 16,
         },
     );
+    // Finalize slot 2 (U_cap = 2_040) while leaving slot 3 (P = 8) still open, then raise U_cap
+    // to 4_080 in Slot 4: P = 16 stays refused until P = 8 is in force via mark_block_final!
+    finalize_through(&mut net, 2);
 
     // Slot 4: raise U_cap to 4_080; step rule refuses 8 -> 9/12/15, and ALSO refuses
     // 8 -> 16 until P = 8 is actually in force via mark_block_final!
@@ -5518,15 +5543,9 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
     );
     assert!(!net.nodes[1].eligible(&premature_16));
 
-    // Finalize slots 1..=4 on chain so P = 8 is now in force; then Slot 5: raise P: 8 -> 16.
-    let listed_through_4: Vec<_> = (1..=4u64)
-        .map(|k| (k, net.nodes[0].ratified()[&k]))
-        .collect();
-    let final_z = listed_through_4.last().unwrap().1.time;
-    for n in &mut net.nodes {
-        n.mark_block_final(final_z, listed_through_4.iter().copied())
-            .unwrap();
-    }
+    // Finalize slots 1..=4 on chain so P = 8 and U_cap = 4_080 are now in force; then Slot 5:
+    // raise P: 8 -> 16.
+    finalize_through(&mut net, 4);
     ratify(
         &mut net,
         &mut slot,
@@ -5546,6 +5565,7 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             value: 4_079,
         },
     );
+    finalize_through(&mut net, slot - 1);
 
     // Slot 6: decrease P: 16 -> 5 (decreases within bounds allowed).
     ratify(
@@ -5558,6 +5578,7 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             value: 5,
         },
     );
+    finalize_through(&mut net, slot - 1);
     // At P = 5: increasing 5 -> 8 is refused (must drop to 4 before stepping 4 -> 8).
     assert_refused(
         &mut net,
@@ -5580,6 +5601,7 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             value: 1,
         },
     );
+    finalize_through(&mut net, slot - 1);
     for allowed_p in [2, 3, 4] {
         assert!(net.nodes[0].slot_state().is_eligible(
             &built_in,
@@ -6125,5 +6147,429 @@ fn review_964_point4a_same_value_pq_proofs_does_not_mark_rules_unknown() {
     assert!(
         local.slot_state().rules_known,
         "same-value 4 -> 4 amendment changes nothing and must keep rules_known = true"
+    );
+}
+
+#[test]
+fn review_964_r2_point1_single_open_change_per_pq_setting_and_restart_parity() {
+    let ratify_slot = |eng: &mut SlotsEngine<'_>, a: &Amendment, t: u64| -> Value {
+        let v = val(a, t);
+        let _ = eng.receive(&frame(1, a.slot, Init(a.clone()))).unwrap();
+        for body in [
+            ValueFinish { round: 1, value: v },
+            BinaryMessage::Finish { bit: true }.into_body(1),
+            finish(false),
+            accept(v),
+        ] {
+            for i in 1..=4 {
+                let _ = eng.receive(&frame(i, a.slot, body.clone())).unwrap();
+            }
+        }
+        v
+    };
+
+    // Subcase A: From (8, 4_080), ratify Slot 1 = P -> 4 (open, NOT yet final).
+    // A second open change of P (8, 16, or 2) MUST be refused, while one open change
+    // of U_cap (1_024) IS allowed simultaneously (combined pair (4, 1_024)).
+    let cat_a = RuleCatalog::built_in_with_pq_quota(8, 4_080).unwrap();
+    let gen_a = GenesisConfig {
+        catalog: cat_a.clone(),
+        ..genesis()
+    };
+    let mut eng_a = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        gen_a.clone(),
+        &|_| true,
+    )
+    .unwrap();
+    let p4 = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
+        },
+    };
+    let v1 = ratify_slot(&mut eng_a, &p4, STEP);
+    let d1 = p4.digest().unwrap();
+    for second_p in [2u64, 8, 16] {
+        let a2 = Amendment {
+            chain: chain(),
+            slot: 2,
+            previous: d1,
+            body: AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: second_p,
+            },
+        };
+        assert!(
+            !eng_a.eligible(&a2),
+            "second open P={second_p} change must be refused while Slot 1 (P=4) is open"
+        );
+    }
+    let u1024 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: d1,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 1_024,
+        },
+    };
+    assert!(
+        eng_a.eligible(&u1024),
+        "one open U_cap change must be allowed alongside open P=4 (combined pair (4, 1024))"
+    );
+
+    // Queue operator_yes for Slot 2 = P -> 8 and receive INIT while Slot 1 (P=4) is open:
+    // no ECHO yet; once Block 1 puts P=4 in force, mark_block_final emits ECHO and matches restart.
+    let p8 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: d1,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    };
+    assert!(eng_a.operator_yes(p8.clone()).unwrap().is_empty());
+    assert!(eng_a
+        .receive(&frame(1, 2, Init(p8.clone())))
+        .unwrap()
+        .is_empty());
+    assert!(!eng_a.supports(&p8));
+    let (rec_before, sends_before) = SlotsEngine::from_stored_state_at(
+        gen_a.clone(),
+        &six().keys[0],
+        &six().public,
+        &eng_a.stored_state(),
+        &|_| true,
+        STEP,
+    )
+    .unwrap();
+    assert!(sends_before.is_empty());
+    assert_eq!(eng_a.stored_state(), rec_before.stored_state());
+
+    let sends_after = eng_a.mark_block_final(STEP, [(1, v1)]).unwrap();
+    assert!(
+        !sends_after.is_empty(),
+        "putting Slot 1 (P=4) in force must activate queued Slot 2 (P=8) and emit ECHO"
+    );
+    assert!(eng_a.supports(&p8));
+    // Meanwhile 4 -> 16 stays ineligible after P=4 takes effect (step measured from in-force 4).
+    let p16 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: d1,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    };
+    assert!(!eng_a.eligible(&p16));
+    let (rec_after, rec_sends) = SlotsEngine::from_stored_state_at(
+        gen_a,
+        &six().keys[0],
+        &six().public,
+        &eng_a.stored_state(),
+        &|_| true,
+        STEP,
+    )
+    .unwrap();
+    assert!(rec_sends.is_empty());
+    assert_eq!(eng_a.stored_state(), rec_after.stored_state());
+    eng_a.prune_finalized().unwrap();
+
+    // Subcase B: Single open change for `pq_max_verify_units_per_block_v1` (with in_force P
+    // unchanged!): from (4, 1_024), ratify Slot 1 = U -> 2_040 (open).
+    // Slot 2 = U -> 4_080 is refused until Block 1 puts Slot 1 in force; Slot 2 = P -> 8 IS allowed.
+    let cat_b = RuleCatalog::built_in();
+    let gen_b = GenesisConfig {
+        catalog: cat_b,
+        ..genesis()
+    };
+    let mut eng_b = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        gen_b.clone(),
+        &|_| true,
+    )
+    .unwrap();
+    let u2040 = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_040,
+        },
+    };
+    let vb1 = ratify_slot(&mut eng_b, &u2040, STEP);
+    let db1 = u2040.digest().unwrap();
+    let u4080 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: db1,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 4_080,
+        },
+    };
+    let p8_pair = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: db1,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    };
+    assert!(
+        eng_b.eligible(&p8_pair),
+        "P -> 8 must be allowed alongside open U -> 2_040 (combined pair (8, 2_040))"
+    );
+    assert!(
+        !eng_b.eligible(&u4080),
+        "second open U_cap change must be refused while Slot 1 (U=2_040) is open"
+    );
+    assert!(eng_b.operator_yes(u4080.clone()).unwrap().is_empty());
+    assert!(eng_b
+        .receive(&frame(1, 2, Init(u4080.clone())))
+        .unwrap()
+        .is_empty());
+    assert!(!eng_b.supports(&u4080));
+    let u_sends = eng_b.mark_block_final(STEP, [(1, vb1)]).unwrap();
+    assert!(
+        !u_sends.is_empty(),
+        "putting Slot 1 (U=2_040) in force must activate queued Slot 2 (U=4_080) even when in_force P is unchanged"
+    );
+    assert!(eng_b.supports(&u4080));
+    let (rec_b, rec_b_sends) = SlotsEngine::from_stored_state_at(
+        gen_b,
+        &six().keys[0],
+        &six().public,
+        &eng_b.stored_state(),
+        &|_| true,
+        STEP,
+    )
+    .unwrap();
+    assert!(rec_b_sends.is_empty());
+    assert_eq!(eng_b.stored_state(), rec_b.stored_state());
+    eng_b.prune_finalized().unwrap();
+
+    // Subcase C: A support that was given while allowed and becomes disallowed when `in_force`
+    // changes MUST NOT emit a new ECHO for another proposer's INIT, and running vs restart
+    // state MUST agree identically.
+    let cat_c = RuleCatalog::built_in_with_pq_quota(8, 4_080).unwrap();
+    let gen_c = GenesisConfig {
+        catalog: cat_c,
+        ..genesis()
+    };
+    let mut eng_c = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        gen_c.clone(),
+        &|_| true,
+    )
+    .unwrap();
+    let vc1 = ratify_slot(&mut eng_c, &p4, STEP);
+    let dc1 = p4.digest().unwrap();
+    let p16_c = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: dc1,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    };
+    // Simulate a support already granted on slot 2 while `in_force` was 8 (Proposer 1 sent
+    // INIT and we emitted ECHO on disk), before Block 1 puts Slot 1 (P=4) in force.
+    eng_c.inject_support_for_test(p16_c.clone());
+    let init1_sends = eng_c.receive(&frame(1, 2, Init(p16_c.clone()))).unwrap();
+    assert!(
+        !init1_sends.is_empty(),
+        "while support was active, Proposer 1's INIT emitted an ECHO"
+    );
+    assert!(eng_c.supports(&p16_c));
+
+    // Block 1 puts Slot 1 (P=4) in force: P=16 is now disallowed (4 -> 16).
+    let final_sends = eng_c.mark_block_final(STEP, [(1, vc1)]).unwrap();
+    assert!(final_sends.is_empty());
+    assert!(
+        !eng_c.supports(&p16_c),
+        "support that became disallowed when in_force changed must be withdrawn"
+    );
+
+    // Cold recovery right after mark_block_final agrees with running state.
+    let (mut rec_c, rec_c_sends) = SlotsEngine::from_stored_state_at(
+        gen_c,
+        &six().keys[0],
+        &six().public,
+        &eng_c.stored_state(),
+        &|_| true,
+        STEP,
+    )
+    .unwrap();
+    assert!(rec_c_sends.is_empty());
+    assert!(!rec_c.supports(&p16_c));
+    assert_eq!(eng_c.stored_state(), rec_c.stored_state());
+
+    // A second proposer now sends INIT(P=16): NEITHER running NOR restarted emits a new ECHO!
+    let init2 = frame(2, 2, Init(p16_c.clone()));
+    let live_init2_sends = eng_c.receive(&init2).unwrap();
+    let rec_init2_sends = rec_c.receive(&init2).unwrap();
+    assert!(
+        live_init2_sends.is_empty(),
+        "running engine must not emit a new ECHO for support disallowed after in_force change"
+    );
+    assert!(
+        rec_init2_sends.is_empty(),
+        "restarted engine must not emit a new ECHO for support disallowed after in_force change"
+    );
+    assert_eq!(eng_c.stored_state(), rec_c.stored_state());
+}
+
+#[test]
+fn review_964_r2_point2b_removed_coin_key_loses_allowance_on_final_block_before_prune() {
+    let mut g = genesis();
+    // Node 0's view trusts only validators 0..5; validator 5 is outside the view and
+    // is solely the dealer of key2 (while key0 is held only by 0..5).
+    let key0 = coin_key(0);
+    let key2 = coin_key(2);
+    g.initial_coin_keys =
+        BTreeSet::from([(six().ids[0], key0.clone()), (six().ids[5], key2.clone())]);
+    g.initial_coin_subsets = BTreeMap::from([(key0.clone(), vec![subset(&six().ids[..5], 1, 4)])]);
+    let v0 = view(six().ids[0], vec![subset(&six().ids[..5], 1, 4)]);
+    let mut eng = SlotsEngine::new(v0, &six().keys[0], &six().public, g, &|_| true).unwrap();
+    assert!(!eng.active_view_members().contains(&six().ids[5]));
+    assert!(
+        eng.active_coin_participants().contains(&six().ids[5]),
+        "active coin key dealer must be in active_coin_participants"
+    );
+
+    // Slot 1 ratifies RemoveCoinKey(dealer=5, key2), NOT yet listed in a final block.
+    let remove = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::RemoveCoinKey {
+            dealer: six().ids[5],
+            key: key2,
+        },
+    };
+    let v1 = val(&remove, STEP);
+    eng.receive(&frame(1, 1, Init(remove))).unwrap();
+    for body in [
+        ValueFinish {
+            round: 1,
+            value: v1,
+        },
+        BinaryMessage::Finish { bit: true }.into_body(1),
+        finish(false),
+        accept(v1),
+    ] {
+        for i in 1..=4 {
+            let _ = eng.receive(&frame(i, 1, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(eng.slot_state().applied_through, 1);
+    assert!(
+        eng.slot_state().coin_keys.contains(&(six().ids[0], key0))
+            && eng.slot_state().coin_keys.len() == 1
+    );
+    assert!(
+        eng.active_coin_participants().contains(&six().ids[5]),
+        "before final block lists removal, removed coin key dealer keeps allowance"
+    );
+
+    // Final block lists Slot 1 WITHOUT calling prune_finalized(): dealer 5 MUST lose the
+    // larger allowance immediately (COB-9 (d)).
+    eng.mark_block_final(STEP, [(1, v1)]).unwrap();
+    assert!(!eng.is_pruned(1));
+    assert!(
+        !eng.active_coin_participants().contains(&six().ids[5]),
+        "removed coin key must lose larger allowance as soon as final block lists removal"
+    );
+}
+
+#[test]
+fn review_964_r2_point3_slot_state_apply_sets_rules_known_false_on_illegal_pq_step_and_out_of_range(
+) {
+    let ratify_slot1 = |catalog: RuleCatalog, value: u64| -> SlotsEngine<'static> {
+        let a = Amendment {
+            chain: chain(),
+            slot: 1,
+            previous: START,
+            body: AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value,
+            },
+        };
+        let v = val(&a, STEP);
+        let mut local = SlotsEngine::new(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            GenesisConfig {
+                catalog,
+                ..genesis()
+            },
+            &|_| true,
+        )
+        .unwrap();
+        local.receive(&frame(1, 1, Init(a))).unwrap();
+        for body in [
+            ValueFinish { round: 1, value: v },
+            BinaryMessage::Finish { bit: true }.into_body(1),
+            finish(false),
+            accept(v),
+        ] {
+            for i in 1..=4 {
+                local.receive(&frame(i, 1, body.clone())).unwrap();
+            }
+        }
+        assert_eq!(local.slot_state().applied_through, 1);
+        local
+    };
+
+    // Illegal step 4 -> 16 (even within 1..=16 and with U_cap = 4_080) MUST set rules_known = false
+    // in SlotState::apply (fails on `main` where SlotState::apply left rules_known = true!).
+    let illegal_step = ratify_slot1(RuleCatalog::built_in_with_pq_quota(4, 4_080).unwrap(), 16);
+    assert!(
+        !illegal_step.slot_state().rules_known,
+        "illegal 4 -> 16 PQ proof step must set rules_known = false in SlotState::apply"
+    );
+    let follow_setting = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: illegal_step.slot_state().previous,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
+        },
+    };
+    assert!(
+        !illegal_step.eligible(&follow_setting),
+        "rules_known = false must block subsequent setting support"
+    );
+
+    // Out-of-range value 4 -> 32 MUST also set rules_known = false in SlotState::apply.
+    let out_of_range = ratify_slot1(RuleCatalog::built_in(), 32);
+    assert!(
+        !out_of_range.slot_state().rules_known,
+        "out-of-range PQ proof value 32 must set rules_known = false in SlotState::apply"
+    );
+
+    // Contrast: unchanged value 4 -> 4 keeps rules_known = true.
+    let unchanged = ratify_slot1(RuleCatalog::built_in(), 4);
+    assert!(
+        unchanged.slot_state().rules_known,
+        "unchanged 4 -> 4 amendment must keep rules_known = true"
     );
 }

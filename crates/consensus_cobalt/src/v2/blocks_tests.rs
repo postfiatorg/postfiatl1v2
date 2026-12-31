@@ -2740,3 +2740,251 @@ fn review_964_point3_illegal_pq_step_and_pair_remembered_across_later_blocks_and
         "later U = 2040 block must NOT clear Block 1's invalid (8, 1024) coupling state"
     );
 }
+
+#[test]
+fn review_964_r2_point1_second_open_pq_change_in_block_abstains_per_cob18() {
+    use super::slots::{PQ_MAX_PROOFS_SETTING, PQ_MAX_VERIFY_UNITS_SETTING};
+    use postfiat_types::pq_proof_quota::PqBlockQuota;
+
+    let s = start();
+    let built_in_caps = ProgramCapabilities::built_in();
+    let t1 = s.first_check_t_ms();
+    let t2 = t1 + STEP;
+    let t3 = t2 + STEP;
+
+    // Subcase A (@goodalexander's exact scenario): From (8, 4_080), one block brings
+    // [P -> 4, P -> 8, P -> 16]. Even though each adjacent pair looks valid on its own,
+    // a second open change of P in the same block MUST abstain per COB-18 and be remembered!
+    let cat_a = RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(8, 4_080).unwrap()).unwrap();
+    let a1 = amendment(
+        1,
+        ID,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
+        },
+    );
+    let a2 = amendment(
+        2,
+        a1.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+    let a3 = amendment(
+        3,
+        a2.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    );
+    let blk_three_p = block(
+        1,
+        t1 + W,
+        t1,
+        vec![
+            ListedAmendment {
+                time_ms: t1,
+                amendment: a1.clone(),
+            },
+            ListedAmendment {
+                time_ms: t1,
+                amendment: a2.clone(),
+            },
+            ListedAmendment {
+                time_ms: t1,
+                amendment: a3.clone(),
+            },
+        ],
+    );
+    let mut replay_a =
+        BlockReplayState::new(s.clone(), cat_a.switches.clone(), cat_a.initial_settings()).unwrap();
+    let mut engine_a = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        s.genesis(cat_a.clone()),
+        &|_| true,
+    )
+    .unwrap();
+    for (a, t) in [(&a1, t1), (&a2, t1), (&a3, t1)] {
+        let v = Value {
+            amendment_digest: a.digest().unwrap(),
+            time: t,
+        };
+        engine_a
+            .receive(&frame(1, a.slot, MessageBody::Init(a.clone())))
+            .unwrap();
+        for body in [
+            MessageBody::ValueFinish { round: 1, value: v },
+            super::binary::BinaryMessage::Finish { bit: true }.into_body(1),
+            super::binary::BinaryMessage::Finish { bit: false }.into_body(0),
+            MessageBody::Accept {
+                amendment_digest: v.amendment_digest,
+                time: v.time,
+            },
+        ] {
+            for i in 1..=4 {
+                let _ = engine_a.receive(&frame(i, a.slot, body.clone())).unwrap();
+            }
+        }
+    }
+    for i in 0..6 {
+        let _ = engine_a
+            .receive(&frame(
+                i,
+                0,
+                MessageBody::Check {
+                    time: t1,
+                    pairs: Vec::new(),
+                },
+            ))
+            .unwrap();
+    }
+    let VoteOutcome::AbstainUnknownChange(reports_a) =
+        may_vote(&engine_a, &replay_a, &built_in_caps, &blk_three_p)
+    else {
+        panic!("block bringing [P->4, P->8, P->16] from (8, 4080) must abstain per COB-18");
+    };
+    assert_eq!(
+        reports_a.iter().map(|r| r.slot).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    replay_a.apply_block(&blk_three_p).unwrap();
+    assert_eq!(
+        replay_a
+            .unknown_effective_changes(&built_in_caps)
+            .iter()
+            .map(|r| r.slot)
+            .collect::<Vec<_>>(),
+        vec![2, 3],
+        "second/third open P changes must be remembered in unknown_effective_changes"
+    );
+
+    // Subcase B: Two U_cap changes in one block ([U -> 2_040, U -> 4_080] from (4, 1_024))
+    // MUST also abstain per COB-18!
+    let cat_b = RuleCatalog::built_in();
+    let u1 = amendment(
+        1,
+        ID,
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_040,
+        },
+    );
+    let u2 = amendment(
+        2,
+        u1.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 4_080,
+        },
+    );
+    let blk_two_u = block(
+        1,
+        t1 + W,
+        t1,
+        vec![
+            ListedAmendment {
+                time_ms: t1,
+                amendment: u1,
+            },
+            ListedAmendment {
+                time_ms: t1,
+                amendment: u2,
+            },
+        ],
+    );
+    let replayed_u = replay_from_start(
+        s.clone(),
+        cat_b.switches.clone(),
+        cat_b.initial_settings(),
+        &[blk_two_u],
+    )
+    .unwrap();
+    assert_eq!(
+        replayed_u
+            .unknown_effective_changes(&built_in_caps)
+            .iter()
+            .map(|r| r.slot)
+            .collect::<Vec<_>>(),
+        vec![2],
+        "second open U_cap change in one block must be flagged by COB-18"
+    );
+
+    // Subcase C: Two P changes held behind a RuleSwitch across Block 1 & Block 2 that both
+    // take effect in Block 3 (X >= T + W + D) MUST abstain when Block 3 makes both due!
+    let mut cat_c =
+        RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(8, 4_080).unwrap()).unwrap();
+    cat_c.switches.insert("delay_gate".into(), false);
+    let caps_c = cat_c.capabilities();
+    let sw = amendment(
+        1,
+        ID,
+        AmendmentBody::RuleSwitch {
+            name: "delay_gate".into(),
+            enabled: true,
+        },
+    );
+    let hp1 = amendment(
+        2,
+        sw.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 4,
+        },
+    );
+    let hp2 = amendment(
+        3,
+        hp1.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+    let hb1 = block(
+        1,
+        t1 + W,
+        t1,
+        vec![
+            ListedAmendment {
+                time_ms: t1,
+                amendment: sw,
+            },
+            ListedAmendment {
+                time_ms: t1,
+                amendment: hp1,
+            },
+        ],
+    );
+    let hb2 = block(
+        2,
+        t2 + W,
+        t2,
+        vec![ListedAmendment {
+            time_ms: t2,
+            amendment: hp2,
+        }],
+    );
+    let hb3 = block(3, t1 + W + D, t3.max(t1 + D), vec![]);
+    let mut replay_c =
+        BlockReplayState::new(s, cat_c.switches.clone(), cat_c.initial_settings()).unwrap();
+    replay_c.apply_block(&hb1).unwrap();
+    replay_c.apply_block(&hb2).unwrap();
+    assert!(
+        replay_c.unknown_effective_changes(&caps_c).is_empty(),
+        "held changes behind RuleSwitch have not taken effect yet"
+    );
+    replay_c.apply_block(&hb3).unwrap();
+    assert_eq!(
+        replay_c
+            .unknown_effective_changes(&caps_c)
+            .iter()
+            .map(|r| r.slot)
+            .collect::<Vec<_>>(),
+        vec![3],
+        "two held P changes becoming due together in Block 3 must trigger COB-18 on slot 3"
+    );
+}

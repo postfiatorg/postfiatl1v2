@@ -279,6 +279,13 @@ pub struct SlotState {
     pub rules_known: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PqInForceContext {
+    in_force_proofs: Option<u64>,
+    open_proofs: bool,
+    open_verify_units: bool,
+}
+
 impl SlotState {
     fn start(g: &GenesisConfig, check: CheckCoinKey<'_>) -> Result<Self, Error> {
         if g.first_time == 0 || !g.first_time.is_multiple_of(CHECK_INTERVAL_MS) {
@@ -330,7 +337,11 @@ impl SlotState {
         self.eligible_with_in_force(
             catalog,
             body,
-            self.settings.get(PQ_MAX_PROOFS_SETTING).copied(),
+            PqInForceContext {
+                in_force_proofs: self.settings.get(PQ_MAX_PROOFS_SETTING).copied(),
+                open_proofs: false,
+                open_verify_units: false,
+            },
         )
     }
 
@@ -338,26 +349,34 @@ impl SlotState {
         &self,
         name: &str,
         value: u64,
-        in_force_pq_proofs: Option<u64>,
+        ctx: PqInForceContext,
     ) -> bool {
         match name {
             PQ_MAX_PROOFS_SETTING => {
-                let (Some(&old_p), Some(&cur_u)) = (
+                // B.3.4 / COB-11: at most one open change of `pq_max_proofs_per_block_v1`
+                // may exist at a time, steps are measured from the value in force, and
+                // the combined pair is checked against the value of `U_cap` that holds
+                // when any open `U_cap` change and this change are both applied.
+                if ctx.open_proofs {
+                    return false;
+                }
+                let (Some(&cur_p), Some(&cur_u)) = (
                     self.settings.get(PQ_MAX_PROOFS_SETTING),
                     self.settings.get(PQ_MAX_VERIFY_UNITS_SETTING),
                 ) else {
                     return false;
                 };
-                // B.3.4: upward steps above 4 must also be a valid single step
-                // from the value currently in force on finalized blocks so
-                // `4 -> 8 -> 16` cannot chain before `8` takes effect.
-                let in_force_ok =
-                    in_force_pq_proofs.is_none_or(|p0| pq_proof_step_applicable(p0, value));
-                in_force_ok
-                    && validate_proof_count_step(old_p, value).is_ok()
+                let base_p = ctx.in_force_proofs.unwrap_or(cur_p);
+                validate_proof_count_step(base_p, value).is_ok()
                     && validate_pq_quota_pair(value, cur_u).is_ok()
             }
             PQ_MAX_VERIFY_UNITS_SETTING => {
+                // B.3.4 / COB-11: at most one open change of `pq_max_verify_units_per_block_v1`
+                // may exist at a time; one open change of each setting may coexist, checked
+                // on the combined values that hold when both are applied.
+                if ctx.open_verify_units {
+                    return false;
+                }
                 let Some(&cur_p) = self.settings.get(PQ_MAX_PROOFS_SETTING) else {
                     return false;
                 };
@@ -371,7 +390,7 @@ impl SlotState {
         &self,
         catalog: &RuleCatalog,
         body: &AmendmentBody,
-        in_force_pq_proofs: Option<u64>,
+        ctx: PqInForceContext,
     ) -> bool {
         match body {
             // COB-11: this arm never consults any rule or setting.
@@ -424,11 +443,7 @@ impl SlotState {
                             .is_none_or(|s| self.switches.get(s) == Some(&true))
                             && r.in_range(*value, &self.switches)
                             && self.settings.get(name) != Some(value)
-                            && self.setting_transition_allowed_with_in_force(
-                                name,
-                                *value,
-                                in_force_pq_proofs,
-                            )
+                            && self.setting_transition_allowed_with_in_force(name, *value, ctx)
                     })
             }
         }
@@ -2032,6 +2047,29 @@ impl<'a> SlotsEngine<'a> {
             && self.fits_projection(a)
     }
 
+    fn pq_in_force_context(&self) -> PqInForceContext {
+        let mut open_proofs = false;
+        let mut open_verify_units = false;
+        for k in (self.state.in_force_through + 1)..=self.slot_state().applied_through {
+            if let Some(v) = self.state.ratified.get(&k) {
+                if let Some(a) = self.amendment(v.amendment_digest) {
+                    if let AmendmentBody::Setting { name, .. } = &a.body {
+                        if name == PQ_MAX_PROOFS_SETTING {
+                            open_proofs = true;
+                        } else if name == PQ_MAX_VERIFY_UNITS_SETTING {
+                            open_verify_units = true;
+                        }
+                    }
+                }
+            }
+        }
+        PqInForceContext {
+            in_force_proofs: self.state.in_force_pq_proofs,
+            open_proofs,
+            open_verify_units,
+        }
+    }
+
     fn fits_projection(&self, a: &Amendment) -> bool {
         let state = self.slot_state();
         state.applied_through + 1 == a.slot
@@ -2039,7 +2077,7 @@ impl<'a> SlotsEngine<'a> {
             && state.eligible_with_in_force(
                 &self.genesis.catalog,
                 &a.body,
-                self.state.in_force_pq_proofs,
+                self.pq_in_force_context(),
             )
     }
 
@@ -2330,6 +2368,15 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn inject_support_for_test(&mut self, a: Amendment) {
+        let d = a.digest().unwrap();
+        let k = a.slot;
+        self.state.yeses.insert(d, Arc::new(a.clone()));
+        let (sends, _) = self.slot(k).broadcast.support_undo(a).unwrap();
+        assert!(sends.is_empty());
+    }
+
     fn activate_slot(&mut self, k: u64, out: &mut Vec<Outbound>) -> Result<(), Error> {
         let approvals: Vec<_> = self
             .state
@@ -2341,6 +2388,35 @@ impl<'a> SlotsEngine<'a> {
             self.activate_yes(d, out)?;
         }
         Ok(())
+    }
+
+    /// Reconcile broadcast support for open slot `k` after `in_force` changes:
+    /// withdraw future `ECHO` eligibility for any support that is no longer
+    /// allowed (already-sent `ECHO`s stand on disk), and activate any queued
+    /// operator `yes` that is now allowed so live state and cold recovery agree.
+    fn reconcile_slot_support(&mut self, k: u64, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        if !self.state.pruned_slots.contains_key(&k) {
+            let stale: Vec<Digest> = self
+                .state
+                .slots
+                .get(&k)
+                .map(|slot| {
+                    slot.broadcast
+                        .supported_amendments()
+                        .filter(|a| !self.fits_projection(a))
+                        .filter_map(|a| a.digest().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for d in stale {
+                let b_undo = self
+                    .slot(k)
+                    .broadcast
+                    .withdraw_support_for_digest_undo(k, d);
+                self.push_undo(StageOp::Broadcast(k, b_undo));
+            }
+        }
+        self.activate_slot(k, out)
     }
 
     // COB-9 (b). The caller cannot take a coin while a predecessor's
@@ -2632,11 +2708,11 @@ impl<'a> SlotsEngine<'a> {
                 .state
                 .used_through
                 .max(engine.lowest_unratified_slot());
-            let prev_in_force = engine.state.in_force_pq_proofs;
+            let prev_in_force_through = engine.state.in_force_through;
             engine.advance_in_force();
             let mut out = Vec::new();
-            if engine.state.in_force_pq_proofs != prev_in_force && !engine.state.yeses.is_empty() {
-                engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
+            if engine.state.in_force_through != prev_in_force_through {
+                engine.reconcile_slot_support(engine.lowest_unratified_slot(), &mut out)?;
             }
             Ok(out)
         })?;

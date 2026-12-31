@@ -2921,3 +2921,237 @@ fn followup_955_3_downward_k_removal_rescales_honest_member_score_proportionally
     assert!(abusive.score > 512_000);
     assert_eq!(abusive.charge(Valid, 1_000), ChargeResult::ShouldDrop);
 }
+
+#[test]
+fn review_964_r2_point2a_non_view_coin_holder_remembers_penalty_across_disconnect() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut receiver = server(0, cfg);
+    let mut holder_a = server(1, TransportConfig::default());
+    receiver.set_view_members(BTreeSet::from([id(0)]));
+    receiver.set_coin_participants(BTreeSet::from([id(1)]));
+    receiver.set_active_coin_keys(300);
+    assert_eq!(receiver.effective_charges().drop_threshold, 2_904);
+
+    // 1. Connect non-view coin holder, accumulate 2_305 points (valid + 9*256 BadSignature,
+    //    well above 512 base but under 2_904 K-scaled allowance), then disconnect.
+    let (holder_addr, holder_send) = connect(&mut receiver, &mut holder_a);
+    assert!(!receiver.is_member(id(1)));
+    holder_a.try_send(holder_send, &vote(1, 1)).unwrap();
+    let mut first_received = None;
+    until(|| {
+        holder_a.poll().unwrap();
+        if let Some(frame) = receiver.poll().unwrap().into_iter().next() {
+            first_received = Some(frame);
+            return true;
+        }
+        false
+    });
+    let frame_ref = first_received.unwrap();
+    // 1 valid point + 9 * 256 BadSignature = 2_305 points (< 2_904).
+    for _ in 0..9 {
+        assert_eq!(
+            receiver
+                .charge(&frame_ref, PeerCharge::BadSignature)
+                .unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(receiver.charge_drops(), 0);
+    receiver.disconnect(holder_addr);
+    drop(holder_a);
+
+    // 2. Reconnect the SAME non-view coin holder within 60 seconds: its 2_305-point debt MUST
+    //    be remembered (not reset to 0), so just 3 more BadSignature penalties (+768 -> 3_074 > 2_904)
+    //    MUST drop it!
+    let mut holder_b = server(1, TransportConfig::default());
+    let (holder_addr_b, holder_send_b) = connect(&mut receiver, &mut holder_b);
+    assert_eq!(
+        receiver.peers[&holder_addr_b]
+            .charges
+            .config()
+            .drop_threshold,
+        2_904
+    );
+    holder_b.try_send(holder_send_b, &vote(1, 2)).unwrap();
+    let mut second_received = None;
+    until(|| {
+        holder_b.poll().unwrap();
+        if let Some(frame) = receiver.poll().unwrap().into_iter().next() {
+            second_received = Some(frame);
+            return true;
+        }
+        false
+    });
+    let frame_ref_b = second_received.unwrap();
+    assert_eq!(
+        receiver
+            .charge(&frame_ref_b, PeerCharge::BadSignature)
+            .unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        receiver
+            .charge(&frame_ref_b, PeerCharge::BadSignature)
+            .unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        receiver
+            .charge(&frame_ref_b, PeerCharge::BadSignature)
+            .unwrap(),
+        ChargeResult::ShouldDrop,
+        "remembered 2_305-point debt + 3*256 must cross 2_904 and drop on reconnect"
+    );
+    assert_eq!(receiver.charge_drops(), 1);
+    drop(holder_b);
+
+    // 3. Reconnecting immediately while still over 2_904 MUST be rejected during authenticate().
+    let mut holder_c = server(1, TransportConfig::default());
+    let remote_c = holder_c.connect(receiver.local_addr().unwrap()).unwrap();
+    until(|| {
+        holder_c.poll().unwrap();
+        receiver.poll().unwrap();
+        holder_c.peer_id(remote_c) == Some(id(0))
+    });
+    let confirm = confirmation(&holder_c);
+    holder_c.try_send(remote_c, &confirm).unwrap();
+    until(|| {
+        let _ = holder_c.poll();
+        let _ = receiver.poll();
+        receiver.charge_drops() >= 2
+    });
+    assert!(receiver.peers().next().is_none());
+}
+
+#[test]
+fn review_964_r2_point2a_shared_ip_prevents_penalty_laundering_and_unbanning() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+
+    // Case 1: An abusive non-view coin holder (threshold 2_904) MUST NOT launder 82.4% of its
+    // penalty debt via a throwaway stranger identity (threshold 512) on the same IP.
+    let mut recv1 = server(0, cfg);
+    recv1.set_view_members(BTreeSet::from([id(0)]));
+    recv1.set_coin_participants(BTreeSet::from([id(1)]));
+    recv1.set_active_coin_keys(300);
+    assert_eq!(recv1.effective_charges().drop_threshold, 2_904);
+
+    let mut holder1 = server(1, TransportConfig::default());
+    let (h1_addr, h1_send) = connect(&mut recv1, &mut holder1);
+    holder1.try_send(h1_send, &vote(1, 1)).unwrap();
+    let mut f1 = None;
+    until(|| {
+        holder1.poll().unwrap();
+        if let Some(f) = recv1.poll().unwrap().into_iter().next() {
+            f1 = Some(f);
+            return true;
+        }
+        false
+    });
+    let f1 = f1.unwrap();
+    // 1 valid + 10 * 256 BadSignature = 2_561 points (< 2_904).
+    for _ in 0..10 {
+        assert_eq!(
+            recv1.charge(&f1, PeerCharge::BadSignature).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    recv1.disconnect(h1_addr);
+    drop(holder1);
+
+    // Throwaway stranger (id(2), threshold 512) connects from the same IP, sends 1 valid frame,
+    // and disconnects.
+    let mut stranger = server(2, TransportConfig::default());
+    let (s_addr, s_send) = connect(&mut recv1, &mut stranger);
+    stranger.try_send(s_send, &vote(2, 1)).unwrap();
+    let mut got_s = false;
+    until(|| {
+        stranger.poll().unwrap();
+        if recv1.poll().unwrap().into_iter().next().is_some() {
+            got_s = true;
+            return true;
+        }
+        false
+    });
+    assert!(got_s);
+    recv1.disconnect(s_addr);
+    drop(stranger);
+
+    // Coin holder reconnects on the same IP: symmetric rescaling MUST preserve >= 2_561 points
+    // (NOT launder down to ~453!), so 2 more BadSignature (+512 -> > 2_904) MUST drop it!
+    let mut holder2 = server(1, TransportConfig::default());
+    let (_, h2_send) = connect(&mut recv1, &mut holder2);
+    holder2.try_send(h2_send, &vote(1, 2)).unwrap();
+    let mut f2 = None;
+    until(|| {
+        holder2.poll().unwrap();
+        if let Some(f) = recv1.poll().unwrap().into_iter().next() {
+            f2 = Some(f);
+            return true;
+        }
+        false
+    });
+    let f2 = f2.unwrap();
+    assert_eq!(
+        recv1.charge(&f2, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        recv1.charge(&f2, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::ShouldDrop,
+        "throwaway stranger on same IP must not launder coin holder penalty debt"
+    );
+    assert_eq!(recv1.charge_drops(), 1);
+
+    // Case 2: A banned stranger (score 769 > 512) MUST NOT be unbanned by a coin holder
+    // connecting from the same IP.
+    let mut recv2 = server(0, cfg);
+    recv2.set_view_members(BTreeSet::from([id(0)]));
+    recv2.set_coin_participants(BTreeSet::from([id(1)]));
+    recv2.set_active_coin_keys(300);
+
+    let mut bad_stranger = server(2, TransportConfig::default());
+    let (_, bs_send) = connect(&mut recv2, &mut bad_stranger);
+    bad_stranger.try_send(bs_send, &vote(2, 1)).unwrap();
+    let mut bf = None;
+    until(|| {
+        bad_stranger.poll().unwrap();
+        if let Some(f) = recv2.poll().unwrap().into_iter().next() {
+            bf = Some(f);
+            return true;
+        }
+        false
+    });
+    let bf = bf.unwrap();
+    assert_eq!(
+        recv2.charge(&bf, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        recv2.charge(&bf, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::ShouldDrop
+    );
+    assert_eq!(recv2.charge_drops(), 1);
+    drop(bad_stranger);
+
+    // Coin holder on the same banned IP is also rejected at authenticate() (debt ratio > 1.0
+    // preserved across 512 -> 2_904), so the IP stays banned.
+    let mut holder_on_banned_ip = server(1, TransportConfig::default());
+    let remote_hb = holder_on_banned_ip
+        .connect(recv2.local_addr().unwrap())
+        .unwrap();
+    until(|| {
+        holder_on_banned_ip.poll().unwrap();
+        recv2.poll().unwrap();
+        holder_on_banned_ip.peer_id(remote_hb) == Some(id(0))
+    });
+    let confirm = confirmation(&holder_on_banned_ip);
+    holder_on_banned_ip.try_send(remote_hb, &confirm).unwrap();
+    until(|| {
+        let _ = holder_on_banned_ip.poll();
+        let _ = recv2.poll();
+        recv2.charge_drops() >= 2
+    });
+    assert!(recv2.peers().next().is_none());
+}
