@@ -483,6 +483,15 @@ struct Slot<'a> {
     has_valid_value: bool,
 }
 
+/// Runtime work counters for verifying O(1) steady-state pruning and recovery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineMetrics {
+    pub parsed_frames: u64,
+    pub sig_verifies: u64,
+    pub coin_checks: u64,
+    pub rebuilds: u64,
+}
+
 #[derive(Clone)]
 struct State<'a> {
     coin_book: Option<Rc<coin::CoinBook>>,
@@ -510,6 +519,51 @@ struct State<'a> {
     projection: Arc<SlotState>,
     final_block_z: Option<u64>,
     listed_amendments: BTreeMap<u64, Value>,
+    // O(1) indexes backing `final_matches(z)`:
+    // - `listed_matched`: count of `(k, v)` in `listed_amendments` matching `ratified[k] == v`.
+    // - `unlisted_ratified_times`: multiset of `v.time` for `(k, v)` in `ratified` where
+    //   `listed_amendments.get(k) != Some(v)`.
+    listed_matched: usize,
+    unlisted_ratified_times: BTreeMap<u64, usize>,
+}
+
+impl State<'_> {
+    fn record_ratified(&mut self, k: u64, v: Value) {
+        let prev = self.ratified.insert(k, v);
+        debug_assert!(prev.is_none());
+        if self.listed_amendments.get(&k) == Some(&v) {
+            self.listed_matched += 1;
+        } else {
+            *self.unlisted_ratified_times.entry(v.time).or_default() += 1;
+        }
+    }
+
+    fn rollback_ratified(&mut self, k: u64) {
+        if let Some(v) = self.ratified.remove(&k) {
+            if self.listed_amendments.get(&k) == Some(&v) {
+                self.listed_matched -= 1;
+            } else if let Some(count) = self.unlisted_ratified_times.get_mut(&v.time) {
+                *count -= 1;
+                if *count == 0 {
+                    self.unlisted_ratified_times.remove(&v.time);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_listed(&mut self, k: u64, v: Value) {
+        let prev = self.listed_amendments.insert(k, v);
+        debug_assert!(prev.is_none());
+        if self.ratified.get(&k) == Some(&v) {
+            self.listed_matched += 1;
+            if let Some(count) = self.unlisted_ratified_times.get_mut(&v.time) {
+                *count -= 1;
+                if *count == 0 {
+                    self.unlisted_ratified_times.remove(&v.time);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -673,12 +727,21 @@ impl StageOp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrustStored {
+    VerifyAll,
+    AlreadyVerified,
+}
+
 struct StageUndo {
     used_through: u64,
     last_check_t: Option<u64>,
     retry_after: Option<(Digest, u64, ValidatorId)>,
     projection: Arc<SlotState>,
     frames_len: usize,
+    fetched_amendments: usize,
+    prune_amendments_dirty: bool,
+    non_tail_revision: u64,
     ops: Vec<StageOp>,
 }
 
@@ -689,6 +752,9 @@ impl StageUndo {
         engine.state.retry_after = self.retry_after;
         engine.state.projection = self.projection;
         engine.frames.truncate(self.frames_len);
+        engine.fetched_amendments = self.fetched_amendments;
+        engine.prune_amendments_dirty = self.prune_amendments_dirty;
+        engine.non_tail_revision = self.non_tail_revision;
         for op in self.ops.into_iter().rev() {
             match op {
                 StageOp::CheckInsert {
@@ -696,6 +762,7 @@ impl StageUndo {
                     sender,
                     created_time,
                 } => {
+                    engine.check_frames.remove(&(time, sender));
                     if let Some(checks) = engine.checks.get_mut(&time) {
                         checks.remove(&sender);
                         if created_time && checks.is_empty() {
@@ -745,7 +812,7 @@ impl StageUndo {
                     engine.state.pending.insert(pair);
                 }
                 StageOp::RatifiedInsert(slot) => {
-                    engine.state.ratified.remove(&slot);
+                    engine.state.rollback_ratified(slot);
                 }
                 StageOp::SlotCreated(slot) => {
                     engine.state.slots.remove(&slot);
@@ -822,9 +889,18 @@ pub struct SlotsEngine<'a> {
     frames: Vec<Vec<u8>>,
     speculation: Speculation,
     log_revision: u64,
+    non_tail_revision: u64,
     checks: BTreeMap<u64, Checks>,
+    // Exact frame index in `self.frames` for each stored CHECK, mirroring `self.checks`.
+    check_frames: BTreeMap<(u64, ValidatorId), usize>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
+    fetched_amendments: usize,
+    prune_amendments_dirty: bool,
     stage_undo: Option<StageUndo>,
+    rebuilds: u64,
+    parsed_frames: std::cell::Cell<u64>,
+    sig_verifies: std::cell::Cell<u64>,
+    coin_checks: std::cell::Cell<u64>,
     #[cfg(test)]
     panic_after_stage_ops: Option<usize>,
     #[cfg(test)]
@@ -1150,14 +1226,24 @@ impl<'a> SlotsEngine<'a> {
                 projection,
                 final_block_z: None,
                 listed_amendments: BTreeMap::new(),
+                listed_matched: 0,
+                unlisted_ratified_times: BTreeMap::new(),
             },
             ratified_prefixes: Vec::new(),
             frames: Vec::new(),
             speculation: Speculation::default(),
             log_revision: 0,
+            non_tail_revision: 0,
             checks: BTreeMap::new(),
+            check_frames: BTreeMap::new(),
             proof_senders: BTreeMap::new(),
+            fetched_amendments: 0,
+            prune_amendments_dirty: false,
             stage_undo: None,
+            rebuilds: 0,
+            parsed_frames: std::cell::Cell::new(0),
+            sig_verifies: std::cell::Cell::new(0),
+            coin_checks: std::cell::Cell::new(0),
             #[cfg(test)]
             panic_after_stage_ops: None,
             #[cfg(test)]
@@ -1178,6 +1264,18 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn push_undo(&mut self, op: StageOp) {
+        if matches!(
+            op,
+            StageOp::TextPrev { .. }
+                | StageOp::YesPrev { .. }
+                | StageOp::PendingInsert(_)
+                | StageOp::PendingRemove(_)
+                | StageOp::SlotHasValidValue { .. }
+                | StageOp::CoinBookAttached(_)
+                | StageOp::Value(_, _)
+        ) {
+            self.bump_non_tail_revision();
+        }
         if let Some(undo) = &mut self.stage_undo {
             #[cfg(test)]
             self.recorded_stage_ops.push(op.tag());
@@ -1218,6 +1316,51 @@ impl<'a> SlotsEngine<'a> {
     #[cfg(test)]
     pub(super) fn take_recorded_stage_ops(&mut self) -> Vec<&'static str> {
         std::mem::take(&mut self.recorded_stage_ops)
+    }
+
+    pub fn metrics(&self) -> EngineMetrics {
+        EngineMetrics {
+            parsed_frames: self.parsed_frames.get(),
+            sig_verifies: self.sig_verifies.get(),
+            coin_checks: self.coin_checks.get(),
+            rebuilds: self.rebuilds,
+        }
+    }
+
+    /// Monotonic revision bumped whenever any non-tail `StoredState` field changes
+    /// (anything other than `stored_frames`, `used_through`, `final_block_z`,
+    /// `pruned_checks_through`, and `last_pruned_check`).
+    pub fn non_tail_revision(&self) -> u64 {
+        self.non_tail_revision
+    }
+
+    pub(super) fn bump_non_tail_revision(&mut self) {
+        self.non_tail_revision = self.non_tail_revision.wrapping_add(1);
+    }
+
+    pub(super) fn record_parsed_frame(&self) {
+        self.parsed_frames
+            .set(self.parsed_frames.get().saturating_add(1));
+    }
+
+    pub(super) fn record_sig_verify(&self) {
+        self.sig_verifies
+            .set(self.sig_verifies.get().saturating_add(1));
+    }
+
+    pub(super) fn record_coin_check(&self) {
+        self.coin_checks
+            .set(self.coin_checks.get().saturating_add(1));
+    }
+
+    #[cfg(test)]
+    pub(super) fn rebuild_count(&self) -> usize {
+        self.rebuilds as usize
+    }
+
+    #[cfg(test)]
+    pub(super) fn sig_verify_count(&self) -> usize {
+        self.sig_verifies.get() as usize
     }
 
     #[cfg(test)]
@@ -1265,9 +1408,17 @@ impl<'a> SlotsEngine<'a> {
             frames,
             speculation: _,
             log_revision: _,
+            non_tail_revision: _,
             checks: _,
+            check_frames: _,
             proof_senders: _,
+            fetched_amendments: _,
+            prune_amendments_dirty: _,
             stage_undo: _,
+            rebuilds: _,
+            parsed_frames: _,
+            sig_verifies: _,
+            coin_checks: _,
             panic_after_stage_ops: _,
             fail_after_stage_ops: _,
             fail_in_window_checks: _,
@@ -1298,6 +1449,8 @@ impl<'a> SlotsEngine<'a> {
             projection,
             final_block_z,
             listed_amendments,
+            listed_matched: _,
+            unlisted_ratified_times: _,
         } = state;
         FullMemorySnapshot {
             now_ms: *now_ms,
@@ -1415,6 +1568,9 @@ impl<'a> SlotsEngine<'a> {
             retry_after: self.state.retry_after,
             projection: self.state.projection.clone(),
             frames_len: before_frames_len,
+            fetched_amendments: self.fetched_amendments,
+            prune_amendments_dirty: self.prune_amendments_dirty,
+            non_tail_revision: self.non_tail_revision,
             ops: Vec::new(),
         });
         let mut guard = StageGuard {
@@ -1618,6 +1774,25 @@ impl<'a> SlotsEngine<'a> {
             .map(|(&id, &b)| (id, b))
             .collect();
         assert_eq!(actual_used, expected_used);
+        let mut expected_check_keys = BTreeSet::new();
+        for (&t, senders) in &self.checks {
+            for &sender in senders.keys() {
+                expected_check_keys.insert((t, sender));
+                let idx = *self
+                    .check_frames
+                    .get(&(t, sender))
+                    .expect("check_frames must contain every key in checks");
+                let msg = ParsedFrame::parse_run(&self.frames[idx], &|_| true)
+                    .expect("authenticated log frame")
+                    .message;
+                assert_eq!(msg.sender, sender);
+                assert!(matches!(msg.body, MessageBody::Check { time, .. } if time == t));
+            }
+        }
+        assert_eq!(
+            self.check_frames.keys().copied().collect::<BTreeSet<_>>(),
+            expected_check_keys
+        );
     }
 
     /// Changes when admission rewrites the log instead of appending to it.
@@ -1746,6 +1921,18 @@ impl<'a> SlotsEngine<'a> {
 
     pub fn used_through(&self) -> u64 {
         self.state.used_through
+    }
+
+    pub fn final_block_z(&self) -> Option<u64> {
+        self.state.final_block_z
+    }
+
+    pub fn pruned_checks_through(&self) -> Option<u64> {
+        self.state.pruned_checks_through
+    }
+
+    pub fn last_pruned_check(&self) -> Option<u64> {
+        self.state.last_pruned_check
     }
 
     pub fn pending(&self) -> &BTreeSet<Pair> {
@@ -2111,6 +2298,9 @@ impl<'a> SlotsEngine<'a> {
             .copied()
             .filter(|&(slot, _)| slot == k)
             .collect();
+        if !removed.is_empty() && self.fetched_amendments > 0 {
+            self.prune_amendments_dirty = true;
+        }
         for pair in removed {
             self.state.pending.remove(&pair);
             self.push_undo(StageOp::PendingRemove(pair));
@@ -2127,7 +2317,7 @@ impl<'a> SlotsEngine<'a> {
             let Some((v, _)) = self.decision(k) else {
                 break;
             };
-            self.state.ratified.insert(k, v);
+            self.state.record_ratified(k, v);
             self.push_undo(StageOp::RatifiedInsert(k));
             self.remove_pending_for_slot(k);
             let losing: Vec<_> = self
@@ -2417,6 +2607,14 @@ impl<'a> SlotsEngine<'a> {
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> Result<(), Error> {
+        self.mark_block_final_changed(z, listed).map(drop)
+    }
+
+    pub fn mark_block_final_changed(
+        &mut self,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<bool, Error> {
         if !z.is_multiple_of(CHECK_INTERVAL_MS)
             || self.state.final_block_z.is_some_and(|old| z < old)
         {
@@ -2443,11 +2641,27 @@ impl<'a> SlotsEngine<'a> {
                 return Err(Error::InconsistentLog);
             }
         }
-        self.state.listed_amendments.extend(additions);
+        // `additions` rejected any conflicting value for an existing key above,
+        // so `listed_amendments.len()` changes iff a new slot entry was added.
+        // Whenever `final_block_z` was already `Some(z)`, both `mark_block_final`
+        // and `recover` have already called `advance_time(z)`, so `now_ms >= z`.
+        let prev_z = self.state.final_block_z;
+        let prev_used = self.state.used_through;
+        let prev_listed_len = self.state.listed_amendments.len();
+        for (k, v) in additions {
+            if !self.state.listed_amendments.contains_key(&k) {
+                self.state.record_listed(k, v);
+            }
+        }
+        if self.state.listed_amendments.len() != prev_listed_len {
+            self.bump_non_tail_revision();
+        }
         self.state.final_block_z = Some(z);
         self.advance_time(z);
         self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
-        Ok(())
+        Ok(self.state.final_block_z != prev_z
+            || self.state.used_through != prev_used
+            || self.state.listed_amendments.len() != prev_listed_len)
     }
 
     fn first_after(&self, z: Option<u64>) -> Option<u64> {
@@ -2529,7 +2743,17 @@ impl<'a> SlotsEngine<'a> {
         unmatched
     }
 
-    fn final_matches(&self, z: u64) -> bool {
+    pub(super) fn final_matches(&self, z: u64) -> bool {
+        self.state.listed_matched == self.state.listed_amendments.len()
+            && self
+                .state
+                .unlisted_ratified_times
+                .first_key_value()
+                .is_none_or(|(&min_t, _)| min_t > z)
+    }
+
+    #[cfg(test)]
+    pub(super) fn final_matches_naive(&self, z: u64) -> bool {
         self.state
             .listed_amendments
             .iter()
@@ -2617,9 +2841,10 @@ impl<'a> SlotsEngine<'a> {
                         pairs: pairs.clone(),
                     },
                 )?;
+                let frame_index = engine.frames.len();
                 engine.frames.push(send.frame.clone());
                 out.push(send);
-                engine.record_check(engine.owner(), time, &pairs, false)?;
+                engine.record_check(engine.owner(), time, &pairs, frame_index, false)?;
                 engine.evaluate_check(time, &pairs, &mut out)?;
                 next = time.checked_add(CHECK_INTERVAL_MS);
             }
@@ -2633,6 +2858,7 @@ impl<'a> SlotsEngine<'a> {
         sender: ValidatorId,
         time: u64,
         pairs: &[Pair],
+        frame_index: usize,
         restoring: bool,
     ) -> Result<bool, Error> {
         let created_time = !self.checks.contains_key(&time);
@@ -2644,6 +2870,7 @@ impl<'a> SlotsEngine<'a> {
             return Ok(false);
         }
         checks.insert(sender, pairs.into());
+        self.check_frames.insert((time, sender), frame_index);
         self.push_undo(StageOp::CheckInsert {
             time,
             sender,
@@ -3014,6 +3241,7 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn parse_stored(&self, frame: &[u8]) -> Message {
+        self.record_parsed_frame();
         ParsedFrame::parse_run(frame, &|bytes| {
             self.prepared_coin_key(bytes) || (self.check)(bytes)
         })
@@ -3654,6 +3882,7 @@ impl<'a> SlotsEngine<'a> {
                 return None;
             }
         }
+        self.record_parsed_frame();
         let parsed = ParsedFrame::parse(frame, &|bytes| {
             self.prepared_coin_key(bytes) || (self.check)(bytes)
         })
@@ -3702,6 +3931,10 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn verify(&self, parsed: ParsedFrame<'_>) -> Result<Message, Error> {
+        self.verify_frame(parsed, TrustStored::VerifyAll)
+    }
+
+    fn verify_frame(&self, parsed: ParsedFrame<'_>, trust: TrustStored) -> Result<Message, Error> {
         let msg = &parsed.message;
         if msg.chain != self.state.views[0].chain {
             return Err(Error::WrongChain);
@@ -3719,7 +3952,10 @@ impl<'a> SlotsEngine<'a> {
             return Err(Error::InvalidTime);
         }
         let key = self.keys.get(&msg.sender).ok_or(Error::WrongSigner)?;
-        parsed.verify(key.as_ref())?;
+        if trust == TrustStored::VerifyAll {
+            self.record_sig_verify();
+            parsed.verify(key.as_ref())?;
+        }
         Ok(parsed.message)
     }
 
@@ -3752,6 +3988,7 @@ impl<'a> SlotsEngine<'a> {
                 return Ok(Vec::new());
             }
         }
+        self.record_parsed_frame();
         let parsed = ParsedFrame::parse(frame, &|bytes| {
             self.prepared_coin_key(bytes) || (self.check)(bytes)
         })?;
@@ -3873,11 +4110,14 @@ impl<'a> SlotsEngine<'a> {
                     return Err(Error::WrongAmendment);
                 }
                 self.remember(d, a.clone());
+                self.fetched_amendments += 1;
+                self.prune_amendments_dirty = true;
                 self.frames.push(frame.to_vec());
                 self.advance_prefix(&mut out)?;
             }
             Check { time, pairs } => {
-                if !self.record_check(sender, *time, pairs, false)? {
+                let frame_index = self.frames.len();
+                if !self.record_check(sender, *time, pairs, frame_index, false)? {
                     return Ok(out);
                 }
                 self.frames.push(frame.to_vec());
@@ -3973,6 +4213,7 @@ impl<'a> SlotsEngine<'a> {
         if !buffered {
             Arc::make_mut(&mut self.state.signed_views).insert(view.owner, signed);
             self.state.views.push(Arc::new(view));
+            self.bump_non_tail_revision();
             return Ok(Vec::new());
         }
         let mut snapshot = self.stored_state();
@@ -3984,19 +4225,39 @@ impl<'a> SlotsEngine<'a> {
         Ok(sends)
     }
 
-    fn rebuild_from_snapshot(
+    pub(super) fn rebuild_from_snapshot(
         &self,
         snapshot: &StoredState,
     ) -> Result<(Self, Vec<Outbound>), Error> {
-        let (mut engine, mut sends) = Self::from_stored_state_at(
+        // Every frame, key, and signed view in `snapshot` originates from this
+        // live engine's already-authenticated in-memory log (or local signer).
+        let (mut engine, mut sends) = Self::from_stored_state_with_trust(
             self.genesis.as_ref().clone(),
             self.signer,
             &[],
             snapshot,
             self.check,
             self.now_ms,
+            TrustStored::AlreadyVerified,
         )?;
         sends.extend(engine.resume_coin_book(self.state.coin_book.clone())?);
+        engine.rebuilds = self.rebuilds.saturating_add(1);
+        engine.parsed_frames.set(
+            self.parsed_frames
+                .get()
+                .saturating_add(engine.parsed_frames.get()),
+        );
+        engine.sig_verifies.set(
+            self.sig_verifies
+                .get()
+                .saturating_add(engine.sig_verifies.get()),
+        );
+        engine.coin_checks.set(
+            self.coin_checks
+                .get()
+                .saturating_add(engine.coin_checks.get()),
+        );
+        engine.non_tail_revision = self.non_tail_revision.wrapping_add(1);
         Ok((engine, sends))
     }
 
@@ -4022,7 +4283,28 @@ impl<'a> SlotsEngine<'a> {
         check: CheckCoinKey<'a>,
         now_ms: u64,
     ) -> Result<(Self, Vec<Outbound>), Error> {
-        let (mut engine, mut out) = Self::recover(genesis, signer, known_keys, stored, check)?;
+        Self::from_stored_state_with_trust(
+            genesis,
+            signer,
+            known_keys,
+            stored,
+            check,
+            now_ms,
+            TrustStored::VerifyAll,
+        )
+    }
+
+    fn from_stored_state_with_trust(
+        genesis: GenesisConfig,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        stored: &StoredState,
+        check: CheckCoinKey<'a>,
+        now_ms: u64,
+        trust: TrustStored,
+    ) -> Result<(Self, Vec<Outbound>), Error> {
+        let (mut engine, mut out) =
+            Self::recover(genesis, signer, known_keys, stored, check, trust)?;
         loop {
             engine.now_ms = engine.now_ms.max(now_ms);
             // Recovery is unordered. Count distinct frames only after
@@ -4044,12 +4326,37 @@ impl<'a> SlotsEngine<'a> {
                 .collect();
             let bounded = engine.snapshot(frames);
             let config = engine.genesis.as_ref().clone();
+            let parsed_so_far = engine.parsed_frames.get();
+            let verified_so_far = engine.sig_verifies.get();
+            let coin_so_far = engine.coin_checks.get();
             drop(engine);
-            let (restored, due) = Self::recover(config, signer, &[], &bounded, check)?;
+            // Every surviving frame, key, and signed view passed full
+            // verification on the initial recover pass above.
+            let (restored, due) = Self::recover(
+                config,
+                signer,
+                &[],
+                &bounded,
+                check,
+                TrustStored::AlreadyVerified,
+            )?;
             engine = restored;
+            engine
+                .parsed_frames
+                .set(parsed_so_far.saturating_add(engine.parsed_frames.get()));
+            engine
+                .sig_verifies
+                .set(verified_so_far.saturating_add(engine.sig_verifies.get()));
+            engine
+                .coin_checks
+                .set(coin_so_far.saturating_add(engine.coin_checks.get()));
             engine.log_revision = 1;
             out.retain(|s| s.recipient.is_none());
-            out.extend(due);
+            for send in due {
+                if !out.contains(&send) {
+                    out.push(send);
+                }
+            }
         }
     }
 
@@ -4059,6 +4366,7 @@ impl<'a> SlotsEngine<'a> {
         known_keys: &[PublicKey],
         stored: &StoredState,
         check: CheckCoinKey<'a>,
+        trust: TrustStored,
     ) -> Result<(Self, Vec<Outbound>), Error> {
         let (first, rest) = stored.views.split_first().ok_or(Error::InvalidView)?;
         let signed = stored
@@ -4076,7 +4384,7 @@ impl<'a> SlotsEngine<'a> {
             check,
             signed.clone(),
         )?;
-        engine.restore_sync(stored)?;
+        engine.restore_sync(stored, trust)?;
         for v in rest {
             engine.check_view(v)?;
             engine.state.views.push(Arc::new(v.clone()));
@@ -4098,8 +4406,9 @@ impl<'a> SlotsEngine<'a> {
         let mut deferred_proofs = Vec::new();
         let mut coins = Vec::new();
         for frame in &stored.stored_frames {
+            engine.record_parsed_frame();
             let parsed = ParsedFrame::parse_run(frame, check)?;
-            let msg = engine.verify(parsed)?;
+            let msg = engine.verify_frame(parsed, trust)?;
             if let Some(&(winner, round)) = stored.pruned_slots.get(&msg.slot) {
                 if (msg.sender != engine.owner() && !engine.trusts_in_any_view(msg.sender))
                     || !sync::proves(&msg.body, winner, round)
@@ -4131,7 +4440,13 @@ impl<'a> SlotsEngine<'a> {
                 deferred_proofs.push((msg, frame));
                 continue;
             }
-            if engine.load(msg, &mut store)? {
+            let is_fetched_amendment = matches!(msg.body, MessageBody::Amendment(_));
+            let next_index = engine.frames.len();
+            if engine.load(msg, next_index, &mut store)? {
+                if is_fetched_amendment {
+                    engine.fetched_amendments += 1;
+                    engine.prune_amendments_dirty = true;
+                }
                 engine.frames.push(frame.clone());
             }
         }
@@ -4233,21 +4548,28 @@ impl<'a> SlotsEngine<'a> {
             }
             engine.evaluate_stamp(k, v, &mut out)?;
         }
+        let mut dropped_coin_indices = Vec::new();
         for (index, msg) in coins {
             // Our durable COINs still witness decisions for historical key
             // sets. A removal must invalidate buffered peer mail only.
             if msg.sender != engine.owner() && (msg.slot == 0 || engine.coin_support(&msg).is_err())
             {
                 engine.frames[index].clear();
+                dropped_coin_indices.push(index);
                 engine.log_revision = 1;
             }
         }
-        engine.frames.retain(|f| !f.is_empty());
+        if !dropped_coin_indices.is_empty() {
+            engine.frames.retain(|f| !f.is_empty());
+            for idx in engine.check_frames.values_mut() {
+                *idx -= dropped_coin_indices.partition_point(|&d| d < *idx);
+            }
+        }
         engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
         engine.relay_pruned_proofs(&mut out)?;
         for (msg, frame) in deferred_proofs {
             if engine.is_proof(&msg) {
-                engine.late_proof(&msg, frame)?;
+                out.extend(engine.late_proof(&msg, frame)?);
             } else if engine
                 .state
                 .views
@@ -4260,6 +4582,12 @@ impl<'a> SlotsEngine<'a> {
             } else {
                 return Err(Error::InconsistentLog);
             }
+        }
+        // Any frame reordering, deduplication, relay emission, or drop during
+        // recovery changes live frame order relative to `stored_frames`.
+        // Mark `log_revision = 1` so runtime startup persists the canonical order.
+        if engine.frames != stored.stored_frames {
+            engine.log_revision = 1;
         }
         engine.advance_time(engine.last_check_t().unwrap_or_default());
         for (pair, sender) in store.mentions {
@@ -4321,7 +4649,12 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
-    fn load(&mut self, msg: Message, store: &mut StoredVotes) -> Result<bool, Error> {
+    fn load(
+        &mut self,
+        msg: Message,
+        frame_index: usize,
+        store: &mut StoredVotes,
+    ) -> Result<bool, Error> {
         use MessageBody::*;
         let sender = msg.sender;
         let k = msg.slot;
@@ -4350,7 +4683,7 @@ impl<'a> SlotsEngine<'a> {
                 Ok(true)
             }
             Check { time, pairs } => {
-                if !self.record_check(sender, *time, pairs, true)? {
+                if !self.record_check(sender, *time, pairs, frame_index, true)? {
                     return Ok(false);
                 }
                 store

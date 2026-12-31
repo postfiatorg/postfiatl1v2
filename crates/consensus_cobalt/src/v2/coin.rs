@@ -507,6 +507,7 @@ impl SlotsEngine<'_> {
         }
         let mut mail = BTreeMap::new();
         for frame in &self.frames {
+            self.record_parsed_frame();
             let msg = ParsedFrame::parse_run(frame, &|bytes| {
                 book.keys.keys().any(|k| k.as_bytes() == bytes) || (self.check)(bytes)
             })?
@@ -522,6 +523,7 @@ impl SlotsEngine<'_> {
             };
             // The signed envelope was checked on load. Former trusted relays
             // can remain in the log, but cannot vote under a replacement view.
+            self.record_coin_check();
             let checked = book.verify(&msg)?;
             if msg.sender != self.owner()
                 && !book.participant(pk, msg.sender)
@@ -799,6 +801,7 @@ impl SlotsEngine<'_> {
         }
         // Only a supported coin or a reclamation can change other log entries.
         let stage = self.coin_support(msg)? || self.over_limit(msg.sender, frame);
+        self.record_coin_check();
         let checked = book.verify(msg)?;
         let append = |next: &mut Self| {
             let inserted = next.record_coin_mail(k, msg.sender, (tag, pk.clone()), checked);

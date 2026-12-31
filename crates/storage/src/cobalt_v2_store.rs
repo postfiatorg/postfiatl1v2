@@ -286,6 +286,7 @@ pub struct CobaltV2DiskStore {
     root: PathBuf,
     lock: File,
     fresh: bool,
+    written_bytes: u64,
 }
 
 fn ensure_directory(path: &Path) -> io::Result<()> {
@@ -347,7 +348,12 @@ impl CobaltV2DiskStore {
             lock.try_lock()?;
             lock
         };
-        let store = Self { root, lock, fresh };
+        let store = Self {
+            root,
+            lock,
+            fresh,
+            written_bytes: 0,
+        };
         // Never promote a temporary file, even one with a valid checksum.
         match fs::remove_file(store.root.join(TEMP)) {
             Ok(()) => File::open(&store.root)?.sync_all()?,
@@ -358,6 +364,11 @@ impl CobaltV2DiskStore {
             store.load_existing()?;
         }
         Ok(store)
+    }
+
+    /// Total serialized snapshot bytes written across durable commits on this handle.
+    pub fn written_bytes(&self) -> u64 {
+        self.written_bytes
     }
 
     pub fn load(&self) -> io::Result<CobaltV2Snapshot> {
@@ -394,6 +405,9 @@ impl CobaltV2DiskStore {
             file.write_all(&data)?;
             file.write_all(&checksum)
         })?;
+        self.written_bytes = self
+            .written_bytes
+            .saturating_add((data.len() + checksum.len()) as u64);
         if self.fresh {
             // The snapshot alone is already a claim and can be reopened.
             // Keep the directory locked until the permanent lock takes over.
