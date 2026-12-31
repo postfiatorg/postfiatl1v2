@@ -1730,22 +1730,33 @@ fn real_prune_skips_redundant_sig_verifies_and_matches_cold_recovery() {
         "in-memory prune rebuild must not re-verify already-authenticated ML-DSA-87 frames"
     );
 
-    // Emit a CHECK at z + STEP, advance z, and prune the expired CHECK.
+    // Emit a CHECK at z + STEP, advance z, and prune the expired CHECK in place.
     let next_z = z + STEP;
     assert!(!n.tick(next_z).unwrap().is_empty());
     assert!(n.mark_block_final_changed(next_z, []).unwrap());
-    let verifies_before_check_prune = n.sig_verify_count();
-    let rebuilds_before_check_prune = n.rebuild_count();
+    let before_check_prune = n.metrics();
     assert_eq!(
         n.prune_finalized_outcome().unwrap(),
-        PruneOutcome::Compacted
+        PruneOutcome::ChecksDropped
     );
-    assert_eq!(n.rebuild_count(), rebuilds_before_check_prune + 1);
+    let after_check_prune = n.metrics();
     assert_eq!(
-        n.sig_verify_count(),
-        verifies_before_check_prune,
-        "CHECK prune rebuild must not re-verify retained proof frames"
+        after_check_prune.rebuilds, before_check_prune.rebuilds,
+        "expired CHECK drop must not rebuild the engine"
     );
+    assert_eq!(
+        after_check_prune.parsed_frames, before_check_prune.parsed_frames,
+        "expired CHECK drop must not reparse retained frames"
+    );
+    assert_eq!(
+        after_check_prune.coin_checks, before_check_prune.coin_checks,
+        "expired CHECK drop must not recheck coin shares"
+    );
+    assert_eq!(
+        after_check_prune.sig_verifies, before_check_prune.sig_verifies,
+        "expired CHECK drop must not re-verify signatures"
+    );
+    n.assert_speculation_consistent();
 
     // Cold recovery from the pruned StoredState MUST still perform full ML-DSA-87
     // verification and produce the exact same full memory snapshot.
@@ -1913,20 +1924,31 @@ fn prune_work_per_block_is_zero_sig_checks_at_0_50_100_slots_and_survives_mid_pr
             assert_eq!(n.sig_verify_count(), v0);
             assert_eq!(n.rebuild_count(), r0);
 
-            // 2. Real CHECK-pruning block advancing Z by STEP: 0 signature checks on retained proofs.
+            // 2. Real CHECK-pruning block advancing Z by STEP (with both own and peer CHECKs):
+            // 0 rebuilds, 0 parsed frames, 0 coin checks, 0 signature checks.
             *z += STEP;
             assert!(!n.tick(*z).unwrap().is_empty());
+            let peer_check = frame(
+                1,
+                0,
+                Check {
+                    time: *z,
+                    pairs: vec![],
+                },
+            );
+            assert!(n.receive(&peer_check).unwrap().is_empty());
             assert!(n.mark_block_final_changed(*z, []).unwrap());
-            let v1 = n.sig_verify_count();
+            let m1 = n.metrics();
             assert_eq!(
                 n.prune_finalized_outcome().unwrap(),
-                PruneOutcome::Compacted
+                PruneOutcome::ChecksDropped
             );
+            let m2 = n.metrics();
             assert_eq!(
-                n.sig_verify_count(),
-                v1,
-                "CHECK prune at {expected_slots} finished slots must perform 0 signature checks"
+                m2, m1,
+                "CHECK prune at {expected_slots} finished slots must perform 0 rebuilds, 0 parses, 0 coin checks, and 0 sig checks"
             );
+            n.assert_speculation_consistent();
 
             // 3. Cold VerifyAll replay produces the exact same full memory snapshot.
             let stored = n.stored_state();
@@ -2040,4 +2062,160 @@ fn prune_work_per_block_is_zero_sig_checks_at_0_50_100_slots_and_survives_mid_pr
     );
     assert_eq!(restarted.sig_verify_count(), v_before_100);
     assert_zero_sig_work_and_equiv(&mut restarted, &mut current_z, 100);
+}
+
+#[test]
+fn final_matches_o1_equals_naive_across_list_ratify_orders_mismatch_rollback_and_restart() {
+    let mut n = node(0, uniform(0));
+    let a1 = fee(1, START, 1);
+    let a2 = fee(2, a1.digest().unwrap(), 2);
+    let a3 = fee(3, a2.digest().unwrap(), 3);
+    let v1 = val(&a1, STEP);
+    let v2 = val(&a2, 2 * STEP);
+    let v3 = val(&a3, 2 * STEP); // Same timestamp as v2.
+
+    let check_all_z = |eng: &SlotsEngine<'_>| {
+        for z in [STEP, 2 * STEP, 3 * STEP] {
+            assert_eq!(
+                eng.final_matches(z),
+                eng.final_matches_naive(z),
+                "final_matches mismatch at z={z}"
+            );
+        }
+    };
+
+    check_all_z(&n);
+    // 1. Ratify slot 1 before listing it.
+    n.propose(a1.clone()).unwrap();
+    proof(&mut n, 1, v1);
+    assert!(!n.final_matches(STEP));
+    check_all_z(&n);
+
+    // 2. List slot 1 -> now matches at STEP.
+    n.mark_block_final(STEP, [(1, v1)]).unwrap();
+    assert!(n.final_matches(STEP));
+    check_all_z(&n);
+
+    // 3. List slot 2 BEFORE ratifying it -> does not match until ratified.
+    n.mark_block_final(2 * STEP, [(2, v2)]).unwrap();
+    assert!(!n.final_matches(2 * STEP));
+    check_all_z(&n);
+
+    // 4. Ratify slot 2 -> now matches at 2*STEP.
+    n.propose(a2.clone()).unwrap();
+    proof(&mut n, 2, v2);
+    assert!(n.final_matches(2 * STEP));
+    check_all_z(&n);
+
+    // 5. Ratify slot 3 at same time 2*STEP with an injected stage rollback first.
+    n.propose(a3.clone()).unwrap();
+    n.set_fail_after_stage_ops(Some(1));
+    let _ = n.receive(&frame(
+        1,
+        3,
+        Accept {
+            amendment_digest: v3.amendment_digest,
+            time: v3.time,
+        },
+    ));
+    n.set_fail_after_stage_ops(None);
+    check_all_z(&n);
+    proof(&mut n, 3, v3);
+    // Slot 3 is ratified at 2*STEP but unlisted -> false at 2*STEP, true at STEP!
+    assert!(n.final_matches(STEP));
+    assert!(!n.final_matches(2 * STEP));
+    check_all_z(&n);
+
+    // 6. List slot 3 -> matches at 2*STEP and 3*STEP; verify after cold restart too.
+    n.mark_block_final(2 * STEP, [(3, v3)]).unwrap();
+    assert!(n.final_matches(2 * STEP));
+    check_all_z(&n);
+    let stored = n.stored_state();
+    let (reloaded, _) = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &[],
+        &stored,
+        &|_| true,
+        2 * STEP,
+    )
+    .unwrap();
+    check_all_z(&reloaded);
+}
+
+#[test]
+fn dropping_last_non_empty_check_compacts_orphaned_fetched_amendment() {
+    use crate::v2::sync::PruneOutcome;
+    let mut n = node(0, uniform(0));
+    let a1 = fee(1, START, 1);
+    let a2 = fee(2, a1.digest().unwrap(), 2);
+    let d2 = a2.digest().unwrap();
+    let v1 = val(&a1, STEP);
+    n.propose(a1).unwrap();
+    proof(&mut n, 1, v1);
+    n.mark_block_final(STEP, [(1, v1)]).unwrap();
+    n.prune_finalized().unwrap();
+
+    // Inject an already-recovered snapshot holding a fetched Amendment(a2) referenced ONLY by
+    // an own CHECK at 2*STEP, with prune_amendments_dirty cleared by an earlier prune at STEP.
+    let mut stored = n.stored_state();
+    let orphan = frame(1, 0, Amendment(a2));
+    let own_check = frame(
+        0,
+        0,
+        Check {
+            time: 2 * STEP,
+            pairs: vec![(2, d2)],
+        },
+    );
+    stored.stored_frames.push(orphan.clone());
+    stored.stored_frames.push(own_check.clone());
+    stored.pending.insert((2, d2));
+    let (mut restored, _) = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &[],
+        &stored,
+        &|_| true,
+        2 * STEP,
+    )
+    .unwrap();
+    // Prune at STEP keeps both own_check (2*STEP > STEP) and orphan (referenced by own_check),
+    // clearing prune_amendments_dirty.
+    assert_eq!(
+        restored.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Unchanged
+    );
+    assert!(restored.stored_messages().contains(&orphan));
+
+    // Simulate pending cleared while own_check(2*STEP) remains the sole reference to orphan:
+    // drop pending entry via a cold reload without pending (same as after slot 2 loses/evicts).
+    let mut stored2 = restored.stored_state();
+    stored2.pending.clear();
+    stored2.slots_with_valid_value.insert(2);
+    let (mut restored2, _) = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &[],
+        &stored2,
+        &|_| true,
+        2 * STEP,
+    )
+    .unwrap();
+    // At STEP, own_check(2*STEP) keeps orphan referenced -> clears prune_amendments_dirty.
+    assert_eq!(
+        restored2.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Unchanged
+    );
+    assert!(restored2.stored_messages().contains(&orphan));
+
+    // Now advance Z to 2*STEP: dropping non-empty own_check while fetched_amendments > 0
+    // MUST compact out the now-unreferenced fetched Amendment too (no permanent leak).
+    restored2.mark_block_final(2 * STEP, []).unwrap();
+    assert_eq!(
+        restored2.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    assert!(!restored2.stored_messages().contains(&own_check));
+    assert!(!restored2.stored_messages().contains(&orphan));
 }

@@ -27,7 +27,9 @@ use postfiat_network::cobalt_v2::{
     ChargeResult, CobaltV2Transport, PeerCharge, ReceivedFrame, SingleTarget, TransportConfig,
     MAX_OPEN_SINGLES,
 };
-use postfiat_storage::cobalt_v2_store::{CobaltV2DiskStore, CobaltV2Snapshot, Value as DiskValue};
+use postfiat_storage::cobalt_v2_store::{
+    CobaltV2Delta, CobaltV2DiskStore, CobaltV2Snapshot, Value as DiskValue,
+};
 use serde::{Deserialize, Serialize};
 
 fn invalid(error: Error) -> io::Error {
@@ -250,6 +252,7 @@ pub struct CoinNodeConfig {
 pub const NEVER_RESTORE_OLD_STORE_WARNING: &str =
     "Never restore an older Cobalt store or backup under the same validator ID.";
 pub const MAX_IN_FLIGHT_TEXTS: usize = 8;
+const MAX_TAIL_ENTRIES: usize = 64;
 
 pub struct NodeConfig {
     pub initial_now_ms: Option<u64>,
@@ -430,6 +433,11 @@ pub struct CobaltV2Node<'a> {
     // Only frames already authenticated and stored are safe to skip.
     stored: BTreeSet<[u8; 32]>,
     indexed_revision: u64,
+    // Exact engine snapshot dimensions last committed to `self.store`, so delta
+    // commits never skip uncommitted frames or non-tail state changes.
+    committed_frames_len: usize,
+    committed_log_revision: u64,
+    committed_non_tail_revision: u64,
     missing_keys: BTreeSet<ValidatorId>,
     in_flight_texts: BTreeMap<Digest, SocketAddr>,
     last_text: Option<Digest>,
@@ -513,8 +521,9 @@ impl<'a> CobaltV2Node<'a> {
         let genesis_first_time = config.genesis.first_time;
         let now_ms = config.initial_now_ms.unwrap_or(genesis_first_time);
         let fresh = existing.is_none();
-        let (mut engine, mut sends, loaded_keys) = if let Some(state) = existing {
+        let (mut engine, mut sends, loaded_keys, loaded_frames) = if let Some(state) = existing {
             let loaded_keys = state.known_keys.len();
+            let loaded_frames = state.stored_frames.len();
             if state
                 .views
                 .first()
@@ -531,7 +540,7 @@ impl<'a> CobaltV2Node<'a> {
                 now_ms,
             )
             .map_err(invalid)?;
-            (engine, sends, loaded_keys)
+            (engine, sends, loaded_keys, loaded_frames)
         } else {
             let mut engine = SlotsEngine::new(
                 config.view,
@@ -542,7 +551,7 @@ impl<'a> CobaltV2Node<'a> {
             )
             .map_err(invalid)?;
             engine.advance_time(now_ms);
-            (engine, Vec::new(), 0)
+            (engine, Vec::new(), 0, 0)
         };
         if let Some(coin) = config.coin {
             let view = engine.view_for_slot(1);
@@ -572,6 +581,8 @@ impl<'a> CobaltV2Node<'a> {
         transport.set_active_coin_keys(engine.slot_state().coin_keys.len());
         // Only the first snapshot claims a new identity. Configuration,
         // coin loading and binding failures leave the reservation retryable.
+        let initial_log_revision = engine.log_revision();
+        let initial_non_tail_revision = engine.non_tail_revision();
         let mut node = Self {
             engine,
             peer_marks: PeerMarks::default(),
@@ -597,6 +608,9 @@ impl<'a> CobaltV2Node<'a> {
             halted: false,
             stored: BTreeSet::new(),
             indexed_revision: 0,
+            committed_frames_len: loaded_frames,
+            committed_log_revision: initial_log_revision,
+            committed_non_tail_revision: initial_non_tail_revision,
             missing_keys: BTreeSet::new(),
             in_flight_texts: BTreeMap::new(),
             last_text: None,
@@ -605,6 +619,7 @@ impl<'a> CobaltV2Node<'a> {
         };
         if fresh
             || node.engine.log_revision() != 0
+            || node.engine.stored_messages().len() != loaded_frames
             || sends.iter().any(|s| s.recipient.is_none())
             || node.engine.known_keys().len() != loaded_keys
         {
@@ -630,6 +645,9 @@ impl<'a> CobaltV2Node<'a> {
 
     pub fn engine(&self) -> &SlotsEngine<'a> {
         &self.engine
+    }
+    pub fn store_written_bytes(&self) -> u64 {
+        self.store.written_bytes()
     }
     pub fn traffic(&self) -> &Traffic {
         &self.traffic
@@ -678,6 +696,9 @@ impl<'a> CobaltV2Node<'a> {
         self.halted = true;
         let snapshot = encode_snapshot(self.engine.stored_state()).map_err(invalid)?;
         self.store.commit(&snapshot)?;
+        self.committed_frames_len = snapshot.frames.len();
+        self.committed_log_revision = self.engine.log_revision();
+        self.committed_non_tail_revision = self.engine.non_tail_revision();
         self.transport
             .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
         let keys = self.engine.known_keys();
@@ -708,6 +729,162 @@ impl<'a> CobaltV2Node<'a> {
         Ok(())
     }
 
+    fn commit_append_delta(
+        &mut self,
+        sends: Vec<Outbound>,
+        append_start: usize,
+        index_start: usize,
+    ) -> io::Result<()> {
+        let current_len = self.engine.stored_messages().len();
+        if !self.store.can_commit_delta()
+            || append_start != self.committed_frames_len
+            || self.engine.log_revision() != self.committed_log_revision
+            || self.engine.non_tail_revision() != self.committed_non_tail_revision
+            || current_len < append_start
+            || self.store.active_tail_len() + (current_len - append_start) > MAX_TAIL_ENTRIES
+        {
+            return self.commit(sends, index_start);
+        }
+        let append_frames = &self.engine.stored_messages()[append_start..];
+        self.halted = true;
+        self.store.commit_delta(&CobaltV2Delta {
+            remove_live_indices: &[],
+            append_frames,
+            used_through: self.engine.used_through(),
+            final_block_z: self.engine.final_block_z(),
+            pruned_checks_through: self.engine.pruned_checks_through(),
+            last_pruned_check: self.engine.last_pruned_check(),
+        })?;
+        self.committed_frames_len = current_len;
+        self.transport
+            .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
+        let keys = self.engine.known_keys();
+        if self.key_count != keys.len() {
+            self.transport
+                .set_known_keys(keys.values().map(Box::as_ref))?;
+            self.key_count = keys.len();
+        }
+        if let Some(hook) = &mut self.after_commit_before_send {
+            let snapshot = encode_snapshot(self.engine.stored_state()).map_err(invalid)?;
+            hook(&snapshot, &sends);
+        }
+        let index_start = self.index_start(index_start);
+        self.stored.extend(
+            self.engine.stored_messages()[index_start..]
+                .iter()
+                .map(|b| sha3_256_bytes(b)),
+        );
+        self.halted = false;
+        for addr in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.send_cursor(addr)?;
+        }
+        for send in sends {
+            if send.recipient.is_none() {
+                self.broadcast(&send.frame)?;
+            }
+        }
+        self.fill_text_window()?;
+        Ok(())
+    }
+
+    fn commit_prepared(
+        &mut self,
+        prepared: postfiat_consensus_cobalt::v2::sync::PreparedMarkAndPrune<'a>,
+    ) -> io::Result<()> {
+        use postfiat_consensus_cobalt::v2::sync::{PreparedPersistence, PruneOutcome};
+        match prepared.persistence() {
+            PreparedPersistence::None => {
+                let (outcome, dropped_hashes) = self.engine.apply_prepared_mark_and_prune(prepared);
+                debug_assert_eq!(outcome, PruneOutcome::Unchanged);
+                debug_assert!(dropped_hashes.is_empty());
+                Ok(())
+            }
+            PreparedPersistence::Delta(delta)
+                if self.store.can_commit_delta()
+                    && self.committed_frames_len == self.engine.stored_messages().len()
+                    && self.committed_log_revision == self.engine.log_revision()
+                    && self.committed_non_tail_revision == self.engine.non_tail_revision()
+                    && self.store.active_tail_len() + delta.remove_live_indices.len()
+                        <= MAX_TAIL_ENTRIES =>
+            {
+                self.halted = true;
+                self.store.commit_delta(&CobaltV2Delta {
+                    remove_live_indices: &delta.remove_live_indices,
+                    append_frames: &[],
+                    used_through: delta.used_through,
+                    final_block_z: delta.final_block_z,
+                    pruned_checks_through: delta.pruned_checks_through,
+                    last_pruned_check: delta.last_pruned_check,
+                })?;
+                let prev_rev = self.engine.log_revision();
+                let (outcome, dropped_hashes) = self.engine.apply_prepared_mark_and_prune(prepared);
+                debug_assert_ne!(outcome, PruneOutcome::Compacted);
+                debug_assert_eq!(self.key_count, self.engine.known_keys().len());
+                self.committed_frames_len = self.engine.stored_messages().len();
+                debug_assert_eq!(self.committed_log_revision, self.engine.log_revision());
+                debug_assert_eq!(
+                    self.committed_non_tail_revision,
+                    self.engine.non_tail_revision()
+                );
+                if !dropped_hashes.is_empty() && self.indexed_revision == prev_rev {
+                    for hash in dropped_hashes {
+                        self.stored.remove(&hash);
+                    }
+                }
+                if let Some(hook) = &mut self.after_commit_before_send {
+                    let snapshot = encode_snapshot(self.engine.stored_state()).map_err(invalid)?;
+                    hook(&snapshot, &[]);
+                }
+                self.halted = false;
+                for addr in self.peers.keys().copied().collect::<Vec<_>>() {
+                    self.send_cursor(addr)?;
+                }
+                self.fill_text_window()?;
+                Ok(())
+            }
+            PreparedPersistence::Delta(_) | PreparedPersistence::Full(_) => {
+                let snapshot =
+                    encode_snapshot(prepared.full_stored_state(&self.engine)).map_err(invalid)?;
+                self.halted = true;
+                self.store.commit(&snapshot)?;
+                let prev_rev = self.engine.log_revision();
+                let (outcome, dropped_hashes) = self.engine.apply_prepared_mark_and_prune(prepared);
+                debug_assert_eq!(snapshot.frames.len(), self.engine.stored_messages().len());
+                self.committed_frames_len = snapshot.frames.len();
+                self.committed_log_revision = self.engine.log_revision();
+                self.committed_non_tail_revision = self.engine.non_tail_revision();
+                self.transport
+                    .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
+                let keys = self.engine.known_keys();
+                if self.key_count != keys.len() {
+                    self.transport
+                        .set_known_keys(keys.values().map(Box::as_ref))?;
+                    self.key_count = keys.len();
+                }
+                if outcome == PruneOutcome::Compacted {
+                    self.stored.clear();
+                    self.indexed_revision = self.engine.log_revision();
+                    self.stored
+                        .extend(snapshot.frames.iter().map(|b| sha3_256_bytes(b)));
+                } else if !dropped_hashes.is_empty() && self.indexed_revision == prev_rev {
+                    for hash in dropped_hashes {
+                        self.stored.remove(&hash);
+                    }
+                }
+                self.refresh_members();
+                if let Some(hook) = &mut self.after_commit_before_send {
+                    hook(&snapshot, &[]);
+                }
+                self.halted = false;
+                for addr in self.peers.keys().copied().collect::<Vec<_>>() {
+                    self.send_cursor(addr)?;
+                }
+                self.fill_text_window()?;
+                Ok(())
+            }
+        }
+    }
+
     pub fn propose(&mut self, a: Amendment) -> io::Result<()> {
         self.change(|e| e.propose(a))
     }
@@ -735,11 +912,24 @@ impl<'a> CobaltV2Node<'a> {
             ));
         }
         let start = self.engine.stored_messages().len();
+        let before_non_tail = self.engine.non_tail_revision();
+        let before_log = self.engine.log_revision();
         let sends = self.tick_step(now_ms)?;
-        if sends.is_empty() {
+        if sends.is_empty()
+            && self.engine.stored_messages().len() == start
+            && self.engine.non_tail_revision() == before_non_tail
+            && self.engine.log_revision() == before_log
+        {
             return Ok(());
         }
-        self.commit(sends, start)
+        if self.engine.non_tail_revision() == before_non_tail
+            && self.engine.log_revision() == before_log
+            && self.engine.stored_messages().len() >= start
+        {
+            self.commit_append_delta(sends, start, start)
+        } else {
+            self.commit(sends, start)
+        }
     }
 
     fn tick_step(&mut self, now_ms: u64) -> io::Result<Vec<Outbound>> {
@@ -871,32 +1061,28 @@ impl<'a> CobaltV2Node<'a> {
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> io::Result<()> {
         self.running()?;
-        let changed = self
+        let prepared = self
             .engine
-            .mark_block_final_changed(z, listed)
+            .prepare_mark_block_final(z, listed)
             .map_err(invalid)?;
-        if !changed {
-            return Ok(());
-        }
-        let start = self.engine.stored_messages().len();
-        self.commit(Vec::new(), start)?;
-        self.refresh_members();
-        Ok(())
+        self.commit_prepared(prepared)
     }
     pub fn prune_finalized(&mut self) -> io::Result<()> {
-        use postfiat_consensus_cobalt::v2::sync::PruneOutcome;
         self.running()?;
-        match self.engine.prune_finalized_outcome().map_err(invalid)? {
-            PruneOutcome::Unchanged => Ok(()),
-            PruneOutcome::MetadataOnly => {
-                let start = self.engine.stored_messages().len();
-                self.commit(Vec::new(), start)
-            }
-            PruneOutcome::Compacted => {
-                self.refresh_members();
-                self.replace_log(Vec::new())
-            }
-        }
+        let prepared = self.engine.prepare_prune_finalized().map_err(invalid)?;
+        self.commit_prepared(prepared)
+    }
+    pub fn mark_block_final_and_prune(
+        &mut self,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> io::Result<()> {
+        self.running()?;
+        let prepared = self
+            .engine
+            .prepare_mark_block_final_and_prune(z, listed)
+            .map_err(invalid)?;
+        self.commit_prepared(prepared)
     }
 
     fn replace_log(&mut self, sends: Vec<Outbound>) -> io::Result<()> {
@@ -1311,6 +1497,9 @@ impl<'a> CobaltV2Node<'a> {
         // Both sides must send the interrupted or fresh cursor first.
         self.sync(&new)?;
         self.redial_missing();
+        let before_frames_len = self.engine.stored_messages().len();
+        let before_non_tail = self.engine.non_tail_revision();
+        let before_log = self.engine.log_revision();
         let mut dirty = false;
         let mut pending_sends = Vec::new();
         for mut received in incoming {
@@ -1369,7 +1558,14 @@ impl<'a> CobaltV2Node<'a> {
         }
         self.retain_connected();
         if dirty || !pending_sends.is_empty() {
-            self.commit(pending_sends, start)?;
+            if self.engine.non_tail_revision() == before_non_tail
+                && self.engine.log_revision() == before_log
+                && self.engine.stored_messages().len() >= before_frames_len
+            {
+                self.commit_append_delta(pending_sends, before_frames_len, start)?;
+            } else {
+                self.commit(pending_sends, start)?;
+            }
         } else {
             for addr in self.peers.keys().copied().collect::<Vec<_>>() {
                 self.send_cursor(addr)?;
@@ -5031,32 +5227,444 @@ mod tests {
         let counter = commits.clone();
         node.after_commit_before_send = Some(Box::new(move |_, _| counter.set(counter.get() + 1)));
 
-        // First finalization & prune each change durable state -> 1 commit each.
+        // First finalization & prune each change durable state -> 1 commit each, 1 rebuild on slot prune.
+        let rebuilds_before_slot_prune = node.engine().metrics().rebuilds;
         node.mark_block_final(2 * STEP, [(1, v)]).unwrap();
         assert_eq!(commits.get(), 1);
+        assert_eq!(node.engine().metrics().rebuilds, rebuilds_before_slot_prune);
         node.prune_finalized().unwrap();
         assert_eq!(commits.get(), 2);
+        assert_eq!(
+            node.engine().metrics().rebuilds,
+            rebuilds_before_slot_prune + 1
+        );
 
-        // Repeated no-op L1 blocks must perform ZERO disk commits.
+        // Repeated no-op L1 blocks must perform ZERO rebuilds, ZERO parses, ZERO coin checks,
+        // ZERO signature checks, and ZERO disk commits / written bytes.
+        let metrics_before_noop = node.engine().metrics();
+        let written_before_noop = node.store_written_bytes();
         for _ in 0..10 {
             node.mark_block_final(2 * STEP, []).unwrap();
             node.mark_block_final(2 * STEP, [(1, v)]).unwrap();
             node.prune_finalized().unwrap();
+            node.mark_block_final_and_prune(2 * STEP, []).unwrap();
+            node.mark_block_final_and_prune(2 * STEP, [(1, v)]).unwrap();
         }
         assert_eq!(commits.get(), 2);
+        assert_eq!(node.engine().metrics(), metrics_before_noop);
+        assert_eq!(node.store_written_bytes(), written_before_noop);
 
-        // Advancing z with no CHECKs still persists pruned_checks_through cleanly.
+        // Advancing z with an expired CHECK via combined mark_block_final_and_prune does
+        // 1 commit, 0 rebuilds, 0 parsed frames, 0 coin checks, and 0 signature checks.
+        node.tick(3 * STEP).unwrap();
+        let commits_before_z = commits.get();
+        let metrics_before_z = node.engine().metrics();
+        node.mark_block_final_and_prune(3 * STEP, []).unwrap();
+        assert_eq!(commits.get(), commits_before_z + 1);
+        assert_eq!(node.engine().metrics(), metrics_before_z);
+
+        // Repeating at 3*STEP is a zero-work no-op.
+        let written_after_z = node.store_written_bytes();
         node.mark_block_final(3 * STEP, []).unwrap();
-        assert_eq!(commits.get(), 3);
         node.prune_finalized().unwrap();
-        assert_eq!(commits.get(), 4);
-        node.mark_block_final(3 * STEP, []).unwrap();
-        node.prune_finalized().unwrap();
-        assert_eq!(commits.get(), 4);
+        node.mark_block_final_and_prune(3 * STEP, []).unwrap();
+        assert_eq!(commits.get(), commits_before_z + 1);
+        assert_eq!(node.engine().metrics(), metrics_before_z);
+        assert_eq!(node.store_written_bytes(), written_after_z);
 
         let expected = node.engine().stored_state();
         drop(node);
         let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         assert_eq!(reopened.engine().stored_state(), expected);
+    }
+
+    #[test]
+    fn per_block_work_and_written_bytes_are_constant_at_0_50_100_slots_with_z_advancing_and_coin_book(
+    ) {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, remote) = (signer(92), signer(93));
+        let dir = tempfile::tempdir().unwrap();
+        let secret = CoinSecretShare::from_bytes(&[7u8; 32]).unwrap();
+        let key = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        let (_cfg0, subset_digest) = coin_config(&owner, &remote, dir.path(), &key);
+        let make_cfg = || {
+            let (mut cfg, _) = coin_config(&owner, &remote, dir.path(), &key);
+            cfg.view = TrustView::new(
+                cfg.view.chain.clone(),
+                id(&owner),
+                1,
+                1,
+                vec![EssentialSubset::new(vec![id(&remote)], 0, 1).unwrap()],
+            )
+            .unwrap();
+            cfg.genesis.catalog.switches.insert("flag".into(), false);
+            cfg
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let chain = node.engine().view_for_slot(1).chain.clone();
+
+        let mut prev = node.engine().slot_state().previous;
+        let mut next_slot = 1u64;
+        let mut current_z = STEP;
+
+        // Seed base finality at STEP so all three checkpoints exercise steady-state Z advances.
+        node.mark_block_final_and_prune(current_z, []).unwrap();
+
+        let mut measurements = Vec::new();
+        for target_slots in [0usize, 50, 100] {
+            let mut newly_listed = Vec::new();
+            while node.engine().stored_state().pruned_slots.len() + newly_listed.len()
+                < target_slots
+            {
+                let k = next_slot;
+                next_slot += 1;
+                current_z += STEP;
+                let a = Amendment {
+                    chain: chain.clone(),
+                    slot: k,
+                    previous: prev,
+                    body: AmendmentBody::RuleSwitch {
+                        name: "flag".into(),
+                        enabled: k % 2 == 1,
+                    },
+                };
+                let d = a.digest().unwrap();
+                let v = Value {
+                    amendment_digest: d,
+                    time: current_z,
+                };
+                node.propose(a.clone()).unwrap();
+                // Deliver a complete COB-19 proof for slot k so it ratifies and prunes cleanly.
+                let accept = encoded(
+                    &remote,
+                    k,
+                    MessageBody::Accept {
+                        amendment_digest: d,
+                        time: current_z,
+                    },
+                );
+                let vfin = encoded(&remote, k, MessageBody::ValueFinish { round: 0, value: v });
+                let bfin = encoded(
+                    &remote,
+                    k,
+                    MessageBody::BinaryFinish {
+                        cob10_round: 0,
+                        round: 0,
+                        bit: true,
+                    },
+                );
+                node.change(|e| {
+                    let mut out = e.receive(&accept)?;
+                    out.extend(e.receive(&vfin)?);
+                    out.extend(e.receive(&bfin)?);
+                    Ok(out)
+                })
+                .unwrap();
+                assert_eq!(node.engine().ratified().get(&k), Some(&v));
+                newly_listed.push((k, v));
+                prev = d;
+            }
+            if !newly_listed.is_empty() {
+                node.mark_block_final_and_prune(current_z, newly_listed)
+                    .unwrap();
+            }
+            assert_eq!(
+                node.engine().stored_state().pruned_slots.len(),
+                target_slots
+            );
+
+            // Store a genuine threshold coin Share on the current open slot so any engine
+            // rebuild (`resume_coin_book`) would invoke BLS12-381 `book.verify` (`coin.rs:581`)
+            // and increment `coin_checks > 0`.
+            let open_slot = target_slots as u64 + 1;
+            let open_tag = Digest::coin_tag(&chain, open_slot, 0, Some(0));
+            let open_share = encoded(
+                &remote,
+                open_slot,
+                MessageBody::Share {
+                    tag: open_tag,
+                    public_key: key.clone(),
+                    subset_digest,
+                    place: 1,
+                    share: secret.sign_tag(&open_tag.0).unwrap(),
+                },
+            );
+            let coins_before_share = node.engine().metrics().coin_checks;
+            node.change(|e| e.receive(&open_share)).unwrap();
+            assert_eq!(
+                node.engine().metrics().coin_checks,
+                coins_before_share + 1,
+                "open-slot Share must exercise CoinBook::verify on ingestion"
+            );
+
+            // Emit an own CHECK and ingest a peer CHECK at `current_z + STEP`, then advance Z
+            // and prune both expired CHECKs in a single `mark_block_final_and_prune` call.
+            current_z += STEP;
+            node.tick(current_z).unwrap();
+            let peer_check = encoded(
+                &remote,
+                0,
+                MessageBody::Check {
+                    time: current_z,
+                    pairs: vec![],
+                },
+            );
+            let append_start = node.engine().stored_messages().len();
+            let before_non_tail = node.engine().non_tail_revision();
+            let before_log = node.engine().log_revision();
+            let sends = node.engine.receive(&peer_check).unwrap();
+            assert_eq!(node.engine().non_tail_revision(), before_non_tail);
+            assert_eq!(node.engine().log_revision(), before_log);
+            node.commit_append_delta(sends, append_start, append_start)
+                .unwrap();
+
+            let before_metrics = node.engine().metrics();
+            let before_written = node.store_written_bytes();
+            node.mark_block_final_and_prune(current_z, []).unwrap();
+            let after_metrics = node.engine().metrics();
+            let after_written = node.store_written_bytes();
+
+            let parsed = after_metrics.parsed_frames - before_metrics.parsed_frames;
+            let coin_checks = after_metrics.coin_checks - before_metrics.coin_checks;
+            let sig_verifies = after_metrics.sig_verifies - before_metrics.sig_verifies;
+            let rebuilds = after_metrics.rebuilds - before_metrics.rebuilds;
+            let written = after_written - before_written;
+            assert_eq!(
+                parsed, 0,
+                "at {target_slots} slots: parsed frames must be 0"
+            );
+            assert_eq!(
+                coin_checks, 0,
+                "at {target_slots} slots: coin checks must be 0"
+            );
+            assert_eq!(
+                sig_verifies, 0,
+                "at {target_slots} slots: sig verifies must be 0"
+            );
+            assert_eq!(rebuilds, 0, "at {target_slots} slots: rebuilds must be 0");
+            assert!(
+                written > 0 && written < 512,
+                "at {target_slots} slots: written bytes ({written}) must be a small constant delta"
+            );
+            measurements.push((parsed, coin_checks, sig_verifies, rebuilds, written));
+
+            // Verify cold restart loads the exact same StoredState at this checkpoint.
+            let expected = node.engine().stored_state();
+            drop(node);
+            node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+            assert_eq!(node.engine().stored_state(), expected);
+        }
+        assert_eq!(
+            measurements[0], measurements[1],
+            "0 vs 50 finished slots per-block work must be identical"
+        );
+        assert_eq!(
+            measurements[1], measurements[2],
+            "50 vs 100 finished slots per-block work must be identical"
+        );
+    }
+
+    #[test]
+    fn failed_prune_commit_halts_without_mutating_engine_or_disconnecting_peers() {
+        let (owner, remote) = (signer(94), signer(95));
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = remote_config(&owner, &remote);
+            cfg.genesis.catalog.switches.insert("flag".into(), false);
+            cfg
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let chain = node.engine().view_for_slot(1).chain.clone();
+        // Install a view for slot 2 that drops `remote` so pruning slot 1 would remove `remote`
+        // from `active_view_members()` and disconnect it in `refresh_members()`.
+        node.install_view(
+            TrustView::new(
+                chain.clone(),
+                id(&owner),
+                2,
+                2,
+                vec![EssentialSubset::new(vec![id(&owner)], 0, 1).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (mut _client, _) = peer(&mut node, &remote);
+        assert_eq!(node.peers().count(), 1);
+
+        let a = Amendment {
+            chain,
+            slot: 1,
+            previous: node.engine().slot_state().previous,
+            body: AmendmentBody::RuleSwitch {
+                name: "flag".into(),
+                enabled: true,
+            },
+        };
+        let d = a.digest().unwrap();
+        let v = Value {
+            amendment_digest: d,
+            time: 2 * STEP,
+        };
+        node.propose(a.clone()).unwrap();
+        // `remote` is the sole member of slot 1's view; deliver its complete proof.
+        let accept = encoded(
+            &remote,
+            1,
+            MessageBody::Accept {
+                amendment_digest: d,
+                time: 2 * STEP,
+            },
+        );
+        let vfin = encoded(&remote, 1, MessageBody::ValueFinish { round: 0, value: v });
+        let bfin = encoded(
+            &remote,
+            1,
+            MessageBody::BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        );
+        node.change(|e| {
+            let mut out = e.receive(&accept)?;
+            out.extend(e.receive(&vfin)?);
+            out.extend(e.receive(&bfin)?);
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(node.engine().ratified().get(&1), Some(&v));
+        node.mark_block_final(2 * STEP, [(1, v)]).unwrap();
+        assert!(!node.engine().is_pruned(1));
+        assert_eq!(node.peers().count(), 1);
+
+        // 1. Fail `prune_finalized()` compaction commit: node must halt, engine() must still
+        // show the pre-prune on-disk state, and the connected peer must not be disconnected.
+        let disk_before = node.engine().stored_state();
+        std::fs::write(dir.path().join("cobalt-v2.snapshot.tmp"), b"busy").unwrap();
+        assert!(node.prune_finalized().is_err());
+        assert!(node.running().is_err());
+        assert_eq!(node.engine().stored_state(), disk_before);
+        assert!(!node.engine().is_pruned(1));
+        assert_eq!(node.peers().count(), 1);
+        drop(node);
+
+        // Reopen, prune cleanly, then test a failed delta commit on `mark_block_final_and_prune`.
+        let mut node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(node.engine().stored_state(), disk_before);
+        node.prune_finalized().unwrap();
+        assert!(node.engine().is_pruned(1));
+        node.tick(3 * STEP).unwrap();
+        let before_delta_fail = node.engine().stored_state();
+        std::fs::write(dir.path().join("cobalt-v2.snapshot.tmp"), b"busy").unwrap();
+        assert!(node.mark_block_final_and_prune(3 * STEP, []).is_err());
+        assert!(node.running().is_err());
+        assert_eq!(node.engine().stored_state(), before_delta_fail);
+        drop(node);
+
+        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(reopened.engine().stored_state(), before_delta_fail);
+    }
+
+    #[test]
+    fn restart_with_deferred_late_proof_before_check_preserves_proof_across_delta_prune() {
+        let (owner, remote1, remote2) = (signer(96), signer(97), signer(98));
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = remote_config(&owner, &remote1);
+            cfg.known_keys
+                .push(remote2.public_key.as_slice().try_into().unwrap());
+            cfg.genesis.catalog.switches.insert("flag".into(), false);
+            cfg
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let chain = node.engine().view_for_slot(1).chain.clone();
+
+        // Install View 2 (first_slot = 2) trusting remote2, then ratify Slot 1 under View 1 (remote1).
+        node.install_view(
+            TrustView::new(
+                chain.clone(),
+                id(&owner),
+                2,
+                2,
+                vec![EssentialSubset::new(vec![id(&remote2)], 0, 1).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let a = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: node.engine().slot_state().previous,
+            body: AmendmentBody::RuleSwitch {
+                name: "flag".into(),
+                enabled: true,
+            },
+        };
+        let d = a.digest().unwrap();
+        let v = Value {
+            amendment_digest: d,
+            time: 2 * STEP,
+        };
+        node.propose(a).unwrap();
+        let accept1 = encoded(
+            &remote1,
+            1,
+            MessageBody::Accept {
+                amendment_digest: d,
+                time: 2 * STEP,
+            },
+        );
+        let vfin1 = encoded(&remote1, 1, MessageBody::ValueFinish { round: 0, value: v });
+        let bfin1 = encoded(
+            &remote1,
+            1,
+            MessageBody::BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        );
+        node.change(|e| {
+            let mut out = e.receive(&accept1)?;
+            out.extend(e.receive(&vfin1)?);
+            out.extend(e.receive(&bfin1)?);
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(node.engine().ratified().get(&1), Some(&v));
+
+        // List Slot 1 at 2*STEP without owner ACCEPT (active(1) remains true so Slot 1 is not
+        // pruned yet), then store remote2's late proof at frames[N] and own CHECK(3*STEP) at
+        // frames[N+1]. On restart, `recover()` defers `remote2`'s proof after the CHECK;
+        // `log_revision = 1` must trigger a canonical commit before any delta removal runs.
+        node.mark_block_final(2 * STEP, [(1, v)]).unwrap();
+        let late_accept2 = encoded(
+            &remote2,
+            1,
+            MessageBody::Accept {
+                amendment_digest: d,
+                time: 2 * STEP,
+            },
+        );
+        node.change(|e| e.receive(&late_accept2)).unwrap();
+        node.tick(3 * STEP).unwrap();
+        let check_3_frame = node.engine().stored_messages().last().unwrap().clone();
+        assert!(node.engine().stored_messages().contains(&late_accept2));
+        drop(node);
+
+        // Restart, then advance Z to 3*STEP via delta `ChecksDropped`: disk MUST drop
+        // `check_3_frame` and preserve `late_accept2` byte-for-byte across another restart.
+        let mut node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert!(node.engine().stored_messages().contains(&late_accept2));
+        node.mark_block_final_and_prune(3 * STEP, []).unwrap();
+        assert!(node.engine().stored_messages().contains(&late_accept2));
+        assert!(!node.engine().stored_messages().contains(&check_3_frame));
+        let expected = node.engine().stored_state();
+        drop(node);
+
+        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(reopened.engine().stored_state(), expected);
+        assert!(reopened.engine().stored_messages().contains(&late_accept2));
+        assert!(!reopened.engine().stored_messages().contains(&check_3_frame));
     }
 }

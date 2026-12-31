@@ -19,9 +19,135 @@ pub enum PruneOutcome {
     /// Only `pruned_checks_through` advanced; `stored_frames` and active views
     /// are unchanged, so callers can persist without re-indexing the log.
     MetadataOnly,
-    /// At least one slot was pruned or at least one frame was compacted out
-    /// and the engine was rebuilt from the compacted snapshot.
+    /// Expired `CHECK` frames were dropped in place without rebuilding the
+    /// engine, reparsing retained frames, or rechecking coin shares.
+    ChecksDropped,
+    /// At least one slot was pruned or compaction rebuilt the engine from
+    /// the compacted snapshot.
     Compacted,
+}
+
+/// Tail-only delta produced by a prepared mark/prune operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedDelta {
+    pub remove_live_indices: Vec<usize>,
+    pub used_through: u64,
+    pub final_block_z: Option<u64>,
+    pub pruned_checks_through: Option<u64>,
+    pub last_pruned_check: Option<u64>,
+}
+
+/// Persistence payload required before applying a [`PreparedMarkAndPrune`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedPersistence {
+    /// Durable state is unchanged; skip disk commit.
+    None,
+    /// Only tail fields changed; commit via `CobaltV2DiskStore::commit_delta`.
+    Delta(PreparedDelta),
+    /// Full `StoredState` changed (new `listed_amendments` or compaction);
+    /// commit via `CobaltV2DiskStore::commit`.
+    Full(Box<StoredState>),
+}
+
+/// Engine state fingerprint captured when preparing a mark/prune transition.
+/// Checked on `full_stored_state` and `apply_prepared_mark_and_prune` so a
+/// stale transition (mutated engine or post-apply reuse) cannot silently apply
+/// mismatched frame indices even in release builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedBaseSnapshot {
+    frames_len: usize,
+    log_revision: u64,
+    non_tail_revision: u64,
+    used_through: u64,
+    final_block_z: Option<u64>,
+    pruned_checks_through: Option<u64>,
+    last_pruned_check: Option<u64>,
+}
+
+impl PreparedBaseSnapshot {
+    fn capture(engine: &SlotsEngine<'_>) -> Self {
+        Self {
+            frames_len: engine.frames.len(),
+            log_revision: engine.log_revision,
+            non_tail_revision: engine.non_tail_revision,
+            used_through: engine.state.used_through,
+            final_block_z: engine.state.final_block_z,
+            pruned_checks_through: engine.state.pruned_checks_through,
+            last_pruned_check: engine.state.last_pruned_check,
+        }
+    }
+
+    fn assert_matches(self, engine: &SlotsEngine<'_>) {
+        assert_eq!(
+            Self::capture(engine),
+            self,
+            "PreparedMarkAndPrune does not match current SlotsEngine state"
+        );
+    }
+}
+
+/// Candidate mark-final / prune transition prepared without mutating live
+/// [`SlotsEngine`] state, so callers can persist before swapping memory.
+pub struct PreparedMarkAndPrune<'a> {
+    base: PreparedBaseSnapshot,
+    mark_z: Option<u64>,
+    new_listed: BTreeMap<u64, Value>,
+    new_used_through: u64,
+    outcome: PruneOutcome,
+    next_pruned_checks_through: Option<u64>,
+    next_last_pruned_check: Option<u64>,
+    drop_checks_cutoff: Option<u64>,
+    dropped_indices: Vec<usize>,
+    clear_dirty_amendments: bool,
+    compacted: Option<Box<SlotsEngine<'a>>>,
+    persistence: PreparedPersistence,
+}
+
+impl PreparedMarkAndPrune<'_> {
+    pub fn outcome(&self) -> PruneOutcome {
+        self.outcome
+    }
+
+    pub fn persistence(&self) -> &PreparedPersistence {
+        &self.persistence
+    }
+
+    /// Build the exact full post-transition `StoredState` without mutating
+    /// `engine` (used when the caller must write a full snapshot instead of a
+    /// tail delta or invoke an inspection hook). Must be called before
+    /// [`SlotsEngine::apply_prepared_mark_and_prune`].
+    pub fn full_stored_state(&self, engine: &SlotsEngine<'_>) -> StoredState {
+        self.base.assert_matches(engine);
+        match &self.persistence {
+            PreparedPersistence::Full(state) => (**state).clone(),
+            PreparedPersistence::None => engine.stored_state(),
+            PreparedPersistence::Delta(delta) => {
+                let mut state = engine.stored_state();
+                if !delta.remove_live_indices.is_empty() {
+                    let mut drop_pos = 0;
+                    let mut write = 0;
+                    for read in 0..state.stored_frames.len() {
+                        if drop_pos < delta.remove_live_indices.len()
+                            && read == delta.remove_live_indices[drop_pos]
+                        {
+                            drop_pos += 1;
+                        } else {
+                            if write != read {
+                                state.stored_frames.swap(write, read);
+                            }
+                            write += 1;
+                        }
+                    }
+                    state.stored_frames.truncate(write);
+                }
+                state.used_through = delta.used_through;
+                state.final_block_z = delta.final_block_z;
+                state.pruned_checks_through = delta.pruned_checks_through;
+                state.last_pruned_check = delta.last_pruned_check;
+                state
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,7 +390,7 @@ impl OpenPortion {
     }
 }
 
-impl SlotsEngine<'_> {
+impl<'a> SlotsEngine<'a> {
     pub fn signed_views(&self) -> &BTreeMap<ValidatorId, SignedTrustView> {
         &self.state.signed_views
     }
@@ -381,6 +507,7 @@ impl SlotsEngine<'_> {
     }
 
     fn stored_message(&self, frame: &[u8]) -> Result<Message, Error> {
+        self.record_parsed_frame();
         Ok(ParsedFrame::parse_run(frame, &|bytes| {
             self.prepared_coin_key(bytes) || (self.check)(bytes)
         })?
@@ -484,6 +611,7 @@ impl SlotsEngine<'_> {
         key: &PublicKey,
         limit: usize,
     ) -> Result<Vec<Outbound>, Error> {
+        self.record_parsed_frame();
         let parsed = ParsedFrame::parse(frame, self.check)?;
         let msg = &parsed.message;
         if !matches!(
@@ -532,6 +660,7 @@ impl SlotsEngine<'_> {
                         || self.state.views.iter().any(|v| v.trusts(id)))
                 {
                     Arc::make_mut(&mut self.keys).insert(id, pk.clone());
+                    self.bump_non_tail_revision();
                 }
                 return Ok(Vec::new());
             }
@@ -569,6 +698,7 @@ impl SlotsEngine<'_> {
                         .is_none_or(|old| v.number > old.view().number)
                 {
                     Arc::make_mut(&mut self.state.signed_views).insert(v.owner, signed);
+                    self.bump_non_tail_revision();
                 }
                 return Ok(Vec::new());
             }
@@ -727,10 +857,178 @@ impl SlotsEngine<'_> {
     }
 
     pub fn prune_finalized_outcome(&mut self) -> Result<PruneOutcome, Error> {
-        let Some(z) = self.state.final_block_z else {
-            return Ok(PruneOutcome::Unchanged);
+        let prepared = self.prepare_prune_finalized()?;
+        let (outcome, _) = self.apply_prepared_mark_and_prune(prepared);
+        Ok(outcome)
+    }
+
+    fn validate_mark_block_final(
+        &self,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<BTreeMap<u64, Value>, Error> {
+        if !z.is_multiple_of(CHECK_INTERVAL_MS)
+            || self.state.final_block_z.is_some_and(|old| z < old)
+        {
+            return Err(Error::InvalidTime);
+        }
+        let mut new_listed = BTreeMap::new();
+        for (k, v) in listed {
+            if k == 0 {
+                return Err(Error::WrongSlot);
+            }
+            if v.time < self.genesis.first_time
+                || !v.time.is_multiple_of(CHECK_INTERVAL_MS)
+                || v.time > z
+            {
+                return Err(Error::InvalidTime);
+            }
+            if let Some(old) = self.state.listed_amendments.get(&k) {
+                if *old != v {
+                    return Err(Error::InconsistentLog);
+                }
+                continue;
+            }
+            if new_listed.insert(k, v).is_some_and(|old| old != v) {
+                return Err(Error::InconsistentLog);
+            }
+        }
+        Ok(new_listed)
+    }
+
+    /// Prepare a standalone `mark_block_final` without mutating live state.
+    pub fn prepare_mark_block_final(
+        &self,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<PreparedMarkAndPrune<'a>, Error> {
+        let new_listed = self.validate_mark_block_final(z, listed)?;
+        let new_used_through = self.state.used_through.max(self.lowest_unratified_slot());
+        let changed = self.state.final_block_z != Some(z)
+            || new_used_through != self.state.used_through
+            || !new_listed.is_empty();
+        let persistence = if !changed {
+            PreparedPersistence::None
+        } else if new_listed.is_empty() {
+            PreparedPersistence::Delta(PreparedDelta {
+                remove_live_indices: Vec::new(),
+                used_through: new_used_through,
+                final_block_z: Some(z),
+                pruned_checks_through: self.state.pruned_checks_through,
+                last_pruned_check: self.state.last_pruned_check,
+            })
+        } else {
+            let mut snapshot = self.stored_state();
+            snapshot.final_block_z = Some(z);
+            snapshot.used_through = new_used_through;
+            snapshot.listed_amendments.extend(new_listed.clone());
+            PreparedPersistence::Full(Box::new(snapshot))
         };
-        let next_pruned_checks_through = if self.final_matches(z) {
+        Ok(PreparedMarkAndPrune {
+            base: PreparedBaseSnapshot::capture(self),
+            mark_z: Some(z),
+            new_listed,
+            new_used_through,
+            outcome: PruneOutcome::Unchanged,
+            next_pruned_checks_through: self.state.pruned_checks_through,
+            next_last_pruned_check: self.state.last_pruned_check,
+            drop_checks_cutoff: None,
+            dropped_indices: Vec::new(),
+            clear_dirty_amendments: false,
+            compacted: None,
+            persistence,
+        })
+    }
+
+    /// Prepare `prune_finalized` without mutating live state.
+    pub fn prepare_prune_finalized(&self) -> Result<PreparedMarkAndPrune<'a>, Error> {
+        self.prepare_prune_with_mark(None, BTreeMap::new())
+    }
+
+    /// Prepare combined `mark_block_final` + `prune_finalized` as one atomic
+    /// persistence step without mutating live state.
+    pub fn prepare_mark_block_final_and_prune(
+        &self,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<PreparedMarkAndPrune<'a>, Error> {
+        let new_listed = self.validate_mark_block_final(z, listed)?;
+        self.prepare_prune_with_mark(Some(z), new_listed)
+    }
+
+    fn final_matches_with_additions(&self, z: u64, new_listed: &BTreeMap<u64, Value>) -> bool {
+        if new_listed.is_empty() {
+            return self.final_matches(z);
+        }
+        let mut matched = self.state.listed_matched;
+        let mut newly_listed_by_time: BTreeMap<u64, usize> = BTreeMap::new();
+        for (&k, &v) in new_listed {
+            if self.state.ratified.get(&k) == Some(&v) {
+                matched += 1;
+                *newly_listed_by_time.entry(v.time).or_default() += 1;
+            }
+        }
+        if matched != self.state.listed_amendments.len() + new_listed.len() {
+            return false;
+        }
+        for (&t, &count) in self.state.unlisted_ratified_times.range(..=z) {
+            let newly = newly_listed_by_time.get(&t).copied().unwrap_or(0);
+            debug_assert!(newly <= count);
+            if count > newly {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn active_with_listed(&self, k: u64, new_listed: &BTreeMap<u64, Value>) -> bool {
+        !self.state.pruned_slots.contains_key(&k)
+            && !self.state.ratified.get(&k).is_some_and(|v| {
+                new_listed
+                    .get(&k)
+                    .or_else(|| self.state.listed_amendments.get(&k))
+                    == Some(v)
+                    && self
+                        .state
+                        .slots
+                        .get(&k)
+                        .and_then(|s| s.accepts.get(v))
+                        .is_some_and(|ids| ids.contains(&self.owner()))
+            })
+    }
+
+    fn prepare_prune_with_mark(
+        &self,
+        mark_z: Option<u64>,
+        new_listed: BTreeMap<u64, Value>,
+    ) -> Result<PreparedMarkAndPrune<'a>, Error> {
+        let new_used_through = if mark_z.is_some() {
+            self.state.used_through.max(self.lowest_unratified_slot())
+        } else {
+            self.state.used_through
+        };
+        let base = PreparedBaseSnapshot::capture(self);
+        let mark_changed = mark_z.is_some()
+            && (self.state.final_block_z != mark_z
+                || new_used_through != self.state.used_through
+                || !new_listed.is_empty());
+        let Some(z) = mark_z.or(self.state.final_block_z) else {
+            return Ok(PreparedMarkAndPrune {
+                base,
+                mark_z,
+                new_listed,
+                new_used_through,
+                outcome: PruneOutcome::Unchanged,
+                next_pruned_checks_through: self.state.pruned_checks_through,
+                next_last_pruned_check: self.state.last_pruned_check,
+                drop_checks_cutoff: None,
+                dropped_indices: Vec::new(),
+                clear_dirty_amendments: false,
+                compacted: None,
+                persistence: PreparedPersistence::None,
+            });
+        };
+        let next_pruned_checks_through = if self.final_matches_with_additions(z, &new_listed) {
             Some(z)
         } else {
             self.state.pruned_checks_through
@@ -753,10 +1051,13 @@ impl SlotsEngine<'_> {
             .pruned_slots
             .keys()
             .all(|k| self.state.listed_amendments.contains_key(k)));
+        let total_listed = self.state.listed_amendments.len() + new_listed.len();
         let mut newly_pruned = Vec::new();
-        if self.state.pruned_slots.len() < self.state.listed_amendments.len() {
-            for (&k, &v) in &self.state.listed_amendments {
-                if self.active(k) || self.state.pruned_slots.contains_key(&k) {
+        if self.state.pruned_slots.len() < total_listed {
+            for (&k, &v) in self.state.listed_amendments.iter().chain(new_listed.iter()) {
+                if self.active_with_listed(k, &new_listed)
+                    || self.state.pruned_slots.contains_key(&k)
+                {
                     continue;
                 }
                 let Some(text) = self.amendment(v.amendment_digest).filter(|a| a.slot == k) else {
@@ -767,11 +1068,76 @@ impl SlotsEngine<'_> {
                 newly_pruned.push((k, v, round, text.clone()));
             }
         }
+        let build_non_compacted = |outcome: PruneOutcome,
+                                   drop_checks_cutoff: Option<u64>,
+                                   dropped_indices: Vec<usize>,
+                                   next_last_pruned_check: Option<u64>,
+                                   clear_dirty_amendments: bool| {
+            let any_durable_change = mark_changed
+                || checks_through_advances
+                || !dropped_indices.is_empty()
+                || next_last_pruned_check != self.state.last_pruned_check;
+            let persistence = if !any_durable_change {
+                PreparedPersistence::None
+            } else if new_listed.is_empty() {
+                PreparedPersistence::Delta(PreparedDelta {
+                    remove_live_indices: dropped_indices.clone(),
+                    used_through: new_used_through,
+                    final_block_z: Some(z),
+                    pruned_checks_through: next_pruned_checks_through,
+                    last_pruned_check: next_last_pruned_check,
+                })
+            } else {
+                let mut snapshot = self.stored_state();
+                if !dropped_indices.is_empty() {
+                    let mut drop_pos = 0;
+                    let mut write = 0;
+                    for read in 0..snapshot.stored_frames.len() {
+                        if drop_pos < dropped_indices.len() && read == dropped_indices[drop_pos] {
+                            drop_pos += 1;
+                        } else {
+                            if write != read {
+                                snapshot.stored_frames.swap(write, read);
+                            }
+                            write += 1;
+                        }
+                    }
+                    snapshot.stored_frames.truncate(write);
+                }
+                snapshot.final_block_z = Some(z);
+                snapshot.used_through = new_used_through;
+                snapshot.listed_amendments.extend(new_listed.clone());
+                snapshot.pruned_checks_through = next_pruned_checks_through;
+                snapshot.last_pruned_check = next_last_pruned_check;
+                PreparedPersistence::Full(Box::new(snapshot))
+            };
+            PreparedMarkAndPrune {
+                base,
+                mark_z,
+                new_listed: new_listed.clone(),
+                new_used_through,
+                outcome,
+                next_pruned_checks_through,
+                next_last_pruned_check,
+                drop_checks_cutoff,
+                dropped_indices,
+                clear_dirty_amendments,
+                compacted: None,
+                persistence,
+            }
+        };
+
         if self.state.pruned_slots.is_empty()
             && newly_pruned.is_empty()
             && next_pruned_checks_through.is_none()
         {
-            return Ok(PruneOutcome::Unchanged);
+            return Ok(build_non_compacted(
+                PruneOutcome::Unchanged,
+                None,
+                Vec::new(),
+                self.state.last_pruned_check,
+                false,
+            ));
         }
         // Live `receive_parsed`, `discard_coin`, and `recover` forbid non-proof
         // frames in already-pruned slots, and `mention` skips pruned slots.
@@ -782,15 +1148,79 @@ impl SlotsEngine<'_> {
             && newly_pruned.is_empty()
             && !self.prune_amendments_dirty
         {
-            return Ok(PruneOutcome::Unchanged);
+            return Ok(build_non_compacted(
+                PruneOutcome::Unchanged,
+                None,
+                Vec::new(),
+                self.state.last_pruned_check,
+                false,
+            ));
         }
         if !has_prunable_checks && newly_pruned.is_empty() && !self.prune_amendments_dirty {
             // Only `pruned_checks_through` advances; zero frames, slots, coins,
             // or texts change, so live state already matches a fresh recovery.
-            self.state.pruned_checks_through = next_pruned_checks_through;
-            return Ok(PruneOutcome::MetadataOnly);
+            return Ok(build_non_compacted(
+                PruneOutcome::MetadataOnly,
+                None,
+                Vec::new(),
+                self.state.last_pruned_check,
+                false,
+            ));
+        }
+        if has_prunable_checks && newly_pruned.is_empty() && !self.prune_amendments_dirty {
+            let cutoff = next_pruned_checks_through.expect("has_prunable_checks implies cutoff");
+            let owner = self.owner();
+            let mut needs_rebuild = false;
+            let mut dropped_indices = Vec::new();
+            let mut next_last_pruned_check = self.state.last_pruned_check;
+            for (&time, senders) in self.checks.range(..=cutoff) {
+                for (&sender, pairs) in senders {
+                    if sender == owner {
+                        next_last_pruned_check = next_last_pruned_check.max(Some(time));
+                    }
+                    if (self.fetched_amendments > 0 && !pairs.is_empty())
+                        || (sender != owner
+                            && pairs.iter().any(|&(k, d)| {
+                                !self.state.pruned_slots.contains_key(&k)
+                                    && self
+                                        .state
+                                        .mentioners
+                                        .get(&(k, d))
+                                        .is_some_and(|ids| ids.contains(&sender))
+                            }))
+                    {
+                        // Either a fetched Amendment could become unreferenced once this
+                        // non-empty CHECK drops, or a peer's expired CHECK still contributes
+                        // to `mentioners` for an unpruned slot; fall back to snapshot rebuild
+                        // so live state matches cold recovery + compaction exactly.
+                        needs_rebuild = true;
+                        break;
+                    }
+                    let idx = *self
+                        .check_frames
+                        .get(&(time, sender))
+                        .ok_or(Error::InconsistentLog)?;
+                    dropped_indices.push(idx);
+                }
+                if needs_rebuild {
+                    break;
+                }
+            }
+            if !needs_rebuild && !dropped_indices.is_empty() {
+                dropped_indices.sort_unstable();
+                return Ok(build_non_compacted(
+                    PruneOutcome::ChecksDropped,
+                    Some(cutoff),
+                    dropped_indices,
+                    next_last_pruned_check,
+                    false,
+                ));
+            }
         }
         let mut snapshot = self.stored_state();
+        snapshot.final_block_z = Some(z);
+        snapshot.used_through = new_used_through;
+        snapshot.listed_amendments.extend(new_listed.clone());
         snapshot.pruned_checks_through = next_pruned_checks_through;
         for (k, v, round, text) in &newly_pruned {
             snapshot.pruned_slots.insert(*k, (*v, *round));
@@ -840,12 +1270,18 @@ impl SlotsEngine<'_> {
             }
         }
         if newly_pruned.is_empty() && !dropped_any_frame {
-            self.prune_amendments_dirty = false;
-            if checks_through_advances {
-                self.state.pruned_checks_through = next_pruned_checks_through;
-                return Ok(PruneOutcome::MetadataOnly);
-            }
-            return Ok(PruneOutcome::Unchanged);
+            let outcome = if checks_through_advances {
+                PruneOutcome::MetadataOnly
+            } else {
+                PruneOutcome::Unchanged
+            };
+            return Ok(build_non_compacted(
+                outcome,
+                None,
+                Vec::new(),
+                self.state.last_pruned_check,
+                true,
+            ));
         }
         snapshot.stored_frames.retain(|f| !f.is_empty());
         let (mut restored, sends) = self.rebuild_from_snapshot(&snapshot)?;
@@ -865,8 +1301,151 @@ impl SlotsEngine<'_> {
             !slots.is_empty()
         });
         restored.prune_amendments_dirty = false;
-        restored.requested_keys = std::mem::take(&mut self.requested_keys);
-        *self = restored;
-        Ok(PruneOutcome::Compacted)
+        let restored_snapshot = restored.stored_state();
+        Ok(PreparedMarkAndPrune {
+            base,
+            mark_z,
+            new_listed,
+            new_used_through,
+            outcome: PruneOutcome::Compacted,
+            next_pruned_checks_through,
+            next_last_pruned_check: restored.state.last_pruned_check,
+            drop_checks_cutoff: None,
+            dropped_indices: Vec::new(),
+            clear_dirty_amendments: false,
+            compacted: Some(Box::new(restored)),
+            persistence: PreparedPersistence::Full(Box::new(restored_snapshot)),
+        })
+    }
+
+    /// Apply a previously prepared mark/prune transition to live engine memory
+    /// (called after durable persistence succeeds). Returns the outcome and the
+    /// SHA3-256 hashes of any in-place dropped CHECK frames for O(1) dedup-set
+    /// maintenance.
+    pub fn apply_prepared_mark_and_prune(
+        &mut self,
+        prepared: PreparedMarkAndPrune<'a>,
+    ) -> (PruneOutcome, Vec<[u8; 32]>) {
+        prepared.base.assert_matches(self);
+        if let Some(mut restored) = prepared.compacted {
+            restored.requested_keys = std::mem::take(&mut self.requested_keys);
+            *self = *restored;
+            return (PruneOutcome::Compacted, Vec::new());
+        }
+        if !prepared.new_listed.is_empty() {
+            for (k, v) in prepared.new_listed {
+                self.state.record_listed(k, v);
+            }
+            self.bump_non_tail_revision();
+        }
+        if let Some(z) = prepared.mark_z {
+            self.state.final_block_z = Some(z);
+            self.advance_time(z);
+            self.state.used_through = prepared.new_used_through;
+        }
+        if prepared.clear_dirty_amendments {
+            self.prune_amendments_dirty = false;
+        }
+        self.state.pruned_checks_through = prepared.next_pruned_checks_through;
+        self.state.last_pruned_check = prepared.next_last_pruned_check;
+        self.state.last_check_t = self.state.last_check_t.max(prepared.next_last_pruned_check);
+        if let Some(cutoff) = prepared.drop_checks_cutoff {
+            let dropped_hashes =
+                self.drop_expired_checks_in_place(cutoff, &prepared.dropped_indices);
+            return (prepared.outcome, dropped_hashes);
+        }
+        (prepared.outcome, Vec::new())
+    }
+
+    fn drop_expired_checks_in_place(
+        &mut self,
+        cutoff: u64,
+        dropped_indices: &[usize],
+    ) -> Vec<[u8; 32]> {
+        debug_assert!(!dropped_indices.is_empty());
+        let mut dropped_sender_by_idx = BTreeMap::new();
+        while self
+            .checks
+            .first_key_value()
+            .is_some_and(|(&time, _)| time <= cutoff)
+        {
+            let (time, senders) = self.checks.pop_first().unwrap();
+            for sender in senders.into_keys() {
+                if let Some(idx) = self.check_frames.remove(&(time, sender)) {
+                    dropped_sender_by_idx.insert(idx, sender);
+                }
+            }
+        }
+        debug_assert_eq!(dropped_sender_by_idx.len(), dropped_indices.len());
+        for idx in self.check_frames.values_mut() {
+            *idx -= dropped_indices.partition_point(|&d| d < *idx);
+        }
+
+        // Update speculation indexes for slot 0 (dropping expired peer CHECKs)
+        // and shift frame indices in active/reclaimable speculation lists.
+        if let Some(votes0) = self.speculation.votes.get_mut(&0) {
+            let mut kept = Vec::with_capacity(votes0.len());
+            for &(idx, charged) in votes0.iter() {
+                if let Some(&sender) = dropped_sender_by_idx.get(&idx) {
+                    if charged {
+                        let bytes = self.frames[idx].len() - 4;
+                        if let Some(used) = self.speculation.used.get_mut(&sender) {
+                            *used = used.saturating_sub(bytes);
+                            if *used == 0 {
+                                self.speculation.used.remove(&sender);
+                            }
+                        }
+                    }
+                } else {
+                    let shifted = idx - dropped_indices.partition_point(|&d| d < idx);
+                    kept.push((shifted, charged));
+                }
+            }
+            self.speculation.charged_checks = kept
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &(_, charged))| charged.then_some(pos))
+                .collect();
+            if kept.is_empty() {
+                self.speculation.votes.remove(&0);
+            } else {
+                *votes0 = kept;
+            }
+        }
+        for (&slot, votes) in &mut self.speculation.votes {
+            if slot == 0 {
+                continue;
+            }
+            for (idx, _) in votes.iter_mut() {
+                *idx -= dropped_indices.partition_point(|&d| d < *idx);
+            }
+        }
+        for rec in self.speculation.reclaimable.values_mut() {
+            for idx in rec.indices.iter_mut() {
+                *idx -= dropped_indices.partition_point(|&d| d < *idx);
+            }
+        }
+
+        // Compact `self.frames` starting at `dropped_indices[0]`, never touching
+        // earlier retained proof frames, and hash only the dropped CHECK frames.
+        let first = dropped_indices[0];
+        let mut dropped_hashes = Vec::with_capacity(dropped_indices.len());
+        let mut write = first;
+        let mut drop_pos = 0;
+        let len = self.frames.len();
+        for read in first..len {
+            if drop_pos < dropped_indices.len() && read == dropped_indices[drop_pos] {
+                dropped_hashes.push(postfiat_crypto_provider::sha3_256_bytes(&self.frames[read]));
+                drop_pos += 1;
+            } else {
+                if write != read {
+                    self.frames.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        debug_assert_eq!(drop_pos, dropped_indices.len());
+        self.frames.truncate(write);
+        dropped_hashes
     }
 }
