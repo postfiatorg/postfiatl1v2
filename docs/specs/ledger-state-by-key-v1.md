@@ -21,7 +21,7 @@
 
 **CODE.** Rules R1 to R9 cover the row version 1 projection of `LedgerState`, its authenticated tree and the single-writer publication path. The component catalog records **LIVE** use on `postfiat-testnet-1` from height 1. The rules below depend on genesis and build features. They make no assertion about a particular running binary or its current tip.
 
-Given the same valid rows and domain, insertion order, file offsets, local sealing keys and checkpoint timing must leave the wrapped root unchanged. A successful new submission publishes the verified transition after journal sync and any configured witness advance. This assumes correct certified execution, collision resistance, exclusive writer ownership and storage honoring sync. Protect the local seal key. Detecting replacement of the entire directory with an older valid copy requires an independent reference to the expected history.
+Given the same valid rows and domain, insertion order, file offsets, local sealing keys and checkpoint timing must leave the wrapped root unchanged. A successful new submission publishes the verified transition after journal sync and any configured witness advance. This assumes correct certified execution, collision resistance, exclusive writer ownership and storage honoring sync. Keep the local seal key secret, because whoever has it can forge stored rows (R6). Detecting replacement of the entire directory with an older valid copy requires an independent reference to the expected history.
 
 A root cannot supply missing rows, prove a range response complete, reconstruct receipts or establish the latest height. **SPEC ONLY** proposals for SBK2 segmentation, LMDB indexing, leased subtree exchange and speculative prefetch impose no SBK1 rules. No secondary index takes part in certification or recovery. Section 6 proposes how the validator holds its files open. It is also **SPEC ONLY**, has its own rule numbers (OWN-1 to OWN-5) and changes no root and no record byte.
 
@@ -272,6 +272,8 @@ Three terms are used below. The *owner* is the running validator process. The *p
 
 **OWN-1. One process owns the node store for its whole life.** The validator opens it once at start, recovers under R8, and keeps it open until the process ends. No other process opens it meanwhile. The operating system releases the file lock when the process ends, also after a crash. The next start recovers before it answers anyone.
 
+This replaces parking for a running validator: under R9 a writer can release the store so that a sibling opens it, and under OWN-1 no sibling does. Parking stays for tools that work while no validator runs. Reader leases of R6 stay as they are. Under this section only threads of the owner take them.
+
 **OWN-2. Wallets are answered from the last published block.** The payment view holds one height, its block ID, the account rows and the receipts of that height. Receipts of older blocks come from a read snapshot of the node store that the owner took at that same height and keeps until the next view. Every answer names its height. The commit replaces view and snapshot together as its last step. Nobody watches a file for changes.
 
 **OWN-3. The order of saves for a block stays as it is.** The table follows block N, whose parent is N − 1. "Saved" means forced to disk. The last column says what the next start does when the process ends after this step and before the next is complete.
@@ -281,28 +283,29 @@ Three terms are used below. The *owner* is the running validator process. The *p
 | 0. Block N certified | The validator's own vote and lock. Nothing of N in these two stores | Height N − 1 | In progress at N | Serve at N − 1 and fetch the certified block N again |
 | 1. Node store commit | Block, batch, receipts, state outside the ledger and the pending mark, in one transaction | Height N − 1 | In progress at N | Execute N again in memory, compare with the pending mark, then steps 2 to 5 |
 | 2. Journal record | The record of R7, with the accounts of N | Height N − 1 | In progress at N | Verify the record under R8 and compare it with the pending mark, then steps 3 to 5 |
-| 3. Witness, where one is configured. The node configures none today | The witness reports N | Height N − 1 | In progress at N | Verify that both agree, then steps 4 and 5 |
+| 3. Witness. The node configures none, so this step is empty there and exists only in the engine | The witness reports N | Height N − 1 | In progress at N | Verify that both agree, then steps 4 and 5 |
 | 4. Tip published | The record that ties the journal to block N. The same transaction removes the pending mark | Height N − 1, until step 5 | In progress at N | Build the view of N |
 | 5. View and snapshot replaced | Nothing new | Height N | Final at N, with its receipt | Build the view of N |
 
-Six cases lie between or beside the steps.
+Five cases lie between or beside the steps.
 
 | Case | Rule |
 | --- | --- |
 | The journal record is cut off in the middle | R8 removes the partial record. The start continues as after step 1 |
 | The journal record is complete but damaged | R8 stops the start, except under its three conditions |
-| Step 1 reports an error | The block may be saved or not. The owner stops answering, reopens the node store and recovers as after a crash |
-| Step 2, 3 or 4 reports an error | The same |
+| Step 1, 2, 3 or 4 reports an error | The save may have happened or not. The owner signs and answers nothing more and ends its process. The service manager starts it again, and the start recovers as after a crash. The stores are never reopened inside a running process, because other threads could still use the old handles |
 | Only step 5 fails | Repeat it. Until it succeeds, answers keep height N − 1 and the owner reports itself as behind |
 | A compaction installed a new pack, but its record in the node store is missing | The start verifies the pack under R8 and writes that record before it serves |
 
-While the owner recovers, every question and every payment gets "recovering, try again".
+While the owner recovers at its start, every question and every payment gets "recovering, try again".
 
-**No second payment.** From step 0 to step 5 the owner knows in memory which payments block N contains and which accounts and coins it changes. A payment of block N gets "in progress". Another payment, or a FastPay promise, that touches one of those accounts or coins gets "try again". It is never judged by the old view. After a crash at step 0 this list is gone. A payment sent again can then enter the queue a second time, but it cannot be executed twice: when block N arrives, the account's sequence or the coin's version moves on, and the copy is refused.
+**No second payment.** Step 0 begins at the moment this validator has checked a certificate for block N. For the proposer that is when the votes reach the quorum, for the others when the certificate arrives. The function that checks the certificate enters block N in a list in memory, before anything is applied: its payments, and the accounts and coins it changes. The entry is removed at step 5. If block N cannot be applied, the process ends as above. Before step 0 a validator does not know that the block is final, and the payment is an ordinary pending one.
+
+From step 0 to step 5 this list decides. A payment of block N gets "in progress". Another payment, or a FastPay promise, that touches one of those accounts or coins gets "try again". It is never judged by the old view. After a crash at step 0 this list is gone. A payment sent again can then enter the queue a second time, but it cannot be executed twice: when block N arrives, the account's sequence or the coin's version moves on, and the copy is refused.
 
 A journal ahead of the node store is a conflict and stops the start. No grouping of writes may therefore move step 2 before step 1.
 
-**OWN-4. Save together what belongs together, and first what others rely on.** Steps 1, 2 and 4 are the only forced writes that an ordinary block needs in these two stores. Reading, answering and checking a payment force none. Blocks that change the validator list or the private pool also save the files of those parts, as today. Three records outside the block keep their own forced write:
+**OWN-4. Save together what belongs together, and first what others rely on.** Steps 1, 2 and 4 are the only durable commits that an ordinary block needs in these two stores: two redb transactions and one journal record. One redb transaction can make the operating system force the disk more than once. Both numbers are reported, and only the three commits are the limit. The queue of waiting payments, the outbox for other validators and the files of a compaction have their own forced writes, which this section does not change. They are counted separately. Reading, answering and checking a payment force none. Blocks that change the validator list or the private pool also save the files of those parts, as today. Three records outside the block keep their own forced write:
 
 | Record | Saved before |
 | --- | --- |
@@ -310,21 +313,21 @@ A journal ahead of the node store is a conflict and stops the start. No grouping
 | FastPay promise, a validator's signed undertaking to honor one payment | The promise leaves the validator |
 | Signing position, the last height and round signed | The validator signs again after a restart |
 
-**OWN-5. Everyone else asks the owner.** The RPC program and the tools use a local socket that only the same operating system user can open. The RPC program never opens the files itself.
+**OWN-5. Everyone else asks the owner.** The RPC program and the tools use a local socket that only the same operating system user can open. The RPC program never opens the files itself. Every method that reads the stores today is passed on by its name, with request and answer unchanged. Methods that sign or that belong to the private pool stay with the service that has them today.
 
 | Situation | What happens |
 | --- | --- |
 | Owner running | The question goes through the socket |
 | Owner starting or recovering | It holds the file lock and answers "recovering, try again" |
 | Owner absent | The RPC program answers "validator not running". Wallets use another validator's RPC. Today it can still give some answers from the file. We give that up, because the accounts are not in the node store and a reader could delay the validator's start |
-| Tool that writes, owner absent | It takes the exclusive lock. A validator started meanwhile tries again for its limited waiting time, then exits with that reason |
+| Tool, owner absent | It takes the exclusive lock, also when it only reads. A validator started meanwhile tries again for its limited waiting time, then exits with that reason |
 | Second validator on the same directory | It does not get the lock and exits with that reason |
 
 **Source.** The XRP Ledger server publishes each validated ledger as an immutable object and answers from it ([`LedgerMaster.cpp`](https://github.com/XRPLF/xrpld/blob/11de3ab5c29e4b5a985922738f21adea3ff0c312/src/xrpld/app/ledger/detail/LedgerMaster.cpp#L366-L371)). We take the published view. We do not take its way of acquiring a missing ledger from peers, because R8 replays our own certified blocks.
 
 **What stays the same.** Roots, record bytes, checksums, R7 and R8. A validator with this change and one without it hold the same root at every height and can run in one network.
 
-**Tests that put this section in force.** None exists yet. The names are fixed here so that a later check can look for them.
+**Tests that put this section in force.** Until all of them pass, the code is built only behind a switch at compile time that is off. None exists yet. The names are fixed here so that a later check can look for them.
 
 | Rule and step | Test to write | It passes when |
 | --- | --- | --- |
@@ -333,14 +336,14 @@ A journal ahead of the node store is a conflict and stops the start. No grouping
 | OWN-3, step 0 | `crash_before_store_commit` | The start is at N − 1 and N is applied once |
 | OWN-3, step 1 | `crash_after_store_commit` | N is replayed and its root equals the certified one |
 | OWN-3, step 2 | `crash_after_journal_sync` | N is not executed into the journal twice |
-| OWN-3, step 3 | `crash_after_witness_advance` | Witness, journal and node store agree on N |
+| OWN-3, step 3 | `crash_after_witness_advance`, engine only | Witness and journal agree on N |
 | OWN-3, step 4 | `crash_after_tip_publication` | The first answer names N |
 | OWN-3, beside the steps | `torn_record_and_failed_commit` | A cut record, a reported error at steps 1 to 4 and an unrecorded compaction each end at N, applied once |
 | OWN-3, step 5 | `view_replacement_fails_once` | Answers stay at N − 1, the owner reports itself behind, then N appears |
 | OWN-3, sent again | `resend_at_every_step` | One debit, and the answers of the table at each step |
 | No second payment | `conflicting_payment_while_saving` | A second payment or a FastPay promise on the same account or coin is not accepted before step 5 |
-| OWN-4 | `forced_writes_per_block` | The count equals steps 1, 2 and 4, plus the named records |
-| OWN-4 | `power_loss_after_each_save` | No vote, promise or signing position seen by another party is missing |
+| OWN-4 | `durable_commits_per_block` | Three commits in the two stores, plus the named records. Forced writes of the operating system are reported beside it |
+| OWN-4 | `power_loss_after_each_save` | The test records every write and every forced write. It then rebuilds the disk without the writes that were not yet forced, at each point, and starts from it. No vote, promise or signing position seen by another party is missing |
 | OWN-5 | `rpc_opens_nothing` | The RPC program opens neither store, with the owner running, recovering or absent |
 | OWN-5 | `second_owner_refused` | A second validator and each writing tool exit with the reason |
 
