@@ -1806,8 +1806,8 @@ pub enum Control {
     ViewChangeReport,
     ConfirmViewChange,
     InstallView(Vec<u8>),
-    /// Final Z and each listed (slot, amendment digest, time).
-    MarkBlockFinal(u64, Vec<(u64, Vec<u8>, u64)>),
+    /// Final block time X, final Z, and each listed (slot, amendment digest, time).
+    MarkBlockFinal(u64, u64, Vec<(u64, Vec<u8>, u64)>),
     PruneFinalized,
     Status(u64),
 }
@@ -1875,7 +1875,7 @@ impl CobaltV2Node<'_> {
             ViewChangeReport => {}
             ConfirmViewChange => self.confirm_view_change()?,
             InstallView(bytes) => self.install_view(TrustView::decode(&bytes).map_err(invalid)?)?,
-            MarkBlockFinal(z, entries) => {
+            MarkBlockFinal(x, z, entries) => {
                 let listed = entries
                     .into_iter()
                     .map(|(slot, digest, time)| {
@@ -1888,7 +1888,7 @@ impl CobaltV2Node<'_> {
                         ))
                     })
                     .collect::<io::Result<Vec<_>>>()?;
-                self.mark_block_final(z, listed)?;
+                self.mark_block_final_at(x, z, listed)?;
             }
             PruneFinalized => self.prune_finalized()?,
             Status(z) => return self.status(z),
@@ -3485,12 +3485,14 @@ mod tests {
         let entry = (1, digest.0.to_vec(), 2 * STEP);
         assert!(node
             .control(Control::MarkBlockFinal(
+                4 * STEP,
                 3 * STEP,
                 vec![entry.clone(), (2, vec![0; 49], 3 * STEP)]
             ))
             .is_err());
         assert_eq!(node.engine().stored_state().final_block_z, None);
-        node.control(Control::MarkBlockFinal(3 * STEP, vec![entry]))
+        assert_eq!(node.engine().stored_state().final_x_ms, None);
+        node.control(Control::MarkBlockFinal(4 * STEP, 3 * STEP, vec![entry]))
             .unwrap();
         drop(node);
 
@@ -3499,6 +3501,7 @@ mod tests {
         assert!(state.operator_yeses.is_empty());
         assert!(!node.engine().supports(&a));
         assert_eq!(state.final_block_z, Some(3 * STEP));
+        assert_eq!(state.final_x_ms, Some(4 * STEP));
         assert_eq!(
             state.listed_amendments[&1],
             Value {
@@ -5839,5 +5842,125 @@ mod tests {
         assert_eq!(reopened.engine().stored_state(), expected);
         assert!(reopened.engine().stored_messages().contains(&late_accept2));
         assert!(!reopened.engine().stored_messages().contains(&check_3_frame));
+    }
+
+    #[test]
+    fn control_mark_block_final_carries_x_ms_for_rule_switch_quota_activation() {
+        use postfiat_consensus_cobalt::v2::slots::PQ_MAX_PROOFS_SETTING;
+
+        let owner = signer(97);
+        let dir = tempfile::tempdir().unwrap();
+        let w = 4 * STEP;
+        let d = 8 * STEP;
+        let make_cfg = || {
+            let mut cfg = config(&owner);
+            cfg.genesis.find_delay_ms = w;
+            cfg.genesis.rule_switch_delay_ms = d;
+            cfg.genesis.catalog = RuleCatalog::built_in_with_pq_quota(4, 4_080).unwrap();
+            cfg.genesis.catalog.switches.insert("upgrade".into(), false);
+            cfg
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let chain = node.engine().view_for_slot(1).chain.clone();
+
+        // Slot 1: RuleSwitch at T = 2*STEP (held until a final block has X >= T + W + D).
+        let sw = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::RuleSwitch {
+                name: "upgrade".into(),
+                enabled: true,
+            },
+        };
+        let d1 = sw.digest().unwrap();
+        let v1 = Value {
+            amendment_digest: d1,
+            time: 2 * STEP,
+        };
+        node.propose(sw.clone()).unwrap();
+        node.operator_yes(sw).unwrap();
+        node.tick(2 * STEP).unwrap();
+        node.deliver_binary_coin(1, 0, 0, true).unwrap();
+        assert_eq!(node.engine().ratified().get(&1), Some(&v1));
+
+        // Slot 2: PQ proofs 4 -> 8 at T = 3*STEP (blocked behind Slot 1 RuleSwitch until X >= T1 + W + D).
+        let p8 = Amendment {
+            chain: chain.clone(),
+            slot: 2,
+            previous: d1,
+            body: AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: 8,
+            },
+        };
+        let d2 = p8.digest().unwrap();
+        let v2 = Value {
+            amendment_digest: d2,
+            time: 3 * STEP,
+        };
+        node.propose(p8.clone()).unwrap();
+        node.operator_yes(p8).unwrap();
+        node.tick(3 * STEP).unwrap();
+        node.deliver_binary_coin(2, 0, 0, true).unwrap();
+        assert_eq!(node.engine().ratified().get(&2), Some(&v2));
+
+        // Queue operator_yes for Slot 3 (PQ proofs 8 -> 16): ineligible while Slot 2 is still open.
+        let p16 = Amendment {
+            chain,
+            slot: 3,
+            previous: d2,
+            body: AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: 16,
+            },
+        };
+        node.control(Control::OperatorYes(p16.encode().unwrap()))
+            .unwrap();
+        assert!(!node.engine().eligible(&p16));
+        assert!(!node.engine().supports(&p16));
+
+        // Final block with X < z + W must be rejected without mutating state.
+        let listed = vec![(1, d1.0.to_vec(), v1.time), (2, d2.0.to_vec(), v2.time)];
+        assert!(node
+            .control(Control::MarkBlockFinal(
+                3 * STEP + w - 1,
+                3 * STEP,
+                listed.clone()
+            ))
+            .is_err());
+        assert_eq!(node.engine().stored_state().final_block_z, None);
+        assert_eq!(node.engine().stored_state().final_x_ms, None);
+
+        // Final block 1: z = 3*STEP, X = 3*STEP + W (< T1 + W + D), lists Slots 1 & 2 -> still held.
+        node.control(Control::MarkBlockFinal(3 * STEP + w, 3 * STEP, listed))
+            .unwrap();
+        assert_eq!(node.engine().stored_state().final_block_z, Some(3 * STEP));
+        assert_eq!(node.engine().stored_state().final_x_ms, Some(3 * STEP + w));
+        assert!(!node.engine().eligible(&p16));
+        assert!(!node.engine().supports(&p16));
+
+        // Final block 2: z = 4*STEP (z + W = 8*STEP < T1 + W + D = 14*STEP!), X = T1 + W + D -> MUST
+        // release RuleSwitch and immediately activate queued Slot 3 (P -> 16) support!
+        let x_due = 2 * STEP + w + d;
+        assert!(4 * STEP + w < x_due);
+        node.control(Control::MarkBlockFinal(x_due, 4 * STEP, vec![]))
+            .unwrap();
+        assert_eq!(node.engine().stored_state().final_block_z, Some(4 * STEP));
+        assert_eq!(node.engine().stored_state().final_x_ms, Some(x_due));
+        assert!(
+            node.engine().supports(&p16),
+            "final block at X = T + W + D must activate queued PQ quota support even when z + W < T + W + D"
+        );
+
+        // Persist and reopen: final_x_ms and activated Slot 3 support survive restart.
+        drop(node);
+        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(
+            reopened.engine().stored_state().final_block_z,
+            Some(4 * STEP)
+        );
+        assert_eq!(reopened.engine().stored_state().final_x_ms, Some(x_due));
+        assert!(reopened.engine().supports(&p16));
     }
 }
