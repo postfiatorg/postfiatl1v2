@@ -27,6 +27,8 @@ A root cannot supply missing rows, prove a range response complete, reconstruct 
 
 A **tip** is the last published height and block ID. A **witness** is a separate service or store that remembers that pair across restarts. If disk says 41 and the witness remembers 42, stop. A valid root at 41 cannot explain the missing block.
 
+**What the node uses today.** The engine supports a witness, but the node configures none. So the node by itself does not notice when its whole directory is replaced by an older valid copy, and it always stops at a damaged complete record. The parts of R7 and R8 that name a witness apply to the engine only. The node also asks for a root in every block (`due = true`).
+
 ## 2. Choose the block format and reconstruct the rows
 
 **R1. Read genesis first.** Read the pair (`ledger_engine_activation_height`, `ledger_engine_row_version`). The first number tells you when to begin. The second selects the row encoding. Neither is the protocol version used to hash the ledger in R4.
@@ -276,7 +278,7 @@ This replaces parking for a running validator: under R9 a writer can release the
 
 **OWN-2. Wallets are answered from the last published block.** The payment view holds one height, its block ID, the account rows and the receipts of that height. Receipts of older blocks come from a read snapshot of the node store that the owner took at that same height and keeps until the next view. Every answer names its height. The commit replaces view and snapshot together as its last step. Nobody watches a file for changes.
 
-**OWN-3. The order of saves for a block stays as it is.** The table follows block N, whose parent is N − 1. "Saved" means forced to disk. The last column says what the next start does when the process ends after this step and before the next is complete.
+**OWN-3. The order of saves for a block stays as it is.** The pending mark, too, exists today. The table follows block N, whose parent is N − 1. "Saved" means forced to disk. The last column says what the next start does when the process ends after this step and before the next is complete.
 
 | Step | Saved after it | A balance or receipt question gets | A payment of block N sent again gets | Next start |
 | --- | --- | --- | --- | --- |
@@ -299,9 +301,13 @@ Five cases lie between or beside the steps.
 
 While the owner recovers at its start, every question and every payment gets "recovering, try again".
 
-**No second payment.** Step 0 begins at the moment this validator has checked a certificate for block N. For the proposer that is when the votes reach the quorum, for the others when the certificate arrives. The function that checks the certificate enters block N in a list in memory, before anything is applied: its payments, and the accounts and coins it changes. The entry is removed at step 5. If block N cannot be applied, the process ends as above. Before step 0 a validator does not know that the block is final, and the payment is an ordinary pending one.
+**No second payment.** Step 0 begins at the moment this validator has checked a certificate for block N. For the proposer that is when the votes reach the quorum, for the others when the certificate arrives. The function that checks the certificate enters block N in a list in memory, before anything is applied: its payments, the accounts that pay in it or whose keys or settings it changes, and the coins it spends. An account that only receives money is not entered, because two payments to one shop do not disturb each other. The entry is removed at step 5. If block N cannot be applied, the process ends as above. Before step 0 a validator does not know that the block is final, and the payment is an ordinary pending one.
 
-From step 0 to step 5 this list decides. A payment of block N gets "in progress". Another payment, or a FastPay promise, that touches one of those accounts or coins gets "try again". It is never judged by the old view. After a crash at step 0 this list is gone. A payment sent again can then enter the queue a second time, but it cannot be executed twice: when block N arrives, the account's sequence or the coin's version moves on, and the copy is refused.
+From step 0 to step 5 this list decides. A payment of block N gets "in progress". Another payment, or a FastPay promise, that uses an entered account as payer or an entered coin **waits** until step 5. Then it is examined against block N like any other. While the list of block N is still being made, every new payment waits, because the validator does not yet know which accounts it contains. The wait ends with the deadline of the request. Only then does the answer say "try again", and nothing was stored or promised. No waiting request holds a lock that steps 1 to 5 need. Nothing is ever judged by the old view when it depends on an entered account or coin.
+
+**After a crash at step 0** the list is gone, but the validator's vote is on disk. If its stored votes name a height above its last saved block, the validator accepts no payment and gives no FastPay promise until it holds a certified block of that height. This may be another block than the one it voted for. Without this rule it could promise a coin that the certified block N already spends. It answers questions at height N − 1 meanwhile, and fetches the block from the others. If it never voted for N, it did not take part in the certificate, and the general limits for faulty and slow validators cover it.
+
+Before the crash a payment of N may have been waiting in the queue. A payment sent again can then enter the queue a second time, but it cannot be executed twice: when block N arrives, the account's sequence or the coin's version moves on, and the copy is refused.
 
 A journal ahead of the node store is a conflict and stops the start. No grouping of writes may therefore move step 2 before step 1.
 
@@ -334,6 +340,7 @@ A journal ahead of the node store is a conflict and stops the start. No grouping
 | OWN-1 | `owner_opens_store_once` | 100 blocks with payments and questions count one open and no close |
 | OWN-2 | `answers_name_one_height` | Questions during commits and checkpoints never mix two heights |
 | OWN-3, step 0 | `crash_before_store_commit` | The start is at N − 1 and N is applied once |
+| No second payment | `no_promise_until_the_voted_height_is_known` | After a restart with a stored vote for N, a FastPay promise on a coin that N spends is refused until a certified block N is there, and works after it if the coin is still unspent |
 | OWN-3, step 1 | `crash_after_store_commit` | N is replayed and its root equals the certified one |
 | OWN-3, step 2 | `crash_after_journal_sync` | N is not executed into the journal twice |
 | OWN-3, step 3 | `crash_after_witness_advance`, engine only | Witness and journal agree on N |
@@ -341,11 +348,13 @@ A journal ahead of the node store is a conflict and stops the start. No grouping
 | OWN-3, beside the steps | `torn_record_and_failed_commit` | A cut record, a reported error at steps 1 to 4 and an unrecorded compaction each end at N, applied once |
 | OWN-3, step 5 | `view_replacement_fails_once` | Answers stay at N − 1, the owner reports itself behind, then N appears |
 | OWN-3, sent again | `resend_at_every_step` | One debit, and the answers of the table at each step |
-| No second payment | `conflicting_payment_while_saving` | A second payment or a FastPay promise on the same account or coin is not accepted before step 5 |
+| No second payment | `conflicting_payment_while_saving` | A second payment by the same payer or a FastPay promise on the same coin waits, is examined against block N after step 5, and is never accepted before it |
+| No second payment | `shared_recipient_does_not_wait` | 200 payers pay one shop while blocks are saved. None waits for another, and none is refused |
+| No second payment | `waiting_requests_hold_nothing` | With all request places waiting, steps 1 to 5 finish as fast as without them |
 | OWN-4 | `durable_commits_per_block` | Three commits in the two stores, plus the named records. Forced writes of the operating system are reported beside it |
 | OWN-4 | `power_loss_after_each_save` | The test records every write and every forced write. It then rebuilds the disk without the writes that were not yet forced, at each point, and starts from it. No vote, promise or signing position seen by another party is missing |
 | OWN-5 | `rpc_opens_nothing` | The RPC program opens neither store, with the owner running, recovering or absent |
-| OWN-5 | `second_owner_refused` | A second validator and each writing tool exit with the reason |
+| OWN-5 | `second_owner_refused` | A second validator and every tool, also a reading one, exit with the reason |
 
 ## Appendix: Academic Literature & Standards
 
