@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use postfiat_types::pq_proof_quota::{
-    PqBlockQuota, PqQuotaError, GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
-    GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
+    validate_pq_quota_pair, validate_proof_count_step, PqBlockQuota, PqQuotaError,
+    GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1, GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
 };
 
 use super::slots::{
@@ -77,6 +77,7 @@ impl StartBlock {
         GenesisConfig {
             start_digest: self.id,
             first_time: self.first_check_t_ms(),
+            rule_switch_delay_ms: self.content.d_ms,
             initial_validators: self
                 .content
                 .validators
@@ -337,20 +338,99 @@ fn classify<'a>(
     })
 }
 
-fn unknown<'a>(
+fn pq_quota_known(capabilities: &ProgramCapabilities) -> bool {
+    capabilities
+        .settings
+        .contains_key(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1)
+        && capabilities
+            .settings
+            .contains_key(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1)
+}
+
+fn unknown_due_changes<'a>(
     capabilities: &ProgramCapabilities,
+    state: &BlockReplayState,
     classified: impl Iterator<Item = (&'a ListedAmendment, Status)>,
 ) -> Vec<UnknownAmendmentReport> {
-    classified
-        .filter(|(e, status)| {
-            *status == Status::Due && !capabilities.is_known_for_activation(&e.amendment)
-        })
-        .map(|(e, _)| UnknownAmendmentReport {
-            slot: e.amendment.slot,
-            time_ms: e.time_ms,
-            change: e.amendment.body.clone(),
-        })
-        .collect()
+    let pq_proofs_known = capabilities
+        .settings
+        .contains_key(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1);
+    let pq_known = pq_quota_known(capabilities);
+    let in_force_p = state
+        .settings
+        .get(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1)
+        .copied();
+    let mut cur_p = in_force_p;
+    let mut cur_u = state
+        .settings
+        .get(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1)
+        .copied();
+    let mut reports: BTreeMap<u64, UnknownAmendmentReport> = BTreeMap::new();
+
+    for (e, status) in classified {
+        if status != Status::Due {
+            continue;
+        }
+        if !capabilities.is_known_for_activation(&e.amendment) {
+            reports.insert(
+                e.amendment.slot,
+                UnknownAmendmentReport {
+                    slot: e.amendment.slot,
+                    time_ms: e.time_ms,
+                    change: e.amendment.body.clone(),
+                },
+            );
+            continue;
+        }
+        if let AmendmentBody::Setting { name, value } = &e.amendment.body {
+            if pq_proofs_known && name == GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1 {
+                // B.3.4: check proof-count step against both the immediately
+                // preceding value and the value currently in force before this
+                // block, so `4 -> 8 -> 16` cannot land in a single block.
+                let step_ok = cur_p.is_some_and(|p| validate_proof_count_step(p, *value).is_ok())
+                    && in_force_p.is_some_and(|p0| {
+                        *value <= p0 || validate_proof_count_step(p0, *value).is_ok()
+                    });
+                cur_p = Some(*value);
+                // COB-11 / B.3.4 coupling: check the pair after each due PQ
+                // setting so an intermediate violation (e.g. `[P->8, U->2040]`
+                // from `(4, 1024)`) abstains rather than voting on a sequence
+                // where `SlotState::apply` marks `rules_known = false`.
+                let pair_ok = !pq_known
+                    || matches!(
+                        (cur_p, cur_u),
+                        (Some(p), Some(u)) if validate_pq_quota_pair(p, u).is_ok()
+                    );
+                if !step_ok || !pair_ok {
+                    reports.insert(
+                        e.amendment.slot,
+                        UnknownAmendmentReport {
+                            slot: e.amendment.slot,
+                            time_ms: e.time_ms,
+                            change: e.amendment.body.clone(),
+                        },
+                    );
+                }
+            } else if pq_known && name == GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1 {
+                cur_u = Some(*value);
+                let pair_ok = matches!(
+                    (cur_p, cur_u),
+                    (Some(p), Some(u)) if validate_pq_quota_pair(p, u).is_ok()
+                );
+                if !pair_ok {
+                    reports.insert(
+                        e.amendment.slot,
+                        UnknownAmendmentReport {
+                            slot: e.amendment.slot,
+                            time_ms: e.time_ms,
+                            change: e.amendment.body.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    reports.into_values().collect()
 }
 
 impl BlockReplayState {
@@ -452,7 +532,27 @@ impl BlockReplayState {
                 _ => slots.extend(values.values().flatten()),
             }
         }
+        if pq_quota_known(capabilities) && self.pq_block_quota().is_err() {
+            let latest_pq_slot = [
+                GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
+                GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
+            ]
+            .into_iter()
+            .filter_map(|name| {
+                self.activated_settings
+                    .get(name)?
+                    .values()
+                    .flatten()
+                    .copied()
+                    .max()
+            })
+            .max();
+            if let Some(slot) = latest_pq_slot {
+                slots.push(slot);
+            }
+        }
         slots.sort_unstable();
+        slots.dedup();
         slots
             .into_iter()
             .map(|slot| {
@@ -909,11 +1009,13 @@ pub fn may_vote(
     // held and newly listed changes can become due at this X.
     let mut reports = state.unknown_effective_changes(capabilities);
     let pool = state.waiting.iter().chain(&block.fields.listed);
-    reports.extend(unknown(
+    reports.extend(unknown_due_changes(
         capabilities,
+        state,
         classify(&state.start.content, block.x_ms, pool),
     ));
     reports.sort_unstable_by_key(|report| report.slot);
+    reports.dedup_by_key(|report| report.slot);
     if reports.is_empty() {
         Vote
     } else {

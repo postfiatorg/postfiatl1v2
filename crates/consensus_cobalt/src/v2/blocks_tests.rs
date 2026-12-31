@@ -2218,3 +2218,359 @@ fn built_in_capabilities_block_replay_and_block_c_quota_carryover() {
         Err(PqQuotaError::LocalUnavailable)
     );
 }
+
+#[test]
+fn followup_956_1_may_vote_abstains_on_pq_quota_coupling_violation() {
+    use super::slots::{PQ_MAX_PROOFS_SETTING, PQ_MAX_VERIFY_UNITS_SETTING};
+    use postfiat_types::pq_proof_quota::PqBlockQuota;
+
+    let s = start();
+    let carryover = PqBlockQuota::new(4, 1_024).unwrap();
+    let cat = RuleCatalog::built_in_from_pq_quota(carryover).unwrap();
+    let built_in_caps = ProgramCapabilities::built_in();
+
+    // Helper: deliver quorum proofs directly (simulating a foreign-catalog network) to a
+    // built-in-catalog engine and run `may_vote`.
+    let build_and_vote = |bodies: Vec<AmendmentBody>| {
+        let replay =
+            BlockReplayState::new(s.clone(), cat.switches.clone(), cat.initial_settings()).unwrap();
+        let t0 = s.first_check_t_ms();
+        let mut eng = SlotsEngine::new(
+            s.content
+                .validators
+                .iter()
+                .find(|v| v.validator_id() == six().ids[0])
+                .unwrap()
+                .first_view
+                .view()
+                .clone(),
+            &six().keys[0],
+            &six().public,
+            s.genesis_built_in(carryover).unwrap(),
+            &check,
+        )
+        .unwrap();
+        let mut prev = ID;
+        let mut listed = Vec::new();
+        let mut last_t = t0;
+        for (idx, body) in bodies.into_iter().enumerate() {
+            let slot = (idx + 1) as u64;
+            let t = t0 + (idx as u64) * STEP;
+            last_t = t;
+            let a = amendment(slot, prev, body);
+            let v = Value {
+                amendment_digest: a.digest().unwrap(),
+                time: t,
+            };
+            prev = v.amendment_digest;
+            let _ = eng.receive(&frame(1, slot, MessageBody::Init(a.clone())));
+            for msg_body in [
+                MessageBody::ValueFinish { round: 1, value: v },
+                MessageBody::BinaryFinish {
+                    cob10_round: 1,
+                    round: 0,
+                    bit: true,
+                },
+                MessageBody::BinaryFinish {
+                    cob10_round: 0,
+                    round: 0,
+                    bit: false,
+                },
+                MessageBody::Accept {
+                    amendment_digest: v.amendment_digest,
+                    time: v.time,
+                },
+            ] {
+                for i in 1..=4 {
+                    let _ = eng.receive(&frame(i, slot, msg_body.clone()));
+                }
+            }
+            // Deliver complete CHECK quorum at t so first_missing passes.
+            for i in 0..6 {
+                let _ = eng.receive(&frame(
+                    i,
+                    0,
+                    MessageBody::Check {
+                        time: t,
+                        pairs: vec![],
+                    },
+                ));
+            }
+            listed.push(ListedAmendment {
+                time_ms: t,
+                amendment: a,
+            });
+        }
+        eng.advance_time(last_t);
+        let _ = eng.tick(last_t);
+        let proposed = block(1, last_t + W, last_t, listed);
+        let outcome = may_vote(&eng, &replay, &built_in_caps, &proposed);
+        (outcome, replay, proposed)
+    };
+
+    // Case 1: P = 8 while U_cap = 1_024 -> violates U_cap >= 255 * P -> MUST abstain!
+    let (outcome, mut replay, proposed) = build_and_vote(vec![AmendmentBody::Setting {
+        name: PQ_MAX_PROOFS_SETTING.into(),
+        value: 8,
+    }]);
+    assert!(
+        matches!(outcome, VoteOutcome::AbstainUnknownChange(ref r) if r.len() == 1 && r[0].slot == 1),
+        "expected AbstainUnknownChange for (8, 1024), got {outcome:?}"
+    );
+    // Applying the foreign block makes pq_block_quota fail AND unknown_effective_changes flags it.
+    replay.apply_block(&proposed).unwrap();
+    assert!(replay.pq_block_quota().is_err());
+    assert!(!replay.unknown_effective_changes(&built_in_caps).is_empty());
+
+    // Case 2: U_cap = 512 while P = 4 -> violates 512 >= 1_020 -> MUST abstain!
+    let (outcome, _, _) = build_and_vote(vec![AmendmentBody::Setting {
+        name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+        value: 512,
+    }]);
+    assert!(
+        matches!(outcome, VoteOutcome::AbstainUnknownChange(ref r) if r.len() == 1 && r[0].slot == 1),
+        "expected AbstainUnknownChange for (4, 512), got {outcome:?}"
+    );
+
+    // Case 3: Raising U_cap = 2_040 then P = 8 in the same block is valid -> MUST Vote!
+    let (outcome, mut replay, proposed) = build_and_vote(vec![
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_040,
+        },
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    ]);
+    assert_eq!(outcome, VoteOutcome::Vote);
+    replay.apply_block(&proposed).unwrap();
+    assert_eq!(
+        replay.pq_block_quota().unwrap(),
+        PqBlockQuota::new(8, 2_040).unwrap()
+    );
+
+    // Case 4 (GLM-5.4 audit): Raising P = 8 BEFORE raising U_cap = 2_040 in the same block
+    // violates coupling at slot 1 (where SlotState::apply marks rules_known = false) -> MUST abstain!
+    let (outcome, _, _) = build_and_vote(vec![
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_040,
+        },
+    ]);
+    assert!(
+        matches!(outcome, VoteOutcome::AbstainUnknownChange(ref r) if r.len() == 1 && r[0].slot == 1),
+        "expected AbstainUnknownChange on slot 1 for [P->8, U->2040] from (4, 1024), got {outcome:?}"
+    );
+
+    // Case 5 (GLM-5.4 audit): Out-of-range P = 32, U_cap = 8_160 MUST abstain before voting
+    // and stay flagged in unknown_effective_changes after replay.
+    let (outcome, mut replay, proposed) = build_and_vote(vec![
+        AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 8_160,
+        },
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 32,
+        },
+    ]);
+    assert!(
+        matches!(outcome, VoteOutcome::AbstainUnknownChange(ref r) if r.len() == 2 && r[0].slot == 1 && r[1].slot == 2),
+        "expected AbstainUnknownChange for out-of-range (32, 8160), got {outcome:?}"
+    );
+    replay.apply_block(&proposed).unwrap();
+    assert_eq!(replay.unknown_effective_changes(&built_in_caps).len(), 2);
+}
+
+#[test]
+fn followup_956_2_in_force_step_rule_prevents_4_to_8_to_16_in_one_block() {
+    use super::slots::PQ_MAX_PROOFS_SETTING;
+    use postfiat_types::pq_proof_quota::PqBlockQuota;
+
+    let s = start();
+    let carryover = PqBlockQuota::new(4, 4_080).unwrap();
+    let cat = RuleCatalog::built_in_from_pq_quota(carryover).unwrap();
+    let built_in_caps = ProgramCapabilities::built_in();
+
+    // Ratify slot 1 (P = 8) and slot 2 (P = 16) 15s apart on a network that does not wait
+    // for block finality between steps.
+    let mut replay =
+        BlockReplayState::new(s.clone(), cat.switches.clone(), cat.initial_settings()).unwrap();
+    let t1 = s.first_check_t_ms();
+    let t2 = t1 + STEP;
+    let a1 = amendment(
+        1,
+        ID,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+    let a2 = amendment(
+        2,
+        a1.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    );
+
+    let mut foreign_cat = RuleCatalog::default();
+    foreign_cat.settings.insert(
+        PQ_MAX_PROOFS_SETTING.into(),
+        SettingRule {
+            initial: 4,
+            min: 1,
+            max: 16,
+            required_switch: None,
+            widened: None,
+        },
+    );
+    foreign_cat.settings.insert(
+        super::slots::PQ_MAX_VERIFY_UNITS_SETTING.into(),
+        SettingRule {
+            initial: 4_080,
+            min: 256,
+            max: 4_096,
+            required_switch: None,
+            widened: None,
+        },
+    );
+    // Ratify slot 1 and slot 2 using foreign catalog nodes (no mark_block_final in between).
+    let mut net = Network::new();
+    net.nodes = (0..6)
+        .map(|i| {
+            let v = s
+                .content
+                .validators
+                .iter()
+                .find(|v| v.validator_id() == six().ids[i])
+                .unwrap();
+            SlotsEngine::new(
+                v.first_view.view().clone(),
+                &six().keys[i],
+                &six().public,
+                s.genesis(foreign_cat.clone()),
+                &check,
+            )
+            .unwrap()
+        })
+        .collect();
+    // Deliver slot 1 (4 -> 8) directly.
+    net.propose(0, &a1);
+    net.drain();
+    for i in 0..6 {
+        net.tick(i, t1);
+    }
+    net.settle(1, false, false);
+    // Advance mark_block_final on foreign nodes only so foreign nodes ratify slot 2 (8 -> 16)
+    // for our test proof, simulating a foreign catalog that chained 4 -> 8 -> 16 in 15s.
+    let v1 = net.nodes[0].ratified()[&1];
+    for n in &mut net.nodes {
+        n.mark_block_final(t1, [(1, v1)]).unwrap();
+    }
+    net.propose(0, &a2);
+    net.drain();
+    for i in 0..6 {
+        net.tick(i, t2);
+    }
+    net.settle(2, false, false);
+
+    let mut eng = SlotsEngine::new(
+        s.content
+            .validators
+            .iter()
+            .find(|v| v.validator_id() == six().ids[5])
+            .unwrap()
+            .first_view
+            .view()
+            .clone(),
+        &six().keys[5],
+        &six().public,
+        s.genesis_built_in(carryover).unwrap(),
+        &check,
+    )
+    .unwrap();
+    eng.advance_time(t2);
+    let _ = eng.tick(t2).unwrap();
+    for slot in [1u64, 2] {
+        for f in &net.nodes[0].slot_proof(slot).unwrap().frames {
+            let _ = eng.receive(f);
+        }
+    }
+    for f in net.nodes[0].stored_messages() {
+        let code = f[4 + chain().encode().len() + 40];
+        if code == 4 {
+            let _ = eng.receive(f);
+        }
+    }
+
+    // 1. Single block landing 4 -> 8 -> 16 at once MUST abstain on slot 2 because 8 was never
+    //    in force on chain!
+    let combined = block(
+        1,
+        t2 + W,
+        t2,
+        vec![
+            ListedAmendment {
+                time_ms: t1,
+                amendment: a1.clone(),
+            },
+            ListedAmendment {
+                time_ms: t2,
+                amendment: a2.clone(),
+            },
+        ],
+    );
+    assert_eq!(
+        may_vote(&eng, &replay, &built_in_caps, &combined),
+        VoteOutcome::AbstainUnknownChange(vec![UnknownAmendmentReport {
+            slot: 2,
+            time_ms: t2,
+            change: a2.body.clone(),
+        }])
+    );
+
+    // 2. Two separate blocks: Block 1 puts 8 in force, then Block 2 steps 8 -> 16 -> both Vote!
+    let b1 = block(
+        1,
+        t1 + W,
+        t1,
+        vec![ListedAmendment {
+            time_ms: t1,
+            amendment: a1,
+        }],
+    );
+    assert_eq!(
+        may_vote(&eng, &replay, &built_in_caps, &b1),
+        VoteOutcome::Vote
+    );
+    replay.apply_block(&b1).unwrap();
+    assert_eq!(
+        replay.pq_block_quota().unwrap(),
+        PqBlockQuota::new(8, 4_080).unwrap()
+    );
+    let b2 = block(
+        2,
+        t2 + W,
+        t2,
+        vec![ListedAmendment {
+            time_ms: t2,
+            amendment: a2,
+        }],
+    );
+    assert_eq!(
+        may_vote(&eng, &replay, &built_in_caps, &b2),
+        VoteOutcome::Vote
+    );
+    replay.apply_block(&b2).unwrap();
+    assert_eq!(
+        replay.pq_block_quota().unwrap(),
+        PqBlockQuota::new(16, 4_080).unwrap()
+    );
+}

@@ -1901,6 +1901,7 @@ mod tests {
             GenesisConfig {
                 start_digest: Digest([7; 48]),
                 first_time: 2 * STEP,
+                rule_switch_delay_ms: 0,
                 initial_validators: BTreeMap::from([(
                     id,
                     postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(
@@ -4940,10 +4941,11 @@ mod tests {
             assert_eq!(scaled.oversized, 512 + 8 * extra + 1);
         }
 
-        // Verify the live peer's tracker itself was updated to K = 2 (`drop_threshold = 520`):
-        // arrival Valid (1) + 2 * BadSignature (256) = 513 <= 520 (Keep — would drop at K = 1!),
-        // third BadSignature = 769 > 520 (ShouldDrop)!
+        // Verify a stranger (not in the trust view) stays on the unscaled base 512 budget
+        // even at K = 2 (`1 + 2 * 256 = 513 > 512 -> ShouldDrop`), while a view member gets
+        // the K = 2 scaled 520 budget (`513 <= 520 -> Keep`, 3rd BadSignature -> ShouldDrop)!
         assert_eq!(node.peers().count(), 1);
+        assert!(!node.transport.is_member(id(&remote).0));
         let live_frame = encoded(
             &remote,
             99,
@@ -4963,6 +4965,39 @@ mod tests {
                 );
                 assert_eq!(
                     node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::ShouldDrop
+                );
+                true
+            } else {
+                false
+            }
+        });
+        drop(client);
+
+        // Now connect a view member at K = 2 and confirm it gets the scaled 520 budget.
+        let member = signer(3);
+        node.transport
+            .set_view_members(BTreeSet::from([id(&owner).0, id(&member).0]));
+        let (mut m_client, m_req) = peer(&mut node, &member);
+        let member_frame = encoded(
+            &member,
+            99,
+            MessageBody::Accept {
+                amendment_digest: Digest([0xbb; 48]),
+                time: STEP,
+            },
+        );
+        m_client.try_send(m_req.addr, &member_frame).unwrap();
+        drive_until(|| {
+            m_client.poll().unwrap();
+            let mut got = node.transport.poll().unwrap();
+            if let Some(f) = got.pop() {
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
                     ChargeResult::Keep
                 );
                 assert_eq!(
@@ -4974,7 +5009,7 @@ mod tests {
                 false
             }
         });
-        drop(client);
+        drop(m_client);
         drop(node);
 
         // 3. Reopening from stored state restores K = 2 and exact scaled allowances!

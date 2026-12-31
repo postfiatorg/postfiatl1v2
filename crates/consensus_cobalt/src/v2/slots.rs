@@ -242,6 +242,10 @@ impl SettingRule {
 pub struct GenesisConfig {
     pub start_digest: Digest,
     pub first_time: u64,
+    /// COB-17 rule-switch delay `D` (ms): a listed `RuleSwitch` and any following
+    /// `Setting` stay held in `BlockReplayState::waiting` until `X >= T + W + D`
+    /// (guaranteed on finalized blocks once `T + D <= final_block_z`).
+    pub rule_switch_delay_ms: u64,
     /// Block (ML-DSA-87) and bridge (SLH-DSA-SHA2-256s) keys, indexed by Cobalt ID.
     pub initial_validators: BTreeMap<ValidatorId, ValidatorKeys>,
     pub initial_coin_keys: BTreeSet<(ValidatorId, CoinKey)>,
@@ -311,10 +315,19 @@ impl SlotState {
 
     /// Check COB-11 eligibility of an amendment body against this projected slot state.
     pub fn is_eligible(&self, catalog: &RuleCatalog, body: &AmendmentBody) -> bool {
-        self.eligible(catalog, body)
+        self.eligible_with_in_force(
+            catalog,
+            body,
+            self.settings.get(PQ_MAX_PROOFS_SETTING).copied(),
+        )
     }
 
-    fn setting_transition_allowed(&self, name: &str, value: u64) -> bool {
+    fn setting_transition_allowed_with_in_force(
+        &self,
+        name: &str,
+        value: u64,
+        in_force_pq_proofs: Option<u64>,
+    ) -> bool {
         match name {
             PQ_MAX_PROOFS_SETTING => {
                 let (Some(&old_p), Some(&cur_u)) = (
@@ -323,7 +336,13 @@ impl SlotState {
                 ) else {
                     return false;
                 };
-                validate_proof_count_step(old_p, value).is_ok()
+                // B.3.4: upward steps above 4 must also be a valid single step
+                // from the value currently in force on finalized blocks so
+                // `4 -> 8 -> 16` cannot chain before `8` takes effect.
+                let in_force_ok = in_force_pq_proofs
+                    .is_none_or(|p0| value <= p0 || validate_proof_count_step(p0, value).is_ok());
+                in_force_ok
+                    && validate_proof_count_step(old_p, value).is_ok()
                     && validate_pq_quota_pair(value, cur_u).is_ok()
             }
             PQ_MAX_VERIFY_UNITS_SETTING => {
@@ -336,7 +355,12 @@ impl SlotState {
         }
     }
 
-    fn eligible(&self, catalog: &RuleCatalog, body: &AmendmentBody) -> bool {
+    fn eligible_with_in_force(
+        &self,
+        catalog: &RuleCatalog,
+        body: &AmendmentBody,
+        in_force_pq_proofs: Option<u64>,
+    ) -> bool {
         match body {
             // COB-11: this arm never consults any rule or setting.
             // Both block and bridge keys are nonzero and distinct across listed validators;
@@ -388,7 +412,11 @@ impl SlotState {
                             .is_none_or(|s| self.switches.get(s) == Some(&true))
                             && r.in_range(*value, &self.switches)
                             && self.settings.get(name) != Some(value)
-                            && self.setting_transition_allowed(name, *value)
+                            && self.setting_transition_allowed_with_in_force(
+                                name,
+                                *value,
+                                in_force_pq_proofs,
+                            )
                     })
             }
         }
@@ -396,7 +424,7 @@ impl SlotState {
 
     // Support is never a condition for applying the result. Even an old
     // program can keep tracking committee and coin-key changes exactly.
-    fn apply(&mut self, digest: Digest, a: &Amendment) {
+    fn apply(&mut self, catalog: &RuleCatalog, digest: Digest, a: &Amendment) {
         match &a.body {
             AmendmentBody::Validator { id, action } => match action {
                 ValidatorAction::Add {
@@ -430,8 +458,35 @@ impl SlotState {
                 }
             }
             AmendmentBody::Setting { name, value } => {
-                if let Some(old) = self.settings.get_mut(name) {
-                    *old = *value;
+                if let Some(rule) = catalog.settings.get(name) {
+                    let in_range = rule
+                        .required_switch
+                        .as_ref()
+                        .is_none_or(|s| self.switches.get(s) == Some(&true))
+                        && rule.in_range(*value, &self.switches);
+                    if !in_range {
+                        self.rules_known = false;
+                    }
+                    if let Some(old) = self.settings.get_mut(name) {
+                        let prev = *old;
+                        *old = *value;
+                        if name == PQ_MAX_PROOFS_SETTING
+                            && validate_proof_count_step(prev, *value).is_err()
+                        {
+                            self.rules_known = false;
+                        }
+                    } else {
+                        self.rules_known = false;
+                    }
+                    if (name == PQ_MAX_PROOFS_SETTING || name == PQ_MAX_VERIFY_UNITS_SETTING)
+                        && self
+                            .settings
+                            .get(PQ_MAX_PROOFS_SETTING)
+                            .zip(self.settings.get(PQ_MAX_VERIFY_UNITS_SETTING))
+                            .is_some_and(|(&p, &u)| validate_pq_quota_pair(p, u).is_err())
+                    {
+                        self.rules_known = false;
+                    }
                 } else {
                     self.rules_known = false;
                 }
@@ -508,6 +563,8 @@ struct State<'a> {
     last_check_t: Option<u64>,
     ratified: BTreeMap<u64, Value>,
     projection: Arc<SlotState>,
+    in_force_through: u64,
+    in_force_pq_proofs: Option<u64>,
     final_block_z: Option<u64>,
     listed_amendments: BTreeMap<u64, Value>,
 }
@@ -678,6 +735,8 @@ struct StageUndo {
     last_check_t: Option<u64>,
     retry_after: Option<(Digest, u64, ValidatorId)>,
     projection: Arc<SlotState>,
+    in_force_through: u64,
+    in_force_pq_proofs: Option<u64>,
     frames_len: usize,
     ops: Vec<StageOp>,
 }
@@ -688,6 +747,8 @@ impl StageUndo {
         engine.state.last_check_t = self.last_check_t;
         engine.state.retry_after = self.retry_after;
         engine.state.projection = self.projection;
+        engine.state.in_force_through = self.in_force_through;
+        engine.state.in_force_pq_proofs = self.in_force_pq_proofs;
         engine.frames.truncate(self.frames_len);
         for op in self.ops.into_iter().rev() {
             match op {
@@ -883,6 +944,8 @@ pub(super) struct FullMemorySnapshot {
     last_check_t: Option<u64>,
     ratified: BTreeMap<u64, Value>,
     projection: SlotState,
+    in_force_through: u64,
+    in_force_pq_proofs: Option<u64>,
     final_block_z: Option<u64>,
     listed_amendments: BTreeMap<u64, Value>,
     frames: Vec<Vec<u8>>,
@@ -936,6 +999,8 @@ pub(super) struct CanonicalMemorySnapshot {
     last_check_t: Option<u64>,
     ratified: BTreeMap<u64, Value>,
     projection: SlotState,
+    in_force_through: u64,
+    in_force_pq_proofs: Option<u64>,
     final_block_z: Option<u64>,
     listed_amendments: BTreeMap<u64, Value>,
     frames: Vec<CanonicalFrame>,
@@ -1014,6 +1079,8 @@ impl FullMemorySnapshot {
             last_check_t: self.last_check_t,
             ratified: self.ratified.clone(),
             projection: self.projection.clone(),
+            in_force_through: self.in_force_through,
+            in_force_pq_proofs: self.in_force_pq_proofs,
             final_block_z: self.final_block_z,
             listed_amendments: self.listed_amendments.clone(),
             frames: canonicalize(&self.frames),
@@ -1120,6 +1187,12 @@ impl<'a> SlotsEngine<'a> {
         }
         let keys = keyring(view.owner, signer, known_keys)?;
         let projection = Arc::new(SlotState::start(&genesis, check)?);
+        debug_assert_eq!(projection.applied_through, 0);
+        let in_force_pq_proofs = genesis
+            .catalog
+            .settings
+            .get(PQ_MAX_PROOFS_SETTING)
+            .map(|r| r.initial);
         Ok(Self {
             now_ms: genesis.first_time,
             genesis: Arc::new(genesis),
@@ -1148,6 +1221,8 @@ impl<'a> SlotsEngine<'a> {
                 last_check_t: None,
                 ratified: BTreeMap::new(),
                 projection,
+                in_force_through: 0,
+                in_force_pq_proofs,
                 final_block_z: None,
                 listed_amendments: BTreeMap::new(),
             },
@@ -1296,6 +1371,8 @@ impl<'a> SlotsEngine<'a> {
             last_check_t,
             ratified,
             projection,
+            in_force_through,
+            in_force_pq_proofs,
             final_block_z,
             listed_amendments,
         } = state;
@@ -1355,6 +1432,8 @@ impl<'a> SlotsEngine<'a> {
             last_check_t: *last_check_t,
             ratified: ratified.clone(),
             projection: projection.as_ref().clone(),
+            in_force_through: *in_force_through,
+            in_force_pq_proofs: *in_force_pq_proofs,
             final_block_z: *final_block_z,
             listed_amendments: listed_amendments.clone(),
             frames: frames.clone(),
@@ -1414,6 +1493,8 @@ impl<'a> SlotsEngine<'a> {
             last_check_t: self.state.last_check_t,
             retry_after: self.state.retry_after,
             projection: self.state.projection.clone(),
+            in_force_through: self.state.in_force_through,
+            in_force_pq_proofs: self.state.in_force_pq_proofs,
             frames_len: before_frames_len,
             ops: Vec::new(),
         });
@@ -1933,7 +2014,11 @@ impl<'a> SlotsEngine<'a> {
         let state = self.slot_state();
         state.applied_through + 1 == a.slot
             && a.previous == state.previous
-            && state.eligible(&self.genesis.catalog, &a.body)
+            && state.eligible_with_in_force(
+                &self.genesis.catalog,
+                &a.body,
+                self.state.in_force_pq_proofs,
+            )
     }
 
     pub fn supports(&self, a: &Amendment) -> bool {
@@ -1972,19 +2057,23 @@ impl<'a> SlotsEngine<'a> {
         let digest = self.check_amendment(&a)?;
         if self.state.pruned_slots.contains_key(&a.slot)
             || self.state.ratified.contains_key(&a.slot)
-            || self.state.yeses.contains_key(&digest)
+            || (self.state.yeses.contains_key(&digest)
+                && (self.supports(&a) || !self.fits_projection(&a)))
         {
             return Ok(Vec::new());
         }
         self.stage(|engine| {
-            let a = Arc::new(a);
-            let prev = engine.state.yeses.insert(digest, a);
-            engine.push_undo(StageOp::YesPrev { digest, prev });
-            if let Some(prev_req) = engine.state.requested.remove(&digest) {
-                engine.push_undo(StageOp::RequestedRemove {
-                    digest,
-                    prev: prev_req,
-                });
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                engine.state.yeses.entry(digest)
+            {
+                slot.insert(Arc::new(a));
+                engine.push_undo(StageOp::YesPrev { digest, prev: None });
+                if let Some(prev_req) = engine.state.requested.remove(&digest) {
+                    engine.push_undo(StageOp::RequestedRemove {
+                        digest,
+                        prev: prev_req,
+                    });
+                }
             }
             let mut out = Vec::new();
             engine.activate_yes(digest, &mut out)?;
@@ -2171,12 +2260,15 @@ impl<'a> SlotsEngine<'a> {
                 break;
             }
             if matches!(a.body, AmendmentBody::RemoveCoinKey { .. })
-                && !self.slot_state().eligible(&self.genesis.catalog, &a.body)
+                && !self
+                    .slot_state()
+                    .is_eligible(&self.genesis.catalog, &a.body)
             {
                 return Err(Error::InvalidKey);
             }
-            Arc::make_mut(&mut self.state.projection).apply(d, a);
+            Arc::make_mut(&mut self.state.projection).apply(&self.genesis.catalog, d, a);
         }
+        self.advance_in_force();
         let applied_after = self.slot_state().applied_through;
         let newly_requested: Vec<_> = self
             .state
@@ -2201,7 +2293,10 @@ impl<'a> SlotsEngine<'a> {
             // view. That choice must survive losing the preceding proof.
             self.state.used_through = self.state.used_through.max(k);
         }
-        if k != before || applied != self.slot_state().applied_through {
+        if k != before
+            || applied != self.slot_state().applied_through
+            || !self.state.yeses.is_empty()
+        {
             self.activate_slot(k, out)?;
         }
         Ok(())
@@ -2412,6 +2507,43 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
+    fn advance_in_force(&mut self) {
+        let Some(final_z) = self.state.final_block_z else {
+            return;
+        };
+        let delay = u128::from(self.genesis.rule_switch_delay_ms);
+        while self.state.in_force_through < self.state.projection.applied_through {
+            let next = self.state.in_force_through + 1;
+            let Some(&listed_v) = self.state.listed_amendments.get(&next) else {
+                break;
+            };
+            if self.state.ratified.get(&next) != Some(&listed_v) {
+                break;
+            }
+            let Some(a) = self
+                .amendment(listed_v.amendment_digest)
+                .filter(|a| a.slot == next)
+            else {
+                break;
+            };
+            // COB-17: a listed RuleSwitch (and any Setting listed after it) stays
+            // held until X >= T + W + D. Because every final block has X >= Z + W,
+            // waiting until `T + D <= final_z` guarantees the switch and following
+            // settings have taken effect in `BlockReplayState`.
+            if matches!(a.body, AmendmentBody::RuleSwitch { .. })
+                && u128::from(listed_v.time) + delay > u128::from(final_z)
+            {
+                break;
+            }
+            if let AmendmentBody::Setting { name, value } = &a.body {
+                if name == PQ_MAX_PROOFS_SETTING && self.state.in_force_pq_proofs.is_some() {
+                    self.state.in_force_pq_proofs = Some(*value);
+                }
+            }
+            self.state.in_force_through = next;
+        }
+    }
+
     pub fn mark_block_final(
         &mut self,
         z: u64,
@@ -2447,6 +2579,7 @@ impl<'a> SlotsEngine<'a> {
         self.state.final_block_z = Some(z);
         self.advance_time(z);
         self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
+        self.advance_in_force();
         Ok(())
     }
 
@@ -2589,11 +2722,20 @@ impl<'a> SlotsEngine<'a> {
         // COB-14 / COB-19 (3): skip times already on disk or covered by a final block.
         let floor = self.last_own_check_time().max(self.state.final_block_z);
         let mut next = self.first_after(floor);
-        if next.is_none_or(|t| t > now) {
+        let open = self.lowest_unratified_slot();
+        let has_ready_yes = self
+            .state
+            .yeses
+            .values()
+            .any(|a| a.slot == open && !self.supports(a) && self.fits_projection(a));
+        if next.is_none_or(|t| t > now) && !has_ready_yes {
             return Ok((Vec::new(), false));
         }
         let out = self.stage(|engine| {
             let mut out = Vec::new();
+            if has_ready_yes {
+                engine.activate_slot(open, &mut out)?;
+            }
             for _ in 0..max_checks {
                 let Some(time) = next.filter(|&t| t <= now) else {
                     break;

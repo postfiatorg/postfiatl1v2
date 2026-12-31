@@ -25,6 +25,7 @@ fn genesis() -> GenesisConfig {
     GenesisConfig {
         start_digest: START,
         first_time: STEP,
+        rule_switch_delay_ms: 0,
         initial_validators: (0..2)
             .map(|i| {
                 (
@@ -4742,6 +4743,7 @@ fn stage_rollback_covers_coin_book_coin_mail_and_rebuild_commit_guard() {
     let coin_genesis = GenesisConfig {
         start_digest: START,
         first_time: STEP,
+        rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {
                 (
@@ -5481,7 +5483,8 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
         },
     );
 
-    // Slot 4: raise U_cap to 4_080; step rule refuses 8 -> 9/12/15, permits 8 -> 16.
+    // Slot 4: raise U_cap to 4_080; step rule refuses 8 -> 9/12/15, and ALSO refuses
+    // 8 -> 16 until P = 8 is actually in force via mark_block_final!
     ratify(
         &mut net,
         &mut slot,
@@ -5503,8 +5506,25 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             },
         );
     }
+    let premature_16 = change(
+        slot,
+        prev,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    );
+    assert!(!net.nodes[1].eligible(&premature_16));
 
-    // Slot 5: raise P: 8 -> 16.
+    // Finalize slots 1..=4 on chain so P = 8 is now in force; then Slot 5: raise P: 8 -> 16.
+    let listed_through_4: Vec<_> = (1..=4u64)
+        .map(|k| (k, net.nodes[0].ratified()[&k]))
+        .collect();
+    let final_z = listed_through_4.last().unwrap().1.time;
+    for n in &mut net.nodes {
+        n.mark_block_final(final_z, listed_through_4.iter().copied())
+            .unwrap();
+    }
     ratify(
         &mut net,
         &mut slot,
@@ -5652,4 +5672,256 @@ fn built_in_rule_catalog_enforces_pq_quota_bounds_steps_coupling_and_refuses_unk
             key: coin_key(0),
         },
     ));
+}
+
+#[test]
+fn followup_956_2_slots_engine_checks_pq_proof_step_against_in_force_value() {
+    let cat = RuleCatalog::built_in_with_pq_quota(4, 4_080).unwrap();
+    let make_genesis = |catalog: RuleCatalog| GenesisConfig {
+        catalog,
+        ..genesis()
+    };
+    let mut net = Network::new();
+    net.nodes = (0..6)
+        .map(|i| {
+            SlotsEngine::new(
+                uniform(i),
+                &six().keys[i],
+                &six().public,
+                make_genesis(cat.clone()),
+                &|_| true,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    // Slot 1 ratifies P = 8 (valid single step from in-force 4).
+    let a1 = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    };
+    net.propose(0, &a1);
+    net.drain();
+    for i in 0..6 {
+        net.tick(i, STEP);
+    }
+    net.settle(1, false, false);
+    assert_eq!(net.nodes[0].slot_state().settings[PQ_MAX_PROOFS_SETTING], 8);
+
+    // BEFORE slot 1 is finalized on chain (mark_block_final), proposing P = 16 in slot 2
+    // MUST be refused (zero ECHO even after operator_yes) because the value in force is still 4!
+    let a2 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: a1.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    };
+    assert!(
+        net.nodes[0].operator_yes(a2.clone()).unwrap().is_empty() && !net.nodes[0].supports(&a2),
+        "must refuse 8 -> 16 before P = 8 is in force via mark_block_final"
+    );
+
+    // Once a finalized block lists slot 1 (P = 8 is now in force!), slot 2 (P = 16) IS eligible,
+    // and the early `operator_yes` activates AUTOMATICALLY on the very next `tick` (no second
+    // `operator_yes` call needed) AND survives cold snapshot recovery (`from_stored_state_at`).
+    let v1 = net.nodes[0].ratified()[&1];
+    net.nodes[0].mark_block_final(STEP, [(1, v1)]).unwrap();
+    assert!(
+        net.nodes[0].eligible(&a2),
+        "must accept 8 -> 16 as eligible once P = 8 is in force"
+    );
+    let _ = net.nodes[0].tick(STEP).unwrap();
+    assert!(
+        net.nodes[0].supports(&a2),
+        "early operator_yes must activate automatically on tick once P = 8 is in force"
+    );
+    let stored = net.nodes[0].stored_state();
+    let (reloaded, sends) = SlotsEngine::from_stored_state_at(
+        make_genesis(cat.clone()),
+        &six().keys[0],
+        &six().public,
+        &stored,
+        &|_| true,
+        STEP,
+    )
+    .unwrap();
+    assert!(sends.is_empty());
+    assert_eq!(
+        reloaded.full_memory_snapshot(),
+        net.nodes[0].full_memory_snapshot(),
+        "in_force_through and in_force_pq_proofs must survive cold snapshot recovery"
+    );
+
+    // Late RuleSwitch holding P = 8 behind COB-17 delay D: even after block 1 finalizes
+    // [slot 1: RuleSwitch, slot 2: P = 8] at Z = STEP, P = 16 in slot 3 MUST stay blocked
+    // until final_block_z >= T_switch + D, preventing [P -> 8, P -> 16] from releasing
+    // together in the same block!
+    let mut delayed_cat = cat;
+    delayed_cat.switches.insert("gate".into(), false);
+    let delay = 4 * STEP;
+    let delayed_genesis = GenesisConfig {
+        rule_switch_delay_ms: delay,
+        catalog: delayed_cat,
+        ..genesis()
+    };
+    let mut dnet = Network::new();
+    dnet.nodes = (0..6)
+        .map(|i| {
+            SlotsEngine::new(
+                uniform(i),
+                &six().keys[i],
+                &six().public,
+                delayed_genesis.clone(),
+                &|_| true,
+            )
+            .unwrap()
+        })
+        .collect();
+    let sw = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::RuleSwitch {
+            name: "gate".into(),
+            enabled: true,
+        },
+    };
+    dnet.propose(0, &sw);
+    dnet.drain();
+    for i in 0..6 {
+        dnet.tick(i, STEP);
+    }
+    dnet.settle(1, false, false);
+    let p8 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: sw.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    };
+    dnet.propose(0, &p8);
+    dnet.drain();
+    for i in 0..6 {
+        dnet.tick(i, 2 * STEP);
+    }
+    dnet.settle(2, false, false);
+    let p16 = Amendment {
+        chain: chain(),
+        slot: 3,
+        previous: p8.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    };
+    let v_sw = dnet.nodes[0].ratified()[&1];
+    let v_p8 = dnet.nodes[0].ratified()[&2];
+    // Finalize at Z = 2 * STEP (< T_switch + D = 5 * STEP): RuleSwitch is still held,
+    // so P = 8 is NOT yet in force and P = 16 MUST remain ineligible.
+    dnet.nodes[0]
+        .mark_block_final(2 * STEP, [(1, v_sw), (2, v_p8)])
+        .unwrap();
+    assert!(
+        !dnet.nodes[0].eligible(&p16),
+        "must keep 8 -> 16 blocked while P = 8 is still held behind a late RuleSwitch"
+    );
+    // Advance final_block_z to T_switch + D (5 * STEP): switch and P = 8 are now guaranteed
+    // effective in BlockReplayState, so P = 16 becomes eligible!
+    dnet.nodes[0]
+        .mark_block_final(v_sw.time + delay, [])
+        .unwrap();
+    assert!(
+        dnet.nodes[0].eligible(&p16),
+        "must allow 8 -> 16 once final_block_z >= T_switch + D"
+    );
+}
+
+#[test]
+fn followup_956_3_out_of_range_ratified_setting_sets_rules_known_false() {
+    let built_in = RuleCatalog::built_in();
+    let mut wide = RuleCatalog::default();
+    wide.settings.insert(
+        PQ_MAX_PROOFS_SETTING.into(),
+        SettingRule {
+            initial: 4,
+            min: 1,
+            max: 64,
+            required_switch: None,
+            widened: None,
+        },
+    );
+    wide.settings.insert(
+        PQ_MAX_VERIFY_UNITS_SETTING.into(),
+        SettingRule {
+            initial: 1_024,
+            min: 256,
+            max: 16_384,
+            required_switch: None,
+            widened: None,
+        },
+    );
+    let make_genesis = |catalog: RuleCatalog| GenesisConfig {
+        catalog,
+        ..genesis()
+    };
+
+    // Build a valid quorum proof for P = 32 (outside built-in [1, 16]) on a solo/six node.
+    let a = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 32,
+        },
+    };
+    let v = val(&a, STEP);
+    let mut local = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        make_genesis(built_in),
+        &|_| true,
+    )
+    .unwrap();
+    assert!(local.slot_state().rules_known);
+    // Deliver text + full quorum proof for slot 1 (P = 32).
+    local.receive(&frame(1, 1, Init(a.clone()))).unwrap();
+    for body in [
+        ValueFinish { round: 1, value: v },
+        BinaryMessage::Finish { bit: true }.into_body(1),
+        finish(false),
+        accept(v),
+    ] {
+        for i in 1..=4 {
+            local.receive(&frame(i, 1, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(local.slot_state().applied_through, 1);
+    assert_eq!(local.slot_state().settings[PQ_MAX_PROOFS_SETTING], 32);
+    assert!(
+        !local.slot_state().rules_known,
+        "ratifying out-of-range P = 32 must set rules_known = false"
+    );
+    // Support for later setting changes must stop too, while validator/coin-key changes stay eligible.
+    let next_setting = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: a.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+            value: 2_048,
+        },
+    };
+    assert!(!local.supports(&next_setting));
 }

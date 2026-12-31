@@ -201,9 +201,23 @@ impl PeerChargeTracker {
 
     /// Switch to a newly scaled allowance at `now_ms` without resetting prior
     /// penalty history: decay elapsed time up to `now_ms` at the previous rate,
-    /// then apply the new allowance for all subsequent time and events.
+    /// then apply the new allowance for all subsequent time and events. When
+    /// the drop threshold shrinks (e.g. many coin keys removed in one block),
+    /// rescale any positive score proportionally to the new threshold (rounding
+    /// up) so an honest peer's in-budget usage keeps the same fraction and fade
+    /// time instead of dropping on its next message, while over-budget peers
+    /// remain strictly above the new threshold.
     pub fn update_config(&mut self, config: PeerChargeConfig, now_ms: u64) {
         self.decay_to(now_ms);
+        let old_t = u128::from(self.config.drop_threshold);
+        let new_t = u128::from(config.drop_threshold);
+        if self.score > 0 && old_t > 0 && new_t > 0 && new_t < old_t {
+            let q = self.score / old_t;
+            let r = self.score % old_t;
+            self.score = q
+                .saturating_mul(new_t)
+                .saturating_add(r.saturating_mul(new_t).div_ceil(old_t));
+        }
         self.config = config;
     }
 
@@ -516,10 +530,10 @@ impl<'a> CobaltV2Transport<'a> {
         let local = Identity::new(chain.into(), signer)?;
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
-        let base_charges = config.charges;
+        let base_charges = config.charges.for_coin_keys(1);
         let active_coin_keys = 1;
         let mut config = config;
-        config.charges = base_charges.for_coin_keys(active_coin_keys);
+        config.charges = base_charges;
         Ok(Self {
             listener,
             local,
@@ -543,10 +557,15 @@ impl<'a> CobaltV2Transport<'a> {
         self.view_members = members.into_iter().map(Into::into).collect();
         let mut remaining = self.config.max_strangers;
         let now = Instant::now();
+        let ms = now.duration_since(self.start).as_millis() as u64;
+        let member_cfg = self.config.charges;
+        let base_cfg = self.base_charges;
         self.peers.retain(|addr, p| {
             if self.view_members.contains(&p.id) {
+                p.charges.update_config(member_cfg, ms);
                 return true;
             }
+            p.charges.update_config(base_cfg, ms);
             if remaining == 0 {
                 p.meter(
                     PeerCharge::Requested,
@@ -570,8 +589,8 @@ impl<'a> CobaltV2Transport<'a> {
     }
 
     /// COB-20 (3): scale connection point allowances to the active coin-key
-    /// count `K` across all live peers, member answer meters, and remembered
-    /// stranger scores without discarding accumulated penalties.
+    /// count `K` for view members only. Strangers and `member_answers` keep
+    /// the unscaled base allowance.
     pub fn set_active_coin_keys(&mut self, active_coin_keys: usize) {
         let active_coin_keys = active_coin_keys.max(1);
         if self.active_coin_keys == active_coin_keys {
@@ -582,11 +601,9 @@ impl<'a> CobaltV2Transport<'a> {
         self.config.charges = scaled;
         let ms = Instant::now().duration_since(self.start).as_millis() as u64;
         for peer in self.peers.values_mut() {
-            peer.charges.update_config(scaled, ms);
-            peer.member_answers.update_config(scaled, ms);
-        }
-        for (tracker, _) in self.stranger_charges.values_mut() {
-            tracker.update_config(scaled, ms);
+            if self.view_members.contains(&peer.id) {
+                peer.charges.update_config(scaled, ms);
+            }
         }
     }
 
@@ -859,7 +876,11 @@ impl<'a> CobaltV2Transport<'a> {
             let h = self.pending.remove(&addr).unwrap();
             let id = peer.id;
             let member = self.view_members.contains(&id);
-            let mut charges = PeerChargeTracker::new(self.config.charges);
+            let mut charges = PeerChargeTracker::new(if member {
+                self.config.charges
+            } else {
+                self.base_charges
+            });
             if !member {
                 if let Some(&(previous, seen)) =
                     self.stranger_charges.get(&addr.ip().to_canonical())
@@ -867,7 +888,7 @@ impl<'a> CobaltV2Transport<'a> {
                     if now.duration_since(seen) < STRANGER_MEMORY {
                         charges = previous;
                         let ms = now.duration_since(self.start).as_millis() as u64;
-                        charges.update_config(self.config.charges, ms);
+                        charges.update_config(self.base_charges, ms);
                         if charges.charge(PeerCharge::Requested, ms) == ChargeResult::ShouldDrop {
                             self.charge_drops += 1;
                             continue;
@@ -909,7 +930,7 @@ impl<'a> CobaltV2Transport<'a> {
                     session: peer.session,
                     first: peer.first,
                     answering: None,
-                    member_answers: PeerChargeTracker::new(self.config.charges),
+                    member_answers: PeerChargeTracker::new(self.base_charges),
                     connection: Arc::new(()),
                     charges,
                     live_votes: VecDeque::new(),

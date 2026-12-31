@@ -1621,6 +1621,7 @@ fn discarded_future_gossip_does_not_spend_the_connection_budget() {
         GenesisConfig {
             start_digest: Digest([0; 48]),
             first_time: CHECK_INTERVAL_MS,
+            rule_switch_delay_ms: 0,
             initial_validators: BTreeMap::from([(
                 Id(id(0)),
                 postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(pk, [1; 64]),
@@ -2441,26 +2442,25 @@ fn coin_key_allowances_grow_with_k_fade_within_seconds_and_preserve_penalties() 
     );
 
     // 3. `update_config` decays elapsed time at the OLD rate before switching to the NEW rate,
-    //    preserving accumulated penalty history when K shrinks!
+    //    and rescales nonzero scores proportionally when the drop threshold shrinks!
     let mut tracker = PeerChargeTracker::new(scaled_300);
     for _ in 0..1_000 {
         assert_eq!(tracker.charge(Valid, 1_000), ChargeResult::Keep);
     }
     assert_eq!(tracker.score, 1_000_000);
     // At t = 1_500 (500 ms later), K drops 300 -> 1:
-    // 500 ms * 726/s = 363,000 decays first -> score becomes 637,000 (NOT reset!).
+    // 500 ms * 726/s = 363,000 decays first -> 637,000, then rescales proportionally:
+    // ceil(637_000 * 512 / 2_904) = 112_309 (NOT reset to 0, and NOT left > 512_000!).
     tracker.update_config(base.for_coin_keys(1), 1_500);
     assert_eq!(tracker.config(), base.for_coin_keys(1));
-    assert_eq!(tracker.score, 637_000);
-    // 1,000 ms later (t = 2_500), decay runs at the NEW K=1 rate (128/s):
-    // 637,000 - 128,000 = 509,000 <= 512,000 -> Keep!
+    assert_eq!(tracker.score, 112_309);
+    // 500 ms later (t = 2_000), decay runs at the NEW K=1 rate (128/s):
+    // 112,309 - 64,000 = 48,309 <= 512,000 -> Keep!
+    assert_eq!(tracker.charge(Requested, 2_000), ChargeResult::Keep);
+    assert_eq!(tracker.score, 48_309);
+    // Another 500 ms (t = 2_500) fades the remainder to 0.
     assert_eq!(tracker.charge(Requested, 2_500), ChargeResult::Keep);
-    assert_eq!(tracker.score, 509_000);
-    // 4 more valid events at t = 2_500 push 509 + 4 = 513 > 512 -> ShouldDrop!
-    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::Keep);
-    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::Keep);
-    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::Keep);
-    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::ShouldDrop);
+    assert_eq!(tracker.score, 0);
 
     // 4. Explicit zero-threshold, zero-decay, zero-per-key, fatal-penalty, and non-fatal
     //    overrides are strictly preserved.
@@ -2571,8 +2571,8 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
     a.set_active_coin_keys(1);
     assert_eq!(a.active_coin_keys(), 1);
 
-    // Raise K to 300: live member, member_answers, and remembered stranger all scale to 2,904
-    // without losing prior scores!
+    // Raise K to 300: ONLY live view members scale to 2,904; `member_answers` and
+    // `stranger_charges` keep the unscaled 512 base allowance without losing prior scores!
     a.set_active_coin_keys(300);
     a.set_active_coin_keys(300); // idempotent same-K call
     assert_eq!(a.active_coin_keys(), 300);
@@ -2580,25 +2580,25 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
     assert_eq!(a.peers[&member_addr].charges.config().drop_threshold, 2_904);
     assert_eq!(
         a.peers[&member_addr].member_answers.config().drop_threshold,
-        2_904
+        512
     );
     assert_eq!(a.peers[&member_addr].charges.score, 1_000);
     assert_eq!(a.peers[&member_addr].member_answers.score, 1_000);
     assert_eq!(
         a.stranger_charges[&stranger_ip].0.config().drop_threshold,
-        2_904
+        512
     );
     assert_eq!(a.stranger_charges[&stranger_ip].0.score, 1_000);
 
     // Stranger reconnects at K = 300: `authenticate` restores its remembered score with the
-    // scaled 2,904 threshold intact!
+    // unscaled 512 threshold intact!
     let mut stranger_reconn = server(2, TransportConfig::default());
     let (reconn_addr, _) = connect(&mut a, &mut stranger_reconn);
-    assert_eq!(a.peers[&reconn_addr].charges.config().drop_threshold, 2_904);
+    assert_eq!(a.peers[&reconn_addr].charges.config().drop_threshold, 512);
     assert_eq!(a.peers[&reconn_addr].charges.score, 1_000);
-    // Charge 600 points on the reconnected stranger (fits under K = 300), then disconnect it.
+    // Exceeding the 512 stranger budget drops the stranger and persists its over-budget score.
     let now = Instant::now();
-    for _ in 0..600 {
+    for _ in 0..511 {
         assert_eq!(
             a.peers.get_mut(&reconn_addr).unwrap().meter(
                 PeerCharge::Valid,
@@ -2609,8 +2609,17 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
             ChargeResult::Keep
         );
     }
+    assert_eq!(
+        a.peers.get_mut(&reconn_addr).unwrap().meter(
+            PeerCharge::Valid,
+            now,
+            a.start,
+            Some((&mut a.stranger_charges, stranger_ip)),
+        ),
+        ChargeResult::ShouldDrop
+    );
     a.disconnect(reconn_addr);
-    assert_eq!(a.stranger_charges[&stranger_ip].0.score, 601_000);
+    assert_eq!(a.stranger_charges[&stranger_ip].0.score, 513_000);
 
     // Charge 600 points (one honest K=300 round, > 512 base limit!) on the live member -> Keep!
     for _ in 0..600 {
@@ -2624,8 +2633,9 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
     }
     assert_eq!(a.peers[&member_addr].charges.score, 601_000);
 
-    // Lower K back to 1: threshold shrinks to 512 while preserving the 601-point score,
-    // so both the live member's next valid charge AND a reconnecting stranger drop!
+    // Lower K back to 1: threshold shrinks to 512 and rescales the honest member's
+    // 601/2904 score proportionally (`ceil(601_000 * 512 / 2_904) = 105_962`), so the
+    // honest member stays Keep on its next message while the over-budget stranger still drops!
     a.set_active_coin_keys(1);
     assert_eq!(a.active_coin_keys(), 1);
     assert_eq!(a.effective_charges().drop_threshold, 512);
@@ -2635,16 +2645,16 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
         a.stranger_charges[&stranger_ip].0.config().drop_threshold,
         512
     );
-    assert_eq!(a.peers[&member_addr].charges.score, 601_000);
+    assert_eq!(a.peers[&member_addr].charges.score, 105_962);
     assert_eq!(
         a.peers
             .get_mut(&member_addr)
             .unwrap()
             .meter(PeerCharge::Valid, now, a.start, None),
-        ChargeResult::ShouldDrop
+        ChargeResult::Keep
     );
 
-    // Reconnecting stranger with 601 > 512 is immediately dropped during `authenticate`!
+    // Reconnecting stranger with 513 > 512 is immediately dropped during `authenticate`!
     let drops_before = a.charge_drops();
     let a_addr = a.local_addr().unwrap();
     let mut stranger_blocked = server(2, TransportConfig::default());
@@ -2663,4 +2673,154 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
         a.charge_drops() == drops_before + 1
     });
     assert!(a.peers.values().all(|p| p.id != id(2)));
+}
+
+#[test]
+fn followup_955_1_only_members_get_k_scaled_allowance() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut a = server(0, cfg);
+    let mut member = server(1, TransportConfig::default());
+    let mut stranger = server(2, TransportConfig::default());
+    a.set_view_members(BTreeSet::from([id(1)]));
+
+    let (member_addr, member_out) = connect(&mut a, &mut member);
+    let (stranger_addr, stranger_out) = connect(&mut a, &mut stranger);
+
+    // Raise K to 300: ONLY view members get 2,904; strangers & member_answers stay at 512.
+    a.set_active_coin_keys(300);
+    assert_eq!(a.effective_charges().drop_threshold, 2_904);
+    assert_eq!(a.peers[&member_addr].charges.config().drop_threshold, 2_904);
+    assert_eq!(
+        a.peers[&member_addr].member_answers.config().drop_threshold,
+        512
+    );
+    assert_eq!(a.peers[&stranger_addr].charges.config().drop_threshold, 512);
+
+    // A stranger at K = 300 gets only 1 bad signature in a burst (1 valid + 2 * 256 = 513 > 512),
+    // NOT 7–11 bad signatures!
+    let s_evt = deliver_at(
+        &mut a,
+        &mut stranger,
+        stranger_out,
+        &vote(2, 1),
+        Instant::now(),
+    );
+    assert_eq!(
+        a.charge(&s_evt, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        a.charge(&s_evt, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::ShouldDrop
+    );
+    let stranger_ip = stranger_addr.ip().to_canonical();
+    assert_eq!(
+        a.stranger_charges[&stranger_ip].0.config().drop_threshold,
+        512
+    );
+
+    // Member still tolerates > 512 valid points (e.g. 600 points = 1 honest K=300 round).
+    let m_evt = deliver_at(&mut a, &mut member, member_out, &vote(1, 1), Instant::now());
+    assert_eq!(
+        a.charge(&m_evt, PeerCharge::Valid).unwrap(),
+        ChargeResult::Keep
+    );
+    let now = Instant::now();
+    for _ in 0..600 {
+        assert_eq!(
+            a.peers
+                .get_mut(&member_addr)
+                .unwrap()
+                .meter(PeerCharge::Valid, now, a.start, None),
+            ChargeResult::Keep
+        );
+    }
+
+    // Demoting a member to stranger via set_view_members switches it back to base 512
+    // and rescales its honest 601/2904 score proportionally instead of dropping it on the next event.
+    a.set_view_members(BTreeSet::<ValidatorId>::new());
+    assert_eq!(a.peers[&member_addr].charges.config().drop_threshold, 512);
+    assert!(a.peers[&member_addr].charges.score <= 512_000);
+    // Promoting it back restores the K=300 member allowance without inflating score.
+    let score_as_stranger = a.peers[&member_addr].charges.score;
+    a.set_view_members(BTreeSet::from([id(1)]));
+    assert_eq!(a.peers[&member_addr].charges.config().drop_threshold, 2_904);
+    assert_eq!(a.peers[&member_addr].charges.score, score_as_stranger);
+}
+
+#[test]
+fn followup_955_2_multi_subset_and_five_round_catchup_hits_queue_depth_64() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut receiver = server(0, cfg);
+    let mut sender = server(1, TransportConfig::default());
+    receiver.set_view_members(BTreeSet::from([id(1)]));
+    // K = 8 active coin keys, S = 3 subsets per key (up to 4 msgs/key/round), R = 5 catch-up rounds
+    // = 5 * 4 * 8 = 160 messages.
+    receiver.set_active_coin_keys(8);
+    assert_eq!(receiver.effective_charges().drop_threshold, 512 + 8 * 7);
+
+    let (recv_addr, send_addr) = connect(&mut receiver, &mut sender);
+    assert_eq!(sender.config.queue_depth, 64);
+
+    // 1. Queuing the 160-frame burst without draining hits `queue_depth = 64` first (WouldBlock on #65),
+    //    well before the receiver's 568-point budget is reached.
+    for idx in 0..64u64 {
+        sender.try_send(send_addr, &vote(1, idx + 1)).unwrap();
+    }
+    assert_eq!(
+        sender.try_send(send_addr, &vote(1, 65)).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+
+    // 2. Draining all 160 messages across the 5-round, 3-subset-per-key catch-up burst succeeds
+    //    without dropping the honest member (160 <= 568).
+    let mut delivered = 0usize;
+    let mut next_to_send = 65u64;
+    until(|| {
+        sender.poll().unwrap();
+        while next_to_send <= 160 {
+            match sender.try_send(send_addr, &vote(1, next_to_send)) {
+                Ok(()) => next_to_send += 1,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected send error: {e}"),
+            }
+        }
+        delivered += receiver.poll().unwrap().len();
+        delivered == 160
+    });
+    assert_eq!(receiver.charge_drops(), 0);
+    assert_eq!(receiver.peer_id(recv_addr), Some(id(1)));
+    assert_eq!(receiver.peers[&recv_addr].charges.score, 160_000);
+}
+
+#[test]
+fn followup_955_3_downward_k_removal_rescales_honest_member_score_proportionally() {
+    use PeerCharge::{Requested, Valid};
+    let base = PeerChargeConfig::default();
+    let scaled_300 = base.for_coin_keys(300); // 2_904 / 726
+    let scaled_1 = base.for_coin_keys(1); // 512 / 128
+
+    // Honest member takes 600 points (1 honest round at K = 300 -> 20.66% of budget, 0.83s fade).
+    let mut honest = PeerChargeTracker::new(scaled_300);
+    for _ in 0..600 {
+        assert_eq!(honest.charge(Valid, 1_000), ChargeResult::Keep);
+    }
+    // Many keys removed in one block (K = 300 -> K = 1) at the same timestamp:
+    honest.update_config(scaled_1, 1_000);
+    // Score is scaled proportionally (ceil(600_000 * 512 / 2904) = 105_786), NOT left at 600_000,
+    // so the honest peer is NOT dropped on its next message and fades in the same ~0.83s!
+    assert_eq!(honest.score, 105_786);
+    assert_eq!(honest.charge(Valid, 1_000), ChargeResult::Keep);
+    assert_eq!(honest.charge(Requested, 1_900), ChargeResult::Keep);
+    assert_eq!(honest.score, 0);
+
+    // An over-budget peer (> 2,904) stays strictly over the new 512 threshold after K shrinks!
+    let mut abusive = PeerChargeTracker::new(scaled_300);
+    abusive.last_ms = 1_000;
+    abusive.score = 2_905_000;
+    abusive.update_config(scaled_1, 1_000);
+    assert!(abusive.score > 512_000);
+    assert_eq!(abusive.charge(Valid, 1_000), ChargeResult::ShouldDrop);
 }
