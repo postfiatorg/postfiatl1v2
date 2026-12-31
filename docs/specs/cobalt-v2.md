@@ -634,7 +634,7 @@ The list follows the [XRP Ledger feature list](https://github.com/XRPLF/rippled/
 
 **Switches.** Zero means off, one on. Retirement is one-way, covers only FastPay owner kinds and cannot restore an earlier retirement. Use the list at F less all effective retirements under FPAY-23. Never retire the last accepted owner kind. Refuse support for retirement of an absent kind. A vote cannot write a second copy as a mask. Keep `key_registry_v1` at 0 until `key-registry-v1.md` is on main and its implementation is gated by that switch. Widen the range only under COB-11. The [BLK-7 freeze](chain-state-v1.md#blk-7-extensions-to-the-amendment-list) stays unavailable until its implementation and enabling rule are approved.
 
-### Founder choices still open
+### Choices still open
 
 - **Fees and storage.** The bounds above enforce arithmetic only. Propose keeping the eight launch values and the storage price approved at F until the cost measurements in FastPay part 11 justify narrower voting bands. The example price of 100 is illustrative.
 - **Capacity.** Propose retaining the launch budgets and V until full blocks and closing queues have been measured for the target committee. The u32 ceiling gives no assurance a machine can handle that load.
