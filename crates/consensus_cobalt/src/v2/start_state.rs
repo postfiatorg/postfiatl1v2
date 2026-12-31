@@ -7,10 +7,15 @@ use postfiat_crypto_provider::{
     bytes_to_hex, cobalt_coin as crypto, hash_bytes, hex_to_bytes, sha3_256_bytes, signature,
     SignatureScheme::MlDsa87, ML_DSA_87_SIGNATURE_BYTES,
 };
+use postfiat_types::pq_proof_quota::{PqBlockQuota, PqQuotaError};
 use postfiat_types::root_accounts::ChainHash;
+use postfiat_types::{GovernanceAmendment, GovernanceState};
 
 use super::blocks::{AppliedBlockEffects, CobaltBlock, StartBlock};
-use super::slots::CHECK_INTERVAL_MS as STEP;
+use super::slots::{
+    GenesisConfig, RuleCatalog, CHECK_INTERVAL_MS as STEP, PQ_MAX_PROOFS_SETTING,
+    PQ_MAX_VERIFY_UNITS_SETTING,
+};
 use super::wire::{
     start_coin_tag, validate_block_key, validate_bridge_key, Amendment, AmendmentBody, BridgeKey,
     Chain, CheckCoinKey, CoinKey, Digest, Error, EssentialSubset, ListedAmendment, MessageBody,
@@ -1102,6 +1107,123 @@ impl CobaltState {
 
     pub fn active(&self) -> Option<&CobaltActiveState> {
         self.active.as_ref()
+    }
+
+    /// Block C activation height once Cobalt has started, or `None` before Block C.
+    pub fn cobalt_start_height(&self) -> Option<u64> {
+        self.active.as_ref().map(|a| a.start_height)
+    }
+
+    /// Seed `cobalt.state.active.settings` strictly at Block C (before
+    /// `set_block_c_predecessor` opens post-C block execution, so `predecessor`
+    /// is still `None` and `last_slot == 0`) with the active pre-C PQ block
+    /// quota carried over from legacy governance (COB-11).
+    pub fn install_pre_c_pq_quota(&mut self, quota: PqBlockQuota) -> Result<(), StartLedgerError> {
+        let active = self.active.as_mut().ok_or(StartLedgerError::NotActive)?;
+        if active.predecessor.is_some()
+            || active.last_slot != 0
+            || active.settings.contains_key(PQ_MAX_PROOFS_SETTING)
+            || active.settings.contains_key(PQ_MAX_VERIFY_UNITS_SETTING)
+        {
+            return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+        }
+        let validated = PqBlockQuota::new(
+            quota.max_pq_proofs_per_block,
+            quota.max_pq_verify_units_per_block,
+        )
+        .map_err(|_| StartLedgerError::InvalidStartContent(Error::InvalidGenesis))?;
+        active.settings.insert(
+            PQ_MAX_PROOFS_SETTING.to_string(),
+            validated.max_pq_proofs_per_block,
+        );
+        active.settings.insert(
+            PQ_MAX_VERIFY_UNITS_SETTING.to_string(),
+            validated.max_pq_verify_units_per_block,
+        );
+        Ok(())
+    }
+
+    /// Build the Block C COB-11 built-in `RuleCatalog` from the seeded Block C
+    /// carryover in `cobalt.state.active.settings`. Only valid at `last_slot == 0`
+    /// (before any post-C Cobalt amendment mutates `active.settings`), so post-C
+    /// live values can never be mistaken for Block C genesis values on restart.
+    pub fn built_in_rule_catalog(&self) -> Result<RuleCatalog, StartLedgerError> {
+        let active = self.active.as_ref().ok_or(StartLedgerError::NotActive)?;
+        if active.last_slot != 0 {
+            return Err(StartLedgerError::InvalidStartContent(Error::WrongSlot));
+        }
+        let proofs = active
+            .settings
+            .get(PQ_MAX_PROOFS_SETTING)
+            .copied()
+            .ok_or(StartLedgerError::InvalidStartContent(Error::InvalidGenesis))?;
+        let units = active
+            .settings
+            .get(PQ_MAX_VERIFY_UNITS_SETTING)
+            .copied()
+            .ok_or(StartLedgerError::InvalidStartContent(Error::InvalidGenesis))?;
+        RuleCatalog::built_in_with_pq_quota(proofs, units)
+            .map_err(StartLedgerError::InvalidStartContent)
+    }
+
+    /// Build Block C's `GenesisConfig` directly from this state's Block C seeded
+    /// PQ quota (`last_slot == 0`), preventing divergence between `active.settings`
+    /// and the `RuleCatalog` passed to `SlotsEngine`.
+    pub fn block_c_genesis_built_in(
+        &self,
+        start: &StartBlock,
+    ) -> Result<GenesisConfig, StartLedgerError> {
+        let catalog = self.built_in_rule_catalog()?;
+        Ok(start.genesis(catalog))
+    }
+
+    /// Single-owner PQ block quota resolution for a height across the Block C
+    /// boundary: delegates to legacy `GovernanceState` strictly before Block C
+    /// (`height < C`), and from Block C onward (`height >= C`) reads this state's
+    /// active Cobalt settings (for historical multi-height post-C resolution, use
+    /// `GovernanceState::pq_quota_schedule_with_cobalt` or `BlockReplayState::pq_block_quota`).
+    pub fn resolve_pq_block_quota(
+        &self,
+        governance: &GovernanceState,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        height: u64,
+    ) -> Result<PqBlockQuota, PqQuotaError> {
+        governance.pq_block_quota_with_cobalt_at(
+            chain,
+            genesis,
+            protocol,
+            height,
+            self.cobalt_start_height(),
+            self.active.as_ref().map(|a| &a.settings),
+        )
+    }
+
+    /// Single-owner legacy PQ governance subset validator: permits legacy PQ
+    /// quota parameter amendments before Block C and refuses them from Block C on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_legacy_pq_quota_subset(
+        &self,
+        governance: &GovernanceState,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        height: u64,
+        active_validators: &[String],
+        bft_quorum_active: bool,
+        amendments: &[&GovernanceAmendment],
+    ) -> Result<(), PqQuotaError> {
+        governance.validate_pq_quota_governance_subset_with_cobalt_start(
+            chain,
+            genesis,
+            protocol,
+            height,
+            active_validators,
+            bft_quorum_active,
+            self.cobalt_start_height(),
+            amendments,
+        )
     }
 
     #[cfg(test)]

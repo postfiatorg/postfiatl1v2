@@ -1927,3 +1927,294 @@ fn is_fastpay_setting_matches_all_fourteen_spec_names_only() {
         );
     }
 }
+
+#[test]
+fn built_in_capabilities_block_replay_and_block_c_quota_carryover() {
+    use super::slots::{PQ_MAX_PROOFS_SETTING, PQ_MAX_VERIFY_UNITS_SETTING};
+    use postfiat_types::pq_proof_quota::{PqBlockQuota, PqQuotaError};
+
+    let s = start();
+    let built_in_caps = ProgramCapabilities::built_in();
+    assert_eq!(built_in_caps, RuleCatalog::built_in().capabilities());
+    assert!(built_in_caps.rule_switches.is_empty());
+    assert_eq!(built_in_caps.settings.len(), 2);
+    assert_eq!(built_in_caps.settings[PQ_MAX_PROOFS_SETTING], (1, 16));
+    assert_eq!(
+        built_in_caps.settings[PQ_MAX_VERIFY_UNITS_SETTING],
+        (256, 4_096)
+    );
+
+    // Every FastPay setting name, unknown setting, and rule switch is refused as unknown.
+    for unknown_setting in [
+        "storage_price",
+        "V",
+        "load_limit",
+        "max_bytes",
+        "max_work",
+        "order_min_fee",
+        "fee_bytes_per_unit",
+        "order_ml_dsa_87_fee",
+        "order_slh_dsa_fee",
+        "deposit_min_fee",
+        "deposit_new_coin_fee",
+        "deposit_ml_dsa_87_fee",
+        "deposit_slh_dsa_fee",
+        "accepted_signature_kinds",
+        "fee",
+    ] {
+        let a = amendment(
+            1,
+            ID,
+            AmendmentBody::Setting {
+                name: unknown_setting.into(),
+                value: 1,
+            },
+        );
+        assert!(
+            !built_in_caps.is_known_for_activation(&a),
+            "built-in capabilities must refuse unknown setting {unknown_setting}"
+        );
+    }
+    let unknown_switch = amendment(
+        1,
+        ID,
+        AmendmentBody::RuleSwitch {
+            name: "upgrade".into(),
+            enabled: true,
+        },
+    );
+    assert!(!built_in_caps.is_known_for_activation(&unknown_switch));
+    // Out-of-bounds PQ quota values are also refused by built-in capabilities.
+    for (name, bad) in [
+        (PQ_MAX_PROOFS_SETTING, 0),
+        (PQ_MAX_PROOFS_SETTING, 17),
+        (PQ_MAX_VERIFY_UNITS_SETTING, 255),
+        (PQ_MAX_VERIFY_UNITS_SETTING, 4_097),
+    ] {
+        assert!(!built_in_caps.is_known_for_activation(&amendment(
+            1,
+            ID,
+            AmendmentBody::Setting {
+                name: name.into(),
+                value: bad,
+            },
+        )));
+    }
+
+    // Carry over a pre-C quota (8, 2_040) into Block C via StartBlock::genesis_built_in
+    // and RuleCatalog::built_in_from_pq_quota, and verify capabilities match built_in().
+    let carryover = PqBlockQuota::new(8, 2_040).unwrap();
+    let cat = RuleCatalog::built_in_from_pq_quota(carryover).unwrap();
+    assert_eq!(cat.capabilities(), built_in_caps);
+    let built_in_genesis = s.genesis_built_in(carryover).unwrap();
+    assert_eq!(built_in_genesis.catalog, cat);
+    let mut replay =
+        BlockReplayState::new(s.clone(), cat.switches.clone(), cat.initial_settings()).unwrap();
+    assert_eq!(replay.pq_block_quota().unwrap(), carryover);
+    assert!(replay.fastpay_settings.is_empty());
+
+    let listed = entries(
+        s.first_check_t_ms(),
+        vec![
+            AmendmentBody::Setting {
+                name: PQ_MAX_VERIFY_UNITS_SETTING.into(),
+                value: 4_080,
+            },
+            AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: 16,
+            },
+        ],
+    );
+    let b1 = block(
+        1,
+        s.first_check_t_ms() + STEP + W,
+        s.first_check_t_ms() + STEP,
+        listed,
+    );
+    let eff = replay.apply_block(&b1).unwrap();
+    assert_eq!(eff.settings_at_start.len(), 2);
+    assert!(eff.fastpay_settings_at_end.is_empty());
+    assert_eq!(
+        replay.pq_block_quota().unwrap(),
+        PqBlockQuota::new(16, 4_080).unwrap()
+    );
+    assert!(replay.unknown_effective_changes(&built_in_caps).is_empty());
+
+    // An unknown FastPay setting AND an out-of-bounds PQ quota setting activated in blocks
+    // are both flagged by unknown_effective_changes and refused by may_vote with built_in().
+    let prev = b1.fields.listed.last().unwrap().amendment.digest().unwrap();
+    let b2 = block(
+        2,
+        b1.x_ms + STEP,
+        b1.fields.z_ms + STEP,
+        vec![ListedAmendment {
+            time_ms: b1.fields.z_ms + STEP,
+            amendment: amendment(
+                3,
+                prev,
+                AmendmentBody::Setting {
+                    name: "V".into(),
+                    value: 100,
+                },
+            ),
+        }],
+    );
+    let prev2 = b2.fields.listed[0].amendment.digest().unwrap();
+    let b3 = block(
+        3,
+        b2.x_ms + STEP,
+        b2.fields.z_ms + STEP,
+        vec![ListedAmendment {
+            time_ms: b2.fields.z_ms + STEP,
+            amendment: amendment(
+                4,
+                prev2,
+                AmendmentBody::Setting {
+                    name: PQ_MAX_PROOFS_SETTING.into(),
+                    value: 32,
+                },
+            ),
+        }],
+    );
+    replay.apply_block(&b2).unwrap();
+    replay.apply_block(&b3).unwrap();
+    let unknowns = replay.unknown_effective_changes(&built_in_caps);
+    assert_eq!(unknowns.len(), 2);
+    assert_eq!(unknowns[0].slot, 3);
+    assert_eq!(unknowns[1].slot, 4);
+
+    // Simulate a newer binary ratifying an unknown FastPay setting ("V") or a future
+    // setting, then feed its real SlotProof + CHECKs to a validator running
+    // `ProgramCapabilities::built_in()` and verify `may_vote` returns `AbstainUnknownChange`.
+    for (perm_cat, bad_body) in [
+        (
+            RuleCatalog {
+                switches: BTreeMap::new(),
+                settings: BTreeMap::from([(
+                    "V".into(),
+                    SettingRule {
+                        initial: 1,
+                        min: 1,
+                        max: 1_000,
+                        required_switch: None,
+                        widened: None,
+                    },
+                )]),
+            },
+            AmendmentBody::Setting {
+                name: "V".into(),
+                value: 100,
+            },
+        ),
+        (
+            RuleCatalog {
+                switches: BTreeMap::new(),
+                settings: BTreeMap::from([(
+                    "pq_future_setting".into(),
+                    SettingRule {
+                        initial: 1,
+                        min: 1,
+                        max: 64,
+                        required_switch: None,
+                        widened: None,
+                    },
+                )]),
+            },
+            AmendmentBody::Setting {
+                name: "pq_future_setting".into(),
+                value: 32,
+            },
+        ),
+    ] {
+        let mut replay_check =
+            BlockReplayState::new(s.clone(), cat.switches.clone(), cat.initial_settings()).unwrap();
+        let bad_a = amendment(1, ID, bad_body);
+        let t = s.first_check_t_ms();
+        let mut net = Network::new();
+        net.nodes = (0..6)
+            .map(|i| {
+                let v = s
+                    .content
+                    .validators
+                    .iter()
+                    .find(|v| v.validator_id() == six().ids[i])
+                    .unwrap();
+                SlotsEngine::new(
+                    v.first_view.view().clone(),
+                    &six().keys[i],
+                    &six().public,
+                    s.genesis(perm_cat.clone()),
+                    &check,
+                )
+                .unwrap()
+            })
+            .collect();
+        net.propose(0, &bad_a);
+        net.drain();
+        for i in 0..6 {
+            net.tick(i, t);
+        }
+        net.settle(1, false, false);
+
+        let mut eng = SlotsEngine::new(
+            s.content
+                .validators
+                .iter()
+                .find(|v| v.validator_id() == six().ids[5])
+                .unwrap()
+                .first_view
+                .view()
+                .clone(),
+            &six().keys[5],
+            &six().public,
+            s.genesis_built_in(carryover).unwrap(),
+            &check,
+        )
+        .unwrap();
+        eng.advance_time(t);
+        let _ = eng.tick(t).unwrap();
+        for f in &net.nodes[0].slot_proof(1).unwrap().frames {
+            let _ = eng.receive(f);
+        }
+        for f in net.nodes[0].stored_messages() {
+            let code = f[4 + chain().encode().len() + 40];
+            if code == 4 {
+                let _ = eng.receive(f);
+            }
+        }
+        assert!(eng.is_complete_at_t(t));
+        assert!(eng.ratified().contains_key(&1));
+
+        let proposed = block(
+            1,
+            t + W,
+            t,
+            vec![ListedAmendment {
+                time_ms: t,
+                amendment: bad_a.clone(),
+            }],
+        );
+        assert_eq!(
+            may_vote(&eng, &replay_check, &built_in_caps, &proposed),
+            VoteOutcome::AbstainUnknownChange(vec![UnknownAmendmentReport {
+                slot: 1,
+                time_ms: t,
+                change: bad_a.body.clone(),
+            }])
+        );
+        // Apply succeeds for replay, and unknown_effective_changes flags slot 1.
+        replay_check.apply_block(&proposed).unwrap();
+        assert_eq!(
+            replay_check.unknown_effective_changes(&built_in_caps).len(),
+            1
+        );
+    }
+
+    // A replay state without PQ quota settings fails closed.
+    let empty_replay = BlockReplayState::new(s, BTreeMap::new(), BTreeMap::new()).unwrap();
+    assert_eq!(
+        empty_replay.pq_block_quota(),
+        Err(PqQuotaError::LocalUnavailable)
+    );
+}

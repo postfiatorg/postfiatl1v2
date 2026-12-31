@@ -4,6 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
+use postfiat_types::pq_proof_quota::{
+    PqBlockQuota, PqQuotaError, GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1,
+    GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
+};
+
 use super::slots::{
     extend_prefix, GenesisConfig, RuleCatalog, SlotsEngine, CHECK_INTERVAL_MS as STEP,
 };
@@ -96,6 +101,12 @@ impl StartBlock {
             catalog,
         }
     }
+
+    /// Build the Block C `GenesisConfig` with the COB-11 built-in `RuleCatalog`
+    /// seeded from the active pre-C PQ block quota carried over at Block C.
+    pub fn genesis_built_in(&self, initial_pq_quota: PqBlockQuota) -> Result<GenesisConfig, Error> {
+        Ok(self.genesis(RuleCatalog::built_in_from_pq_quota(initial_pq_quota)?))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +130,40 @@ pub struct ProgramCapabilities {
     pub settings: BTreeMap<String, (u64, u64)>,
 }
 
+impl RuleCatalog {
+    /// COB-11 built-in catalog carrying over a validated pre-C PQ block quota into Block C.
+    pub fn built_in_from_pq_quota(quota: PqBlockQuota) -> Result<Self, Error> {
+        Self::built_in_with_pq_quota(
+            quota.max_pq_proofs_per_block,
+            quota.max_pq_verify_units_per_block,
+        )
+    }
+
+    /// Activation capabilities matching this catalog's known switches and setting bounds.
+    pub fn capabilities(&self) -> ProgramCapabilities {
+        ProgramCapabilities {
+            rule_switches: self.switches.keys().cloned().collect(),
+            settings: self
+                .settings
+                .iter()
+                .map(|(name, rule)| {
+                    let bounds = match &rule.widened {
+                        Some((_, lo, hi)) => ((*lo).min(rule.min), (*hi).max(rule.max)),
+                        None => (rule.min, rule.max),
+                    };
+                    (name.clone(), bounds)
+                })
+                .collect(),
+        }
+    }
+}
+
 impl ProgramCapabilities {
+    /// COB-11 built-in activation capabilities matching [`RuleCatalog::built_in`].
+    pub fn built_in() -> Self {
+        RuleCatalog::built_in().capabilities()
+    }
+
     pub fn is_known_for_activation(&self, amendment: &Amendment) -> bool {
         match &amendment.body {
             AmendmentBody::RuleSwitch { name, .. } => self.rule_switches.contains(name),
@@ -358,6 +402,21 @@ impl BlockReplayState {
 
     pub fn last_listed_slot(&self) -> u64 {
         self.listed.len() as u64
+    }
+
+    /// Resolve the active post-C PQ block quota from Cobalt's replayed settings.
+    pub fn pq_block_quota(&self) -> Result<PqBlockQuota, PqQuotaError> {
+        let proofs = self
+            .settings
+            .get(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1)
+            .copied()
+            .ok_or(PqQuotaError::LocalUnavailable)?;
+        let units = self
+            .settings
+            .get(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1)
+            .copied()
+            .ok_or(PqQuotaError::LocalUnavailable)?;
+        PqBlockQuota::new(proofs, units)
     }
 
     /// Latest mark allowed by the upper bound Z <= X - W in COB-17.
