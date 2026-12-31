@@ -312,12 +312,9 @@ impl Driver {
                         .unwrap();
                     let archive = cfg.dir.join(format!("archive-{end}"));
                     fs::create_dir_all(&archive).unwrap();
-                    for name in ["cobalt-v2.snapshot", "cobalt-v2.manifest"] {
-                        let src = cfg.dir.join(name);
-                        let dst = archive.join(name);
-                        if src.exists() && !dst.exists() {
-                            fs::hard_link(src, dst).unwrap();
-                        }
+                    let snapshot = "cobalt-v2.snapshot";
+                    if !archive.join(snapshot).exists() {
+                        fs::hard_link(cfg.dir.join(snapshot), archive.join(snapshot)).unwrap();
                     }
                     let dropping = cfg.i == 3 && end == 3;
                     if dropping {

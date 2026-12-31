@@ -11,10 +11,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use MessageBody::*;
 
-/// Result of [`SlotsEngine::prune_finalized_outcome`].
+/// Pruning outcome of a prepared or direct `prune_finalized` transition.
+/// Combined `mark_block_final_and_prune` calls may still persist `final_block_z`
+/// or `listed_amendments` updates when the pruning step itself is `Unchanged`
+/// or `MetadataOnly`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PruneOutcome {
-    /// Nothing in `StoredState` or live engine state changed.
+    /// Pruning changed no durable state (live-only caches such as
+    /// `prune_amendments_dirty` may still be cleared).
     Unchanged,
     /// Only `pruned_checks_through` advanced; `stored_frames` and active views
     /// are unchanged, so callers can persist without re-indexing the log.
@@ -27,26 +31,13 @@ pub enum PruneOutcome {
     Compacted,
 }
 
-/// Tail-only delta produced by a prepared mark/prune operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedDelta {
-    pub remove_live_indices: Vec<usize>,
-    pub used_through: u64,
-    pub final_block_z: Option<u64>,
-    pub pruned_checks_through: Option<u64>,
-    pub last_pruned_check: Option<u64>,
-}
-
-/// Persistence payload required before applying a [`PreparedMarkAndPrune`].
+/// Persistence action required before applying a [`PreparedMarkAndPrune`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreparedPersistence {
     /// Durable state is unchanged; skip disk commit.
     None,
-    /// Only tail fields changed; commit via `CobaltV2DiskStore::commit_delta`.
-    Delta(PreparedDelta),
-    /// Full `StoredState` changed (new `listed_amendments` or compaction);
-    /// commit via `CobaltV2DiskStore::commit`.
-    Full(Box<StoredState>),
+    /// Durable state changed; persist via `CobaltV2DiskStore::commit`.
+    Commit,
 }
 
 /// Engine state fingerprint captured when preparing a mark/prune transition.
@@ -100,6 +91,7 @@ pub struct PreparedMarkAndPrune<'a> {
     dropped_indices: Vec<usize>,
     clear_dirty_amendments: bool,
     compacted: Option<Box<SlotsEngine<'a>>>,
+    compacted_snapshot: Option<Box<StoredState>>,
     persistence: PreparedPersistence,
 }
 
@@ -113,40 +105,40 @@ impl PreparedMarkAndPrune<'_> {
     }
 
     /// Build the exact full post-transition `StoredState` without mutating
-    /// `engine` (used when the caller must write a full snapshot instead of a
-    /// tail delta or invoke an inspection hook). Must be called before
-    /// [`SlotsEngine::apply_prepared_mark_and_prune`].
+    /// `engine` so callers can persist before swapping live memory. Must be
+    /// called before [`SlotsEngine::apply_prepared_mark_and_prune`].
     pub fn full_stored_state(&self, engine: &SlotsEngine<'_>) -> StoredState {
         self.base.assert_matches(engine);
-        match &self.persistence {
-            PreparedPersistence::Full(state) => (**state).clone(),
-            PreparedPersistence::None => engine.stored_state(),
-            PreparedPersistence::Delta(delta) => {
-                let mut state = engine.stored_state();
-                if !delta.remove_live_indices.is_empty() {
-                    let mut drop_pos = 0;
-                    let mut write = 0;
-                    for read in 0..state.stored_frames.len() {
-                        if drop_pos < delta.remove_live_indices.len()
-                            && read == delta.remove_live_indices[drop_pos]
-                        {
-                            drop_pos += 1;
-                        } else {
-                            if write != read {
-                                state.stored_frames.swap(write, read);
-                            }
-                            write += 1;
-                        }
-                    }
-                    state.stored_frames.truncate(write);
-                }
-                state.used_through = delta.used_through;
-                state.final_block_z = delta.final_block_z;
-                state.pruned_checks_through = delta.pruned_checks_through;
-                state.last_pruned_check = delta.last_pruned_check;
-                state
-            }
+        if let Some(state) = &self.compacted_snapshot {
+            return (**state).clone();
         }
+        if self.persistence == PreparedPersistence::None {
+            return engine.stored_state();
+        }
+        let mut state = engine.stored_state();
+        if !self.dropped_indices.is_empty() {
+            let mut drop_pos = 0;
+            let mut write = 0;
+            for read in 0..state.stored_frames.len() {
+                if drop_pos < self.dropped_indices.len() && read == self.dropped_indices[drop_pos] {
+                    drop_pos += 1;
+                } else {
+                    if write != read {
+                        state.stored_frames.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            state.stored_frames.truncate(write);
+        }
+        state.used_through = self.new_used_through;
+        if let Some(z) = self.mark_z {
+            state.final_block_z = Some(z);
+        }
+        state.listed_amendments.extend(self.new_listed.clone());
+        state.pruned_checks_through = self.next_pruned_checks_through;
+        state.last_pruned_check = self.next_last_pruned_check;
+        state
     }
 }
 
@@ -907,22 +899,10 @@ impl<'a> SlotsEngine<'a> {
         let changed = self.state.final_block_z != Some(z)
             || new_used_through != self.state.used_through
             || !new_listed.is_empty();
-        let persistence = if !changed {
-            PreparedPersistence::None
-        } else if new_listed.is_empty() {
-            PreparedPersistence::Delta(PreparedDelta {
-                remove_live_indices: Vec::new(),
-                used_through: new_used_through,
-                final_block_z: Some(z),
-                pruned_checks_through: self.state.pruned_checks_through,
-                last_pruned_check: self.state.last_pruned_check,
-            })
+        let persistence = if changed {
+            PreparedPersistence::Commit
         } else {
-            let mut snapshot = self.stored_state();
-            snapshot.final_block_z = Some(z);
-            snapshot.used_through = new_used_through;
-            snapshot.listed_amendments.extend(new_listed.clone());
-            PreparedPersistence::Full(Box::new(snapshot))
+            PreparedPersistence::None
         };
         Ok(PreparedMarkAndPrune {
             base: PreparedBaseSnapshot::capture(self),
@@ -936,6 +916,7 @@ impl<'a> SlotsEngine<'a> {
             dropped_indices: Vec::new(),
             clear_dirty_amendments: false,
             compacted: None,
+            compacted_snapshot: None,
             persistence,
         })
     }
@@ -1025,6 +1006,7 @@ impl<'a> SlotsEngine<'a> {
                 dropped_indices: Vec::new(),
                 clear_dirty_amendments: false,
                 compacted: None,
+                compacted_snapshot: None,
                 persistence: PreparedPersistence::None,
             });
         };
@@ -1077,39 +1059,10 @@ impl<'a> SlotsEngine<'a> {
                 || checks_through_advances
                 || !dropped_indices.is_empty()
                 || next_last_pruned_check != self.state.last_pruned_check;
-            let persistence = if !any_durable_change {
-                PreparedPersistence::None
-            } else if new_listed.is_empty() {
-                PreparedPersistence::Delta(PreparedDelta {
-                    remove_live_indices: dropped_indices.clone(),
-                    used_through: new_used_through,
-                    final_block_z: Some(z),
-                    pruned_checks_through: next_pruned_checks_through,
-                    last_pruned_check: next_last_pruned_check,
-                })
+            let persistence = if any_durable_change {
+                PreparedPersistence::Commit
             } else {
-                let mut snapshot = self.stored_state();
-                if !dropped_indices.is_empty() {
-                    let mut drop_pos = 0;
-                    let mut write = 0;
-                    for read in 0..snapshot.stored_frames.len() {
-                        if drop_pos < dropped_indices.len() && read == dropped_indices[drop_pos] {
-                            drop_pos += 1;
-                        } else {
-                            if write != read {
-                                snapshot.stored_frames.swap(write, read);
-                            }
-                            write += 1;
-                        }
-                    }
-                    snapshot.stored_frames.truncate(write);
-                }
-                snapshot.final_block_z = Some(z);
-                snapshot.used_through = new_used_through;
-                snapshot.listed_amendments.extend(new_listed.clone());
-                snapshot.pruned_checks_through = next_pruned_checks_through;
-                snapshot.last_pruned_check = next_last_pruned_check;
-                PreparedPersistence::Full(Box::new(snapshot))
+                PreparedPersistence::None
             };
             PreparedMarkAndPrune {
                 base,
@@ -1123,6 +1076,7 @@ impl<'a> SlotsEngine<'a> {
                 dropped_indices,
                 clear_dirty_amendments,
                 compacted: None,
+                compacted_snapshot: None,
                 persistence,
             }
         };
@@ -1314,7 +1268,8 @@ impl<'a> SlotsEngine<'a> {
             dropped_indices: Vec::new(),
             clear_dirty_amendments: false,
             compacted: Some(Box::new(restored)),
-            persistence: PreparedPersistence::Full(Box::new(restored_snapshot)),
+            compacted_snapshot: Some(Box::new(restored_snapshot)),
+            persistence: PreparedPersistence::Commit,
         })
     }
 

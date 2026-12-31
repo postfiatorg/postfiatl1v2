@@ -4584,9 +4584,8 @@ impl<'a> SlotsEngine<'a> {
             }
         }
         // Any frame reordering, deduplication, relay emission, or drop during
-        // recovery changes live frame indices relative to `stored_frames`.
-        // Mark `log_revision = 1` so runtime startup commits a canonical base
-        // snapshot before any index-based delta commit can run.
+        // recovery changes live frame order relative to `stored_frames`.
+        // Mark `log_revision = 1` so runtime startup persists the canonical order.
         if engine.frames != stored.stored_frames {
             engine.log_revision = 1;
         }
