@@ -2107,20 +2107,37 @@ fn final_matches_o1_equals_naive_across_list_ratify_orders_mismatch_rollback_and
     assert!(n.final_matches(2 * STEP));
     check_all_z(&n);
 
-    // 5. Ratify slot 3 at same time 2*STEP with an injected stage rollback first.
+    // 5. Ratify slot 3 at same time 2*STEP with an injected stage rollback on the exact
+    // vote that ratifies slot 3, verifying `StageUndo` rolls back the new `final_matches`
+    // counts before retrying.
     n.propose(a3.clone()).unwrap();
+    for i in 1..=4 {
+        n.receive(&frame(
+            i,
+            3,
+            ValueFinish {
+                round: 0,
+                value: v3,
+            },
+        ))
+        .unwrap();
+    }
+    for i in 1..=4 {
+        n.receive(&frame(i, 3, finish(true))).unwrap();
+    }
+    for i in 1..=3 {
+        n.receive(&frame(i, 3, accept(v3))).unwrap();
+    }
+    assert!(!n.ratified().contains_key(&3));
+    let ratifying_vote = frame(4, 3, accept(v3));
     n.set_fail_after_stage_ops(Some(1));
-    let _ = n.receive(&frame(
-        1,
-        3,
-        Accept {
-            amendment_digest: v3.amendment_digest,
-            time: v3.time,
-        },
-    ));
+    assert!(n.receive(&ratifying_vote).is_err());
     n.set_fail_after_stage_ops(None);
+    assert!(!n.ratified().contains_key(&3));
+    assert!(n.final_matches(2 * STEP));
     check_all_z(&n);
-    proof(&mut n, 3, v3);
+    n.receive(&ratifying_vote).unwrap();
+    assert_eq!(n.ratified().get(&3), Some(&v3));
     // Slot 3 is ratified at 2*STEP but unlisted -> false at 2*STEP, true at STEP!
     assert!(n.final_matches(STEP));
     assert!(!n.final_matches(2 * STEP));

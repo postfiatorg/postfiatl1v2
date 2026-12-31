@@ -5457,9 +5457,11 @@ mod tests {
             },
         };
         let d = a.digest().unwrap();
+        // Winning time 4*STEP is above both cutoffs (2*STEP, 3*STEP), so slot 1 stays
+        // unlisted/unpruned while `pruned_checks_through` advances to 3*STEP.
         let v = Value {
             amendment_digest: d,
-            time: 2 * STEP,
+            time: 4 * STEP,
         };
         node.propose(a).unwrap();
         let accept1 = encoded(
@@ -5467,7 +5469,7 @@ mod tests {
             1,
             MessageBody::Accept {
                 amendment_digest: d,
-                time: 2 * STEP,
+                time: 4 * STEP,
             },
         );
         let vfin1 = encoded(&remote1, 1, MessageBody::ValueFinish { round: 0, value: v });
@@ -5489,18 +5491,18 @@ mod tests {
         .unwrap();
         assert_eq!(node.engine().ratified().get(&1), Some(&v));
 
-        // Finalize and prune Slot 1 at 2*STEP, then store remote2's late proof at frames[N]
-        // and own CHECK(3*STEP) at frames[N+1]. On restart, `recover()` defers `remote2`'s
-        // proof after the CHECK; in-place `ChecksDropped` must drop `check_3_frame` with
-        // zero rebuilds and preserve `late_accept2`.
-        node.mark_block_final_and_prune(2 * STEP, [(1, v)]).unwrap();
-        assert!(node.engine().is_pruned(1));
+        // Leave slot 1 unlisted at 2*STEP (winning time 4*STEP > both cutoffs), then store
+        // remote2's late proof at frames[N] and own CHECK(3*STEP) at frames[N+1]. On restart,
+        // `recover()` defers `remote2`'s proof after the CHECK; in-place `ChecksDropped` must
+        // drop `check_3_frame` with zero rebuilds and preserve `late_accept2`.
+        node.mark_block_final_and_prune(2 * STEP, []).unwrap();
+        assert!(!node.engine().is_pruned(1));
         let late_accept2 = encoded(
             &remote2,
             1,
             MessageBody::Accept {
                 amendment_digest: d,
-                time: 2 * STEP,
+                time: 4 * STEP,
             },
         );
         node.change(|e| e.receive(&late_accept2)).unwrap();
@@ -5513,12 +5515,20 @@ mod tests {
         // `check_3_frame` without rebuilding and preserve `late_accept2` across another restart.
         let mut node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         assert!(node.engine().stored_messages().contains(&late_accept2));
+        assert_eq!(
+            node.engine()
+                .prepare_mark_block_final_and_prune(3 * STEP, [])
+                .unwrap()
+                .outcome(),
+            postfiat_consensus_cobalt::v2::sync::PruneOutcome::ChecksDropped
+        );
         let before = node.engine().metrics();
         node.mark_block_final_and_prune(3 * STEP, []).unwrap();
         let after = node.engine().metrics();
         assert_eq!(after.rebuilds, before.rebuilds);
         assert_eq!(after.parsed_frames, before.parsed_frames);
         assert_eq!(after.sig_verifies, before.sig_verifies);
+        assert!(!node.engine().is_pruned(1));
         assert!(node.engine().stored_messages().contains(&late_accept2));
         assert!(!node.engine().stored_messages().contains(&check_3_frame));
         let expected = node.engine().stored_state();
