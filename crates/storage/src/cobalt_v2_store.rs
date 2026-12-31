@@ -179,12 +179,7 @@ impl CobaltV2Snapshot {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn decode_binary(input: &[u8]) -> io::Result<Self> {
-        Self::decode_binary_versioned(input, true)
-    }
-
-    fn decode_binary_versioned(mut input: &[u8], has_final_x: bool) -> io::Result<Self> {
+    fn decode_binary(mut input: &[u8]) -> io::Result<Self> {
         let frames = read_blobs(&mut input)?;
         let coin_slots = read_u32(&mut input)?;
         if coin_slots > input.len() / 12 {
@@ -231,11 +226,7 @@ impl CobaltV2Snapshot {
             slots_with_valid_value.insert(slot);
         }
         let final_block_z = read_opt_u64(&mut input)?;
-        let final_block_x = if has_final_x {
-            read_opt_u64(&mut input)?
-        } else {
-            None
-        };
+        let final_block_x = read_opt_u64(&mut input)?;
         if final_block_z.is_none() && final_block_x.is_some() {
             return Err(invalid_snapshot());
         }
@@ -412,9 +403,12 @@ impl CobaltV2DiskStore {
             return Err(invalid_snapshot());
         }
         if let Some(body) = data.strip_prefix(MAGIC) {
-            CobaltV2Snapshot::decode_binary_versioned(body, true).map(Some)
-        } else if let Some(body) = data.strip_prefix(MAGIC_V4) {
-            CobaltV2Snapshot::decode_binary_versioned(body, false).map(Some)
+            CobaltV2Snapshot::decode_binary(body).map(Some)
+        } else if data.starts_with(MAGIC_V4) {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported Cobalt v2 snapshot format v4 (missing final_block_x); format v5 required",
+            ))
         } else {
             Err(invalid_snapshot())
         }
@@ -576,9 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v4_snapshot_loads_with_none_final_x_and_upgrades_to_v5() {
+    fn v4_snapshot_is_refused_with_clear_error() {
         let dir = Directory::new();
-        let mut expected = CobaltV2Snapshot {
+        let expected = CobaltV2Snapshot {
             frames: vec![vec![1, 2, 3]],
             used_through: 2,
             final_block_z: Some(30_000),
@@ -588,7 +582,6 @@ mod tests {
         // Construct an exact legacy v4 binary body (no final_block_x field).
         let mut v5_body = Vec::new();
         expected.encode_binary(&mut v5_body).unwrap();
-        // Strip the single `0x00` byte for `final_block_x: None` immediately after `final_block_z`.
         let z_tag = [1, 0, 0, 0, 0, 0, 0, 0x75, 0x30];
         let z_pos = v5_body
             .windows(z_tag.len())
@@ -604,16 +597,15 @@ mod tests {
         fs::create_dir_all(&dir.0).unwrap();
         fs::write(dir.0.join(SNAPSHOT), &v4_bytes).unwrap();
 
-        let mut store = CobaltV2DiskStore::open_existing(&dir.0).unwrap();
-        let loaded = store.load_existing().unwrap().unwrap();
-        assert_eq!(loaded, expected);
-        assert_eq!(loaded.final_block_x, None);
-
-        // Committing upgrades on disk to v5 with final_block_x preserved.
-        expected.final_block_x = Some(150_000);
-        store.commit(&expected).unwrap();
-        assert!(fs::read(dir.0.join(SNAPSHOT)).unwrap().starts_with(MAGIC));
-        assert_eq!(store.load_existing().unwrap().as_ref(), Some(&expected));
+        let err = CobaltV2DiskStore::open_existing(&dir.0)
+            .err()
+            .expect("v4 snapshot without final_block_x must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("format v4") && msg.contains("final_block_x") && msg.contains("format v5"),
+            "unexpected error message for refused v4 snapshot: {msg}"
+        );
     }
 
     #[test]

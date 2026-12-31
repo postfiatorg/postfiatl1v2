@@ -2567,15 +2567,6 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn inject_support_for_test(&mut self, a: Amendment) {
-        let d = a.digest().unwrap();
-        let k = a.slot;
-        self.state.yeses.insert(d, Arc::new(a.clone()));
-        let (sends, _) = self.slot(k).broadcast.support_undo(a).unwrap();
-        assert!(sends.is_empty());
-    }
-
     fn activate_slot(&mut self, k: u64, out: &mut Vec<Outbound>) -> Result<(), Error> {
         let approvals: Vec<_> = self
             .state
@@ -2587,35 +2578,6 @@ impl<'a> SlotsEngine<'a> {
             self.activate_yes(d, out)?;
         }
         Ok(())
-    }
-
-    /// Reconcile broadcast support for open slot `k` after `in_force` changes:
-    /// withdraw future `ECHO` eligibility for any support that is no longer
-    /// allowed (already-sent `ECHO`s stand on disk), and activate any queued
-    /// operator `yes` that is now allowed so live state and cold recovery agree.
-    fn reconcile_slot_support(&mut self, k: u64, out: &mut Vec<Outbound>) -> Result<(), Error> {
-        if !self.state.pruned_slots.contains_key(&k) {
-            let stale: Vec<Digest> = self
-                .state
-                .slots
-                .get(&k)
-                .map(|slot| {
-                    slot.broadcast
-                        .supported_amendments()
-                        .filter(|a| !self.fits_projection(a))
-                        .filter_map(|a| a.digest().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for d in stale {
-                let b_undo = self
-                    .slot(k)
-                    .broadcast
-                    .withdraw_support_for_digest_undo(k, d);
-                self.push_undo(StageOp::Broadcast(k, b_undo));
-            }
-        }
-        self.activate_slot(k, out)
     }
 
     // COB-9 (b). The caller cannot take a coin while a predecessor's
@@ -2845,14 +2807,9 @@ impl<'a> SlotsEngine<'a> {
             && u128::from(listed_v.time) + delay > u128::from(final_x))
     }
 
-    pub(super) fn open_slot_has_support_state(&self) -> bool {
+    pub(super) fn open_slot_has_yes(&self) -> bool {
         let open = self.lowest_unratified_slot();
         self.state.yeses.values().any(|a| a.slot == open)
-            || self
-                .state
-                .slots
-                .get(&open)
-                .is_some_and(|s| s.broadcast.supported_amendments().next().is_some())
     }
 
     pub(super) fn advance_in_force(&mut self) {
@@ -2976,7 +2933,7 @@ impl<'a> SlotsEngine<'a> {
             engine.advance_in_force();
             let mut out = Vec::new();
             if engine.state.in_force_through != prev_in_force_through {
-                engine.reconcile_slot_support(engine.lowest_unratified_slot(), &mut out)?;
+                engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
             }
             Ok(out)
         })?;

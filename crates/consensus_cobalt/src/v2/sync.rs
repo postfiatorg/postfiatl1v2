@@ -955,7 +955,7 @@ impl<'a> SlotsEngine<'a> {
         let new_listed = self.validate_mark_block_final_at(x, z, listed)?;
         let new_used_through = self.state.used_through.max(self.lowest_unratified_slot());
         let base = PreparedBaseSnapshot::capture(self);
-        if self.would_advance_in_force(x, &new_listed) && self.open_slot_has_support_state() {
+        if self.would_advance_in_force(x, &new_listed) && self.open_slot_has_yes() {
             let mut snapshot = self.stored_state();
             snapshot.final_block_z = Some(z);
             snapshot.final_x_ms = Some(x);
@@ -1098,9 +1098,9 @@ impl<'a> SlotsEngine<'a> {
                 || self.state.final_x_ms != mark_x
                 || new_used_through != self.state.used_through
                 || !new_listed.is_empty());
-        let needs_support_reconcile = mark_x
+        let needs_yes_activation = mark_x
             .is_some_and(|x| self.would_advance_in_force(x, &new_listed))
-            && self.open_slot_has_support_state();
+            && self.open_slot_has_yes();
         let Some(z) = mark_z.or(self.state.final_block_z) else {
             return Ok(PreparedMarkAndPrune {
                 base,
@@ -1193,7 +1193,7 @@ impl<'a> SlotsEngine<'a> {
             }
         };
 
-        if !needs_support_reconcile
+        if !needs_yes_activation
             && self.state.pruned_slots.is_empty()
             && newly_pruned.is_empty()
             && next_pruned_checks_through.is_none()
@@ -1210,7 +1210,7 @@ impl<'a> SlotsEngine<'a> {
         // frames in already-pruned slots, and `mention` skips pruned slots.
         // Thus if no CHECKs or slots can be pruned and no fetched `Amendment`
         // frames need checking, compaction cannot drop any frame.
-        if !needs_support_reconcile
+        if !needs_yes_activation
             && !checks_through_advances
             && !has_prunable_checks
             && newly_pruned.is_empty()
@@ -1224,7 +1224,7 @@ impl<'a> SlotsEngine<'a> {
                 false,
             ));
         }
-        if !needs_support_reconcile
+        if !needs_yes_activation
             && !has_prunable_checks
             && newly_pruned.is_empty()
             && !self.prune_amendments_dirty
@@ -1239,7 +1239,7 @@ impl<'a> SlotsEngine<'a> {
                 false,
             ));
         }
-        if !needs_support_reconcile
+        if !needs_yes_activation
             && has_prunable_checks
             && newly_pruned.is_empty()
             && !self.prune_amendments_dirty
@@ -1348,7 +1348,7 @@ impl<'a> SlotsEngine<'a> {
                 dropped_any_frame = true;
             }
         }
-        if !needs_support_reconcile && newly_pruned.is_empty() && !dropped_any_frame {
+        if !needs_yes_activation && newly_pruned.is_empty() && !dropped_any_frame {
             let outcome = if checks_through_advances {
                 PruneOutcome::MetadataOnly
             } else {
@@ -1366,7 +1366,7 @@ impl<'a> SlotsEngine<'a> {
         let (mut restored, sends) = self.rebuild_from_snapshot(&snapshot)?;
         if restored.ratified() != self.ratified()
             || restored.slot_state() != self.slot_state()
-            || (!needs_support_reconcile && sends.iter().any(|send| send.recipient.is_none()))
+            || (!needs_yes_activation && sends.iter().any(|send| send.recipient.is_none()))
         {
             return Err(Error::InconsistentLog);
         }

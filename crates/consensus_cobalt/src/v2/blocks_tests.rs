@@ -2408,7 +2408,7 @@ fn followup_956_1_may_vote_abstains_on_pq_quota_coupling_violation() {
 }
 
 #[test]
-fn followup_956_2_in_force_step_rule_prevents_4_to_8_to_16_in_one_block() {
+fn followup_956_2_sequential_4_to_8_to_16_applies_identically_in_one_or_two_blocks() {
     use super::slots::PQ_MAX_PROOFS_SETTING;
     use postfiat_types::pq_proof_quota::PqBlockQuota;
 
@@ -2530,8 +2530,8 @@ fn followup_956_2_in_force_step_rule_prevents_4_to_8_to_16_in_one_block() {
         }
     }
 
-    // 1. Single block landing 4 -> 8 -> 16 at once MUST abstain on slot 2 because 8 was never
-    //    in force on chain!
+    // 1. Single block landing 4 -> 8 -> 16 applies each due change in slot order
+    //    (4 -> 8, then 8 -> 16) without COB-18 abstention and yields (16, 4_080).
     let combined = block(
         1,
         t2 + W,
@@ -2549,12 +2549,17 @@ fn followup_956_2_in_force_step_rule_prevents_4_to_8_to_16_in_one_block() {
     );
     assert_eq!(
         may_vote(&eng, &replay, &built_in_caps, &combined),
-        VoteOutcome::AbstainUnknownChange(vec![UnknownAmendmentReport {
-            slot: 2,
-            time_ms: t2,
-            change: a2.body.clone(),
-        }])
+        VoteOutcome::Vote
     );
+    let mut combined_replay = replay.clone();
+    combined_replay.apply_block(&combined).unwrap();
+    assert_eq!(
+        combined_replay.pq_block_quota().unwrap(),
+        PqBlockQuota::new(16, 4_080).unwrap()
+    );
+    assert!(combined_replay
+        .unknown_effective_changes(&built_in_caps)
+        .is_empty());
 
     // 2. Two separate blocks: Block 1 puts 8 in force, then Block 2 steps 8 -> 16 -> both Vote!
     let b1 = block(
@@ -2742,7 +2747,7 @@ fn review_964_point3_illegal_pq_step_and_pair_remembered_across_later_blocks_and
 }
 
 #[test]
-fn review_964_r2_point1_second_open_pq_change_in_block_abstains_per_cob18() {
+fn review_964_r3_point1_two_pq_changes_same_result_in_one_or_two_blocks_and_next_ten_votes() {
     use super::slots::{PQ_MAX_PROOFS_SETTING, PQ_MAX_VERIFY_UNITS_SETTING};
     use postfiat_types::pq_proof_quota::PqBlockQuota;
 
@@ -2750,71 +2755,13 @@ fn review_964_r2_point1_second_open_pq_change_in_block_abstains_per_cob18() {
     let built_in_caps = ProgramCapabilities::built_in();
     let t1 = s.first_check_t_ms();
     let t2 = t1 + STEP;
-    let t3 = t2 + STEP;
 
-    // Subcase A (@goodalexander's exact scenario): From (8, 4_080), one block brings
-    // [P -> 4, P -> 8, P -> 16]. Even though each adjacent pair looks valid on its own,
-    // a second open change of P in the same block MUST abstain per COB-18 and be remembered!
-    let cat_a = RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(8, 4_080).unwrap()).unwrap();
-    let a1 = amendment(
-        1,
-        ID,
-        AmendmentBody::Setting {
-            name: PQ_MAX_PROOFS_SETTING.into(),
-            value: 4,
-        },
-    );
-    let a2 = amendment(
-        2,
-        a1.digest().unwrap(),
-        AmendmentBody::Setting {
-            name: PQ_MAX_PROOFS_SETTING.into(),
-            value: 8,
-        },
-    );
-    let a3 = amendment(
-        3,
-        a2.digest().unwrap(),
-        AmendmentBody::Setting {
-            name: PQ_MAX_PROOFS_SETTING.into(),
-            value: 16,
-        },
-    );
-    let blk_three_p = block(
-        1,
-        t1 + W,
-        t1,
-        vec![
-            ListedAmendment {
-                time_ms: t1,
-                amendment: a1.clone(),
-            },
-            ListedAmendment {
-                time_ms: t1,
-                amendment: a2.clone(),
-            },
-            ListedAmendment {
-                time_ms: t1,
-                amendment: a3.clone(),
-            },
-        ],
-    );
-    let mut replay_a =
-        BlockReplayState::new(s.clone(), cat_a.switches.clone(), cat_a.initial_settings()).unwrap();
-    let mut engine_a = SlotsEngine::new(
-        uniform(0),
-        &six().keys[0],
-        &six().public,
-        s.genesis(cat_a.clone()),
-        &|_| true,
-    )
-    .unwrap();
-    for (a, t) in [(&a1, t1), (&a2, t1), (&a3, t1)] {
+    let ratify = |engine: &mut SlotsEngine<'_>, a: &Amendment, t: u64| {
         let v = Value {
             amendment_digest: a.digest().unwrap(),
             time: t,
         };
-        engine_a
+        engine
             .receive(&frame(1, a.slot, MessageBody::Init(a.clone())))
             .unwrap();
         for body in [
@@ -2827,45 +2774,258 @@ fn review_964_r2_point1_second_open_pq_change_in_block_abstains_per_cob18() {
             },
         ] {
             for i in 1..=4 {
-                let _ = engine_a.receive(&frame(i, a.slot, body.clone())).unwrap();
+                let _ = engine.receive(&frame(i, a.slot, body.clone())).unwrap();
             }
         }
-    }
-    for i in 0..6 {
-        let _ = engine_a
-            .receive(&frame(
-                i,
-                0,
-                MessageBody::Check {
-                    time: t1,
-                    pairs: Vec::new(),
-                },
-            ))
-            .unwrap();
-    }
-    let VoteOutcome::AbstainUnknownChange(reports_a) =
-        may_vote(&engine_a, &replay_a, &built_in_caps, &blk_three_p)
-    else {
-        panic!("block bringing [P->4, P->8, P->16] from (8, 4080) must abstain per COB-18");
     };
-    assert_eq!(
-        reports_a.iter().map(|r| r.slot).collect::<Vec<_>>(),
-        vec![2, 3]
-    );
-    replay_a.apply_block(&blk_three_p).unwrap();
-    assert_eq!(
-        replay_a
-            .unknown_effective_changes(&built_in_caps)
-            .iter()
-            .map(|r| r.slot)
-            .collect::<Vec<_>>(),
-        vec![2, 3],
-        "second/third open P changes must be remembered in unknown_effective_changes"
-    );
+    let check_all = |engine: &mut SlotsEngine<'_>, t: u64| {
+        for i in 0..6 {
+            let _ = engine
+                .receive(&frame(
+                    i,
+                    0,
+                    MessageBody::Check {
+                        time: t,
+                        pairs: Vec::new(),
+                    },
+                ))
+                .unwrap();
+        }
+    };
 
-    // Subcase B: Two U_cap changes in one block ([U -> 2_040, U -> 4_080] from (4, 1_024))
-    // MUST also abstain per COB-18!
-    let cat_b = RuleCatalog::built_in();
+    // Subcase A: Two `pq_max_proofs_per_block_v1` changes ([P -> 8, P -> 16] from (4, 4_080)),
+    // ratified by others (node 0 never supported them), once in ONE block and once in TWO blocks.
+    // Both validators must end with identical `(16, 4_080)` values and vote on the next 10 blocks,
+    // including after cold restart (replaying from stored state & blocks).
+    let cat_p = RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(4, 4_080).unwrap()).unwrap();
+    let p1 = amendment(
+        1,
+        ID,
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    );
+    let p2 = amendment(
+        2,
+        p1.digest().unwrap(),
+        AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    );
+    let mut eng_one = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        s.genesis(cat_p.clone()),
+        &|_| true,
+    )
+    .unwrap();
+    let mut eng_two = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        s.genesis(cat_p.clone()),
+        &|_| true,
+    )
+    .unwrap();
+    for eng in [&mut eng_one, &mut eng_two] {
+        ratify(eng, &p1, t1);
+        ratify(eng, &p2, t2);
+        check_all(eng, t1);
+        check_all(eng, t2);
+    }
+
+    let mut replay_one =
+        BlockReplayState::new(s.clone(), cat_p.switches.clone(), cat_p.initial_settings()).unwrap();
+    let mut replay_two =
+        BlockReplayState::new(s.clone(), cat_p.switches.clone(), cat_p.initial_settings()).unwrap();
+
+    // Validator 1 receives both changes in ONE block (height 1, z = t2).
+    let b_one = block(
+        1,
+        t2 + W,
+        t2,
+        vec![
+            ListedAmendment {
+                time_ms: t1,
+                amendment: p1.clone(),
+            },
+            ListedAmendment {
+                time_ms: t2,
+                amendment: p2.clone(),
+            },
+        ],
+    );
+    assert_eq!(
+        may_vote(&eng_one, &replay_one, &built_in_caps, &b_one),
+        VoteOutcome::Vote
+    );
+    replay_one.apply_block(&b_one).unwrap();
+    eng_one
+        .mark_block_final_at(
+            b_one.x_ms,
+            b_one.fields.z_ms,
+            [
+                (
+                    1,
+                    Value {
+                        amendment_digest: p1.digest().unwrap(),
+                        time: t1,
+                    },
+                ),
+                (
+                    2,
+                    Value {
+                        amendment_digest: p2.digest().unwrap(),
+                        time: t2,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+
+    // Validator 2 receives the same two changes across TWO blocks (heights 1 and 2).
+    let b_two_1 = block(
+        1,
+        t1 + W,
+        t1,
+        vec![ListedAmendment {
+            time_ms: t1,
+            amendment: p1.clone(),
+        }],
+    );
+    assert_eq!(
+        may_vote(&eng_two, &replay_two, &built_in_caps, &b_two_1),
+        VoteOutcome::Vote
+    );
+    replay_two.apply_block(&b_two_1).unwrap();
+    eng_two
+        .mark_block_final_at(
+            b_two_1.x_ms,
+            b_two_1.fields.z_ms,
+            [(
+                1,
+                Value {
+                    amendment_digest: p1.digest().unwrap(),
+                    time: t1,
+                },
+            )],
+        )
+        .unwrap();
+
+    let b_two_2 = block(
+        2,
+        t2 + W,
+        t2,
+        vec![ListedAmendment {
+            time_ms: t2,
+            amendment: p2.clone(),
+        }],
+    );
+    assert_eq!(
+        may_vote(&eng_two, &replay_two, &built_in_caps, &b_two_2),
+        VoteOutcome::Vote
+    );
+    replay_two.apply_block(&b_two_2).unwrap();
+    eng_two
+        .mark_block_final_at(
+            b_two_2.x_ms,
+            b_two_2.fields.z_ms,
+            [(
+                2,
+                Value {
+                    amendment_digest: p2.digest().unwrap(),
+                    time: t2,
+                },
+            )],
+        )
+        .unwrap();
+
+    // Both end with identical values and zero COB-18 unknown changes.
+    let expected_quota = PqBlockQuota::new(16, 4_080).unwrap();
+    assert_eq!(replay_one.pq_block_quota().unwrap(), expected_quota);
+    assert_eq!(replay_two.pq_block_quota().unwrap(), expected_quota);
+    assert_eq!(replay_one.settings, replay_two.settings);
+    assert!(replay_one
+        .unknown_effective_changes(&built_in_caps)
+        .is_empty());
+    assert!(replay_two
+        .unknown_effective_changes(&built_in_caps)
+        .is_empty());
+
+    // Vote on the next 10 blocks both live and after a cold restart.
+    let mut blocks_one = vec![b_one];
+    let mut blocks_two = vec![b_two_1, b_two_2];
+    for step in 1..=10u64 {
+        let z = t2 + step * STEP;
+        let x = z + W;
+        check_all(&mut eng_one, z);
+        check_all(&mut eng_two, z);
+        let next_one = block(1 + step, x, z, vec![]);
+        let next_two = block(2 + step, x, z, vec![]);
+        assert_eq!(
+            may_vote(&eng_one, &replay_one, &built_in_caps, &next_one),
+            VoteOutcome::Vote,
+            "one-block validator must vote on subsequent block {step}/10"
+        );
+        assert_eq!(
+            may_vote(&eng_two, &replay_two, &built_in_caps, &next_two),
+            VoteOutcome::Vote,
+            "two-block validator must vote on subsequent block {step}/10"
+        );
+        replay_one.apply_block(&next_one).unwrap();
+        replay_two.apply_block(&next_two).unwrap();
+        eng_one.mark_block_final_at(x, z, []).unwrap();
+        eng_two.mark_block_final_at(x, z, []).unwrap();
+        blocks_one.push(next_one);
+        blocks_two.push(next_two);
+
+        if step == 5 {
+            // Cold restart midpoint: reload both engines from stored state and replay blocks.
+            let (rec_one, _) = SlotsEngine::from_stored_state_at(
+                s.genesis(cat_p.clone()),
+                &six().keys[0],
+                &six().public,
+                &eng_one.stored_state(),
+                &|_| true,
+                x,
+            )
+            .unwrap();
+            let (rec_two, _) = SlotsEngine::from_stored_state_at(
+                s.genesis(cat_p.clone()),
+                &six().keys[0],
+                &six().public,
+                &eng_two.stored_state(),
+                &|_| true,
+                x,
+            )
+            .unwrap();
+            eng_one = rec_one;
+            eng_two = rec_two;
+            replay_one = replay_from_start(
+                s.clone(),
+                cat_p.switches.clone(),
+                cat_p.initial_settings(),
+                &blocks_one,
+            )
+            .unwrap();
+            replay_two = replay_from_start(
+                s.clone(),
+                cat_p.switches.clone(),
+                cat_p.initial_settings(),
+                &blocks_two,
+            )
+            .unwrap();
+            assert_eq!(replay_one.pq_block_quota().unwrap(), expected_quota);
+            assert_eq!(replay_two.pq_block_quota().unwrap(), expected_quota);
+        }
+    }
+
+    // Subcase B: Two `pq_max_verify_units_per_block_v1` changes ([U -> 2_040, U -> 4_080]
+    // from (4, 1_024)) in one block vs two blocks also produce identical `(4, 4_080)` with no abstention.
+    let cat_u = RuleCatalog::built_in();
     let u1 = amendment(
         1,
         ID,
@@ -2882,109 +3042,113 @@ fn review_964_r2_point1_second_open_pq_change_in_block_abstains_per_cob18() {
             value: 4_080,
         },
     );
-    let blk_two_u = block(
-        1,
-        t1 + W,
-        t1,
-        vec![
-            ListedAmendment {
-                time_ms: t1,
-                amendment: u1,
-            },
-            ListedAmendment {
-                time_ms: t1,
-                amendment: u2,
-            },
-        ],
-    );
-    let replayed_u = replay_from_start(
+    let replayed_u_one = replay_from_start(
         s.clone(),
-        cat_b.switches.clone(),
-        cat_b.initial_settings(),
-        &[blk_two_u],
+        cat_u.switches.clone(),
+        cat_u.initial_settings(),
+        &[block(
+            1,
+            t2 + W,
+            t2,
+            vec![
+                ListedAmendment {
+                    time_ms: t1,
+                    amendment: u1.clone(),
+                },
+                ListedAmendment {
+                    time_ms: t2,
+                    amendment: u2.clone(),
+                },
+            ],
+        )],
+    )
+    .unwrap();
+    let replayed_u_two = replay_from_start(
+        s.clone(),
+        cat_u.switches.clone(),
+        cat_u.initial_settings(),
+        &[
+            block(
+                1,
+                t1 + W,
+                t1,
+                vec![ListedAmendment {
+                    time_ms: t1,
+                    amendment: u1,
+                }],
+            ),
+            block(
+                2,
+                t2 + W,
+                t2,
+                vec![ListedAmendment {
+                    time_ms: t2,
+                    amendment: u2,
+                }],
+            ),
+        ],
     )
     .unwrap();
     assert_eq!(
-        replayed_u
-            .unknown_effective_changes(&built_in_caps)
-            .iter()
-            .map(|r| r.slot)
-            .collect::<Vec<_>>(),
-        vec![2],
-        "second open U_cap change in one block must be flagged by COB-18"
+        replayed_u_one.pq_block_quota().unwrap(),
+        PqBlockQuota::new(4, 4_080).unwrap()
     );
+    assert_eq!(replayed_u_one.settings, replayed_u_two.settings);
+    assert!(replayed_u_one
+        .unknown_effective_changes(&built_in_caps)
+        .is_empty());
+    assert!(replayed_u_two
+        .unknown_effective_changes(&built_in_caps)
+        .is_empty());
 
-    // Subcase C: Two P changes held behind a RuleSwitch across Block 1 & Block 2 that both
-    // take effect in Block 3 (X >= T + W + D) MUST abstain when Block 3 makes both due!
-    let mut cat_c =
+    // Subcase C: Illegal step (`8 -> 4 -> 16`, where slot 2 jumps 4 -> 16) STILL triggers
+    // COB-18 abstention on slot 2 because `4 -> 16` cannot be applied.
+    let cat_bad =
         RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(8, 4_080).unwrap()).unwrap();
-    cat_c.switches.insert("delay_gate".into(), false);
-    let caps_c = cat_c.capabilities();
-    let sw = amendment(
+    let b_p4 = amendment(
         1,
         ID,
-        AmendmentBody::RuleSwitch {
-            name: "delay_gate".into(),
-            enabled: true,
-        },
-    );
-    let hp1 = amendment(
-        2,
-        sw.digest().unwrap(),
         AmendmentBody::Setting {
             name: PQ_MAX_PROOFS_SETTING.into(),
             value: 4,
         },
     );
-    let hp2 = amendment(
-        3,
-        hp1.digest().unwrap(),
+    let b_p16 = amendment(
+        2,
+        b_p4.digest().unwrap(),
         AmendmentBody::Setting {
             name: PQ_MAX_PROOFS_SETTING.into(),
-            value: 8,
+            value: 16,
         },
     );
-    let hb1 = block(
-        1,
-        t1 + W,
-        t1,
-        vec![
-            ListedAmendment {
-                time_ms: t1,
-                amendment: sw,
-            },
-            ListedAmendment {
-                time_ms: t1,
-                amendment: hp1,
-            },
-        ],
-    );
-    let hb2 = block(
-        2,
-        t2 + W,
-        t2,
-        vec![ListedAmendment {
-            time_ms: t2,
-            amendment: hp2,
-        }],
-    );
-    let hb3 = block(3, t1 + W + D, t3.max(t1 + D), vec![]);
-    let mut replay_c =
-        BlockReplayState::new(s, cat_c.switches.clone(), cat_c.initial_settings()).unwrap();
-    replay_c.apply_block(&hb1).unwrap();
-    replay_c.apply_block(&hb2).unwrap();
-    assert!(
-        replay_c.unknown_effective_changes(&caps_c).is_empty(),
-        "held changes behind RuleSwitch have not taken effect yet"
-    );
-    replay_c.apply_block(&hb3).unwrap();
+    let bad_replayed = replay_from_start(
+        s,
+        cat_bad.switches.clone(),
+        cat_bad.initial_settings(),
+        &[block(
+            1,
+            t2 + W,
+            t2,
+            vec![
+                ListedAmendment {
+                    time_ms: t1,
+                    amendment: b_p4,
+                },
+                ListedAmendment {
+                    time_ms: t2,
+                    amendment: b_p16,
+                },
+            ],
+        )],
+    )
+    .unwrap();
     assert_eq!(
-        replay_c
-            .unknown_effective_changes(&caps_c)
+        bad_replayed
+            .unknown_effective_changes(&built_in_caps)
             .iter()
             .map(|r| r.slot)
             .collect::<Vec<_>>(),
-        vec![3],
-        "two held P changes becoming due together in Block 3 must trigger COB-18 on slot 3"
+        vec![2],
+        "illegal 4 -> 16 step in slot 2 must still trigger COB-18 abstention"
     );
 }

@@ -361,51 +361,41 @@ fn pq_quota_known(capabilities: &ProgramCapabilities) -> bool {
             .contains_key(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1)
 }
 
-/// Single source of truth for evaluating one block's simultaneous due PQ quota
-/// setting changes (COB-17 (4), COB-18, B.3.4). Used identically for candidate
+/// Single source of truth for evaluating one block's due PQ quota setting
+/// changes in slot order (COB-17 (4), COB-18). Used identically for candidate
 /// block voting (`may_vote`) and replayed effective history
 /// (`unknown_effective_changes`).
 ///
-/// - At most one change of `pq_max_proofs_per_block_v1` and at most one change
-///   of `pq_max_verify_units_per_block_v1` may become due in the same block; a
-///   second due change of either setting triggers COB-18 abstention.
+/// - COB-11's "at most one open change per setting" rule belongs to support
+///   only and is not repeated on blocks.
+/// - Each due change applies in slot order to the value left by the previous
+///   one, so arriving in one block or across separate blocks yields the same
+///   effective values and voting behavior.
 /// - Same-value no-op amendments (`4 -> 4`) are valid (`pq_proof_step_applicable`).
-/// - The proof-count step is measured from the pre-block in-force value.
-/// - Both due PQ changes in the block apply together before checking the pair
-///   coupling `U_cap >= 255 * P` (allowing `[P -> 8, U -> 2040]` in one block
-///   from `(4, 1024)`).
+/// - Both due PQ changes in the block apply before checking the pair coupling
+///   `U_cap >= 255 * P` (allowing `[P -> 8, U -> 2040]` in one block from
+///   `(4, 1024)`).
 fn eval_pq_block_transition(
     cur_p: &mut Option<u64>,
     cur_u: &mut Option<u64>,
     pq_proofs_known: bool,
-    pq_units_known: bool,
     pq_known: bool,
     batch: &[PqDueChange],
 ) -> Vec<u64> {
     if batch.is_empty() {
         return Vec::new();
     }
-    let in_force_p = *cur_p;
-    let mut seen_proofs = false;
-    let mut seen_units = false;
     let mut bad_slots = Vec::new();
     for change in batch {
         if change.is_proofs {
             if pq_proofs_known {
-                let single_open_ok = !seen_proofs;
-                let step_ok =
-                    in_force_p.is_some_and(|p0| pq_proof_step_applicable(p0, change.value));
-                if !single_open_ok || !step_ok {
+                let step_ok = cur_p.is_some_and(|p0| pq_proof_step_applicable(p0, change.value));
+                if !step_ok {
                     bad_slots.push(change.slot);
                 }
             }
-            seen_proofs = true;
             *cur_p = Some(change.value);
         } else {
-            if pq_units_known && seen_units {
-                bad_slots.push(change.slot);
-            }
-            seen_units = true;
             *cur_u = Some(change.value);
         }
     }
@@ -431,9 +421,6 @@ fn unknown_due_changes<'a>(
     let pq_proofs_known = capabilities
         .settings
         .contains_key(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1);
-    let pq_units_known = capabilities
-        .settings
-        .contains_key(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1);
     let pq_known = pq_quota_known(capabilities);
     let mut cur_p = state
         .settings
@@ -478,14 +465,9 @@ fn unknown_due_changes<'a>(
             }
         }
     }
-    for slot in eval_pq_block_transition(
-        &mut cur_p,
-        &mut cur_u,
-        pq_proofs_known,
-        pq_units_known,
-        pq_known,
-        &pq_batch,
-    ) {
+    for slot in
+        eval_pq_block_transition(&mut cur_p, &mut cur_u, pq_proofs_known, pq_known, &pq_batch)
+    {
         if let Some(e) = by_slot.get(&slot) {
             reports
                 .entry(slot)
@@ -612,18 +594,14 @@ impl BlockReplayState {
         let pq_proofs_known = capabilities
             .settings
             .contains_key(GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1);
-        let pq_units_known = capabilities
-            .settings
-            .contains_key(GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1);
         let pq_known = pq_quota_known(capabilities);
-        if pq_proofs_known || pq_units_known || pq_known {
+        if pq_proofs_known || pq_known {
             let (mut cur_p, mut cur_u) = self.initial_pq_quota;
             for batch in &self.activated_pq_batches {
                 slots.extend(eval_pq_block_transition(
                     &mut cur_p,
                     &mut cur_u,
                     pq_proofs_known,
-                    pq_units_known,
                     pq_known,
                     batch,
                 ));

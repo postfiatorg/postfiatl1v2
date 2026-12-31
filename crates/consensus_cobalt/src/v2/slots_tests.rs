@@ -6109,48 +6109,6 @@ fn review_964_point1_mark_block_final_activates_queued_yes_without_prune_halt() 
 }
 
 #[test]
-fn review_964_point4a_same_value_pq_proofs_does_not_mark_rules_unknown() {
-    let built_in = RuleCatalog::built_in();
-    let a = Amendment {
-        chain: chain(),
-        slot: 1,
-        previous: START,
-        body: AmendmentBody::Setting {
-            name: PQ_MAX_PROOFS_SETTING.into(),
-            value: 4,
-        },
-    };
-    let v = val(&a, STEP);
-    let mut local = SlotsEngine::new(
-        uniform(0),
-        &six().keys[0],
-        &six().public,
-        GenesisConfig {
-            catalog: built_in,
-            ..genesis()
-        },
-        &|_| true,
-    )
-    .unwrap();
-    local.receive(&frame(1, 1, Init(a.clone()))).unwrap();
-    for body in [
-        ValueFinish { round: 1, value: v },
-        BinaryMessage::Finish { bit: true }.into_body(1),
-        finish(false),
-        accept(v),
-    ] {
-        for i in 1..=4 {
-            local.receive(&frame(i, 1, body.clone())).unwrap();
-        }
-    }
-    assert_eq!(local.slot_state().applied_through, 1);
-    assert!(
-        local.slot_state().rules_known,
-        "same-value 4 -> 4 amendment changes nothing and must keep rules_known = true"
-    );
-}
-
-#[test]
 fn review_964_r2_point1_single_open_change_per_pq_setting_and_restart_parity() {
     let ratify_slot = |eng: &mut SlotsEngine<'_>, a: &Amendment, t: u64| -> Value {
         let v = val(a, t);
@@ -6360,79 +6318,6 @@ fn review_964_r2_point1_single_open_change_per_pq_setting_and_restart_parity() {
     assert!(rec_b_sends.is_empty());
     assert_eq!(eng_b.stored_state(), rec_b.stored_state());
     eng_b.prune_finalized().unwrap();
-
-    // Subcase C: A support that was given while allowed and becomes disallowed when `in_force`
-    // changes MUST NOT emit a new ECHO for another proposer's INIT, and running vs restart
-    // state MUST agree identically.
-    let cat_c = RuleCatalog::built_in_with_pq_quota(8, 4_080).unwrap();
-    let gen_c = GenesisConfig {
-        catalog: cat_c,
-        ..genesis()
-    };
-    let mut eng_c = SlotsEngine::new(
-        uniform(0),
-        &six().keys[0],
-        &six().public,
-        gen_c.clone(),
-        &|_| true,
-    )
-    .unwrap();
-    let vc1 = ratify_slot(&mut eng_c, &p4, STEP);
-    let dc1 = p4.digest().unwrap();
-    let p16_c = Amendment {
-        chain: chain(),
-        slot: 2,
-        previous: dc1,
-        body: AmendmentBody::Setting {
-            name: PQ_MAX_PROOFS_SETTING.into(),
-            value: 16,
-        },
-    };
-    // Simulate a support already granted on slot 2 while `in_force` was 8 (Proposer 1 sent
-    // INIT and we emitted ECHO on disk), before Block 1 puts Slot 1 (P=4) in force.
-    eng_c.inject_support_for_test(p16_c.clone());
-    let init1_sends = eng_c.receive(&frame(1, 2, Init(p16_c.clone()))).unwrap();
-    assert!(
-        !init1_sends.is_empty(),
-        "while support was active, Proposer 1's INIT emitted an ECHO"
-    );
-    assert!(eng_c.supports(&p16_c));
-
-    // Block 1 puts Slot 1 (P=4) in force: P=16 is now disallowed (4 -> 16).
-    let final_sends = eng_c.mark_block_final(STEP, [(1, vc1)]).unwrap();
-    assert!(final_sends.is_empty());
-    assert!(
-        !eng_c.supports(&p16_c),
-        "support that became disallowed when in_force changed must be withdrawn"
-    );
-
-    // Cold recovery right after mark_block_final agrees with running state.
-    let (mut rec_c, rec_c_sends) = SlotsEngine::from_stored_state_at(
-        gen_c,
-        &six().keys[0],
-        &six().public,
-        &eng_c.stored_state(),
-        &|_| true,
-        STEP,
-    )
-    .unwrap();
-    assert!(rec_c_sends.is_empty());
-    assert!(!rec_c.supports(&p16_c));
-    assert_eq!(eng_c.stored_state(), rec_c.stored_state());
-
-    // A second proposer now sends INIT(P=16): NEITHER running NOR restarted emits a new ECHO!
-    let init2 = frame(2, 2, Init(p16_c.clone()));
-    let live_init2_sends = eng_c.receive(&init2).unwrap();
-    let rec_init2_sends = rec_c.receive(&init2).unwrap();
-    assert!(
-        live_init2_sends.is_empty(),
-        "running engine must not emit a new ECHO for support disallowed after in_force change"
-    );
-    assert!(
-        rec_init2_sends.is_empty(),
-        "restarted engine must not emit a new ECHO for support disallowed after in_force change"
-    );
-    assert_eq!(eng_c.stored_state(), rec_c.stored_state());
 }
 
 #[test]
