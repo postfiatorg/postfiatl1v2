@@ -1886,3 +1886,158 @@ fn prune_finalized_compacts_unreferenced_fetched_amendment_after_recovery_and_th
     );
     assert_eq!(restored.rebuild_count(), rebuilds);
 }
+
+#[test]
+fn prune_work_per_block_is_zero_sig_checks_at_0_50_100_slots_and_survives_mid_prune_restart() {
+    use crate::v2::sync::PruneOutcome;
+
+    let mut n = node(0, uniform(0));
+    let mut prev = START;
+    let mut next_slot = 1u64;
+    let mut current_z = STEP;
+
+    // Helper: assert 0 signature checks on both a no-op block and a CHECK-pruning block,
+    // and assert byte-for-byte equivalence with cold full-verification replay.
+    let assert_zero_sig_work_and_equiv =
+        |n: &mut SlotsEngine<'_>, z: &mut u64, expected_slots: u64| {
+            assert_eq!(n.stored_state().pruned_slots.len() as u64, expected_slots);
+
+            // 1. No-op block at the same Z: 0 rebuilds, 0 signature checks.
+            let v0 = n.sig_verify_count();
+            let r0 = n.rebuild_count();
+            assert!(!n.mark_block_final_changed(*z, []).unwrap());
+            assert_eq!(
+                n.prune_finalized_outcome().unwrap(),
+                PruneOutcome::Unchanged
+            );
+            assert_eq!(n.sig_verify_count(), v0);
+            assert_eq!(n.rebuild_count(), r0);
+
+            // 2. Real CHECK-pruning block advancing Z by STEP: 0 signature checks on retained proofs.
+            *z += STEP;
+            assert!(!n.tick(*z).unwrap().is_empty());
+            assert!(n.mark_block_final_changed(*z, []).unwrap());
+            let v1 = n.sig_verify_count();
+            assert_eq!(
+                n.prune_finalized_outcome().unwrap(),
+                PruneOutcome::Compacted
+            );
+            assert_eq!(
+                n.sig_verify_count(),
+                v1,
+                "CHECK prune at {expected_slots} finished slots must perform 0 signature checks"
+            );
+
+            // 3. Cold VerifyAll replay produces the exact same full memory snapshot.
+            let stored = n.stored_state();
+            let (reloaded, sends) = SlotsEngine::from_stored_state_at(
+                genesis(),
+                &six().keys[0],
+                &[],
+                &stored,
+                &|_| true,
+                *z,
+            )
+            .unwrap();
+            assert!(sends.is_empty());
+            assert!(
+                reloaded.sig_verify_count() >= stored.stored_frames.len(),
+                "cold restart at {expected_slots} finished slots must verify all stored frames"
+            );
+            assert_eq!(reloaded.full_memory_snapshot(), n.full_memory_snapshot());
+        };
+
+    // Checkpoint A: 0 finished slots.
+    assert!(n.mark_block_final_changed(current_z, []).unwrap());
+    let _ = n.prune_finalized_outcome().unwrap();
+    assert_zero_sig_work_and_equiv(&mut n, &mut current_z, 0);
+
+    // Finalize and prune slots 1..=50.
+    let mut listed_50 = Vec::new();
+    for _ in 0..50 {
+        let k = next_slot;
+        next_slot += 1;
+        current_z += STEP;
+        let a = fee(k, prev, k);
+        let d = a.digest().unwrap();
+        let v = val(&a, current_z);
+        n.propose(a).unwrap();
+        proof(&mut n, k, v);
+        listed_50.push((k, v));
+        prev = d;
+    }
+    assert!(n.mark_block_final_changed(current_z, listed_50).unwrap());
+    let v_before_50 = n.sig_verify_count();
+    assert_eq!(
+        n.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    assert_eq!(n.sig_verify_count(), v_before_50);
+    assert_zero_sig_work_and_equiv(&mut n, &mut current_z, 50);
+
+    // Restart in the middle of pruning: mark slots 51..=75 final, snapshot BEFORE pruning
+    // slots 51..=75, cold-reload into a restarted engine, then prune BOTH the live engine
+    // and the restarted engine and verify identical final state.
+    let mut listed_mid = Vec::new();
+    for _ in 0..25 {
+        let k = next_slot;
+        next_slot += 1;
+        current_z += STEP;
+        let a = fee(k, prev, k);
+        let d = a.digest().unwrap();
+        let v = val(&a, current_z);
+        n.propose(a).unwrap();
+        proof(&mut n, k, v);
+        listed_mid.push((k, v));
+        prev = d;
+    }
+    assert!(n.mark_block_final_changed(current_z, listed_mid).unwrap());
+    let mid_stored = n.stored_state();
+    let (mut restarted, sends) = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &[],
+        &mid_stored,
+        &|_| true,
+        current_z,
+    )
+    .unwrap();
+    assert!(sends.is_empty());
+    assert_eq!(
+        n.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    let v_restarted_before = restarted.sig_verify_count();
+    assert_eq!(
+        restarted.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    assert_eq!(restarted.sig_verify_count(), v_restarted_before);
+    assert_eq!(restarted.full_memory_snapshot(), n.full_memory_snapshot());
+    assert_eq!(restarted.stored_state(), n.stored_state());
+
+    // Finalize and prune slots 76..=100 on the restarted engine, then verify Checkpoint C: 100 slots.
+    let mut listed_100 = Vec::new();
+    for _ in 0..25 {
+        let k = next_slot;
+        next_slot += 1;
+        current_z += STEP;
+        let a = fee(k, prev, k);
+        let d = a.digest().unwrap();
+        let v = val(&a, current_z);
+        restarted.propose(a).unwrap();
+        proof(&mut restarted, k, v);
+        listed_100.push((k, v));
+        prev = d;
+    }
+    assert!(restarted
+        .mark_block_final_changed(current_z, listed_100)
+        .unwrap());
+    let v_before_100 = restarted.sig_verify_count();
+    assert_eq!(
+        restarted.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    assert_eq!(restarted.sig_verify_count(), v_before_100);
+    assert_zero_sig_work_and_equiv(&mut restarted, &mut current_z, 100);
+}
