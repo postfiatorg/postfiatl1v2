@@ -1109,6 +1109,11 @@ impl CobaltState {
         self.active.as_ref()
     }
 
+    #[cfg(test)]
+    pub(super) fn active_mut(&mut self) -> Option<&mut CobaltActiveState> {
+        self.active.as_mut()
+    }
+
     /// Block C activation height once Cobalt has started, or `None` before Block C.
     pub fn cobalt_start_height(&self) -> Option<u64> {
         self.active.as_ref().map(|a| a.start_height)
@@ -1693,16 +1698,25 @@ impl CobaltState {
                 "block C predecessor ID must be set before applying post-C blocks".into(),
             )
         })?;
-        let expected_chain = active
-            .validators
-            .values()
-            .next()
-            .ok_or(StartLedgerError::InvalidStartContent(Error::InvalidGenesis))
-            .and_then(|v| {
-                SignedTrustView::decode_approved_unchecked(&v.view)
-                    .map(|sv| sv.view().chain.clone())
-                    .map_err(StartLedgerError::InvalidStartContent)
-            })?;
+        if active.validators.is_empty() {
+            return Err(StartLedgerError::InvalidStartContent(Error::InvalidGenesis));
+        }
+        let expected_chain = if !block.fields.listed.is_empty() || !waiting.is_empty() {
+            Some(
+                active
+                    .validators
+                    .values()
+                    .next()
+                    .ok_or(StartLedgerError::InvalidStartContent(Error::InvalidGenesis))
+                    .and_then(|v| {
+                        SignedTrustView::decode_approved_unchecked(&v.view)
+                            .map(|sv| sv.view().chain.clone())
+                            .map_err(StartLedgerError::InvalidStartContent)
+                    })?,
+            )
+        } else {
+            None
+        };
         if block.fields.z_ms < active.z_ms || !block.fields.z_ms.is_multiple_of(STEP) {
             return Err(StartLedgerError::InvalidTime);
         }
@@ -1724,7 +1738,7 @@ impl CobaltState {
         let mut removed_coins = BTreeSet::new();
         let mut listed_encoded: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
         for entry in &block.fields.listed {
-            if entry.amendment.chain != expected_chain {
+            if Some(&entry.amendment.chain) != expected_chain.as_ref() {
                 return Err(StartLedgerError::InvalidStartContent(Error::WrongChain));
             }
             if entry.amendment.slot != expected_slot || entry.amendment.previous != running_pred {
@@ -1765,7 +1779,7 @@ impl CobaltState {
         let new_last_slot = last_update.map_or(active.last_slot, |(slot, _)| slot);
         let mut encoded_pending = BTreeMap::new();
         for entry in waiting {
-            if entry.amendment.chain != expected_chain {
+            if Some(&entry.amendment.chain) != expected_chain.as_ref() {
                 return Err(StartLedgerError::InvalidStartContent(Error::WrongChain));
             }
             let slot = entry.amendment.slot;

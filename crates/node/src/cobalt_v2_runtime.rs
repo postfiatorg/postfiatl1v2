@@ -122,6 +122,7 @@ pub fn encode_snapshot(state: StoredState) -> Result<CobaltV2Snapshot, Error> {
         pending: state.pending.into_iter().map(|(k, d)| (k, d.0)).collect(),
         slots_with_valid_value: state.slots_with_valid_value,
         final_block_z: state.final_block_z,
+        final_block_x: state.final_x_ms,
         listed_amendments: state
             .listed_amendments
             .into_iter()
@@ -213,6 +214,7 @@ pub fn decode_snapshot(
             .collect(),
         slots_with_valid_value: snapshot.slots_with_valid_value,
         final_block_z: snapshot.final_block_z,
+        final_x_ms: snapshot.final_block_x,
         listed_amendments: snapshot
             .listed_amendments
             .into_iter()
@@ -571,6 +573,7 @@ impl<'a> CobaltV2Node<'a> {
             engine.active_view_members(),
         )?;
         transport.set_active_coin_keys(engine.slot_state().coin_keys.len());
+        transport.set_coin_participants(engine.active_coin_participants());
         // Only the first snapshot claims a new identity. Configuration,
         // coin loading and binding failures leave the reservation retryable.
         let mut node = Self {
@@ -685,6 +688,8 @@ impl<'a> CobaltV2Node<'a> {
         self.store.commit(&snapshot)?;
         self.transport
             .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
+        self.transport
+            .set_coin_participants(self.engine.active_coin_participants());
         let keys = self.engine.known_keys();
         if self.key_count != keys.len() {
             self.transport
@@ -728,6 +733,7 @@ impl<'a> CobaltV2Node<'a> {
             PreparedPersistence::Commit => {
                 let snapshot =
                     encode_snapshot(prepared.full_stored_state(&self.engine)).map_err(invalid)?;
+                let sends = prepared.sends().to_vec();
                 self.halted = true;
                 self.store.commit(&snapshot)?;
                 let prev_rev = self.engine.log_revision();
@@ -735,6 +741,8 @@ impl<'a> CobaltV2Node<'a> {
                 debug_assert_eq!(snapshot.frames.len(), self.engine.stored_messages().len());
                 self.transport
                     .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
+                self.transport
+                    .set_coin_participants(self.engine.active_coin_participants());
                 let keys = self.engine.known_keys();
                 if self.key_count != keys.len() {
                     self.transport
@@ -753,13 +761,18 @@ impl<'a> CobaltV2Node<'a> {
                 }
                 self.refresh_members();
                 if let Some(hook) = &mut self.after_commit_before_send {
-                    hook(&snapshot, &[]);
+                    hook(&snapshot, &sends);
                 }
                 // Disk and in-memory engine now match; clear `halted` before
                 // best-effort peer cursor/text dispatch (matching `self.commit`).
                 self.halted = false;
                 for addr in self.peers.keys().copied().collect::<Vec<_>>() {
                     self.send_cursor(addr)?;
+                }
+                for send in sends {
+                    if send.recipient.is_none() {
+                        self.broadcast(&send.frame)?;
+                    }
                 }
                 self.fill_text_window()?;
                 Ok(())
@@ -916,6 +929,13 @@ impl<'a> CobaltV2Node<'a> {
     fn refresh_members(&mut self) {
         let members = self.engine.active_view_members();
         self.peer_marks.latest.retain(|id, _| members.contains(id));
+        // Update active coin keys & participants BEFORE `set_view_members`, so
+        // any peer simultaneously retiring from both sets records its penalty
+        // into `stranger_charges` if evicted.
+        self.transport
+            .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
+        self.transport
+            .set_coin_participants(self.engine.active_coin_participants());
         self.transport.set_view_members(members.clone());
         self.configured_peers.retain(|id, target| {
             if members.contains(id) {
@@ -942,6 +962,19 @@ impl<'a> CobaltV2Node<'a> {
             .map_err(invalid)?;
         self.commit_prepared(prepared)
     }
+    pub fn mark_block_final_at(
+        &mut self,
+        x: u64,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> io::Result<()> {
+        self.running()?;
+        let prepared = self
+            .engine
+            .prepare_mark_block_final_at(x, z, listed)
+            .map_err(invalid)?;
+        self.commit_prepared(prepared)
+    }
     pub fn prune_finalized(&mut self) -> io::Result<()> {
         self.running()?;
         let prepared = self.engine.prepare_prune_finalized().map_err(invalid)?;
@@ -956,6 +989,19 @@ impl<'a> CobaltV2Node<'a> {
         let prepared = self
             .engine
             .prepare_mark_block_final_and_prune(z, listed)
+            .map_err(invalid)?;
+        self.commit_prepared(prepared)
+    }
+    pub fn mark_block_final_and_prune_at(
+        &mut self,
+        x: u64,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> io::Result<()> {
+        self.running()?;
+        let prepared = self
+            .engine
+            .prepare_mark_block_final_and_prune_at(x, z, listed)
             .map_err(invalid)?;
         self.commit_prepared(prepared)
     }
@@ -1973,6 +2019,8 @@ mod tests {
             GenesisConfig {
                 start_digest: Digest([7; 48]),
                 first_time: 2 * STEP,
+                find_delay_ms: 0,
+                rule_switch_delay_ms: 0,
                 initial_validators: BTreeMap::from([(
                     id,
                     postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(
@@ -3380,6 +3428,7 @@ mod tests {
         state.pending = BTreeSet::from([(2, Digest([1; 48])), (2, Digest([2; 48]))]);
         state.slots_with_valid_value.insert(3);
         state.final_block_z = Some(3 * STEP);
+        state.final_x_ms = Some(3 * STEP);
         state.listed_amendments.insert(
             1,
             Value {
@@ -5012,10 +5061,16 @@ mod tests {
             assert_eq!(scaled.oversized, 512 + 8 * extra + 1);
         }
 
-        // Verify the live peer's tracker itself was updated to K = 2 (`drop_threshold = 520`):
-        // arrival Valid (1) + 2 * BadSignature (256) = 513 <= 520 (Keep — would drop at K = 1!),
-        // third BadSignature = 769 > 520 (ShouldDrop)!
+        // COB-9 (c)-(d) / COB-20 (3): `remote` is an active coin dealer/holder OUTSIDE
+        // `active_view_members()`, so it MUST still receive the K = 2 scaled 520 budget
+        // (`1 + 2 * 256 = 513 <= 520 -> Keep`, 3rd BadSignature -> ShouldDrop), while
+        // an unrelated stranger (neither in view nor a coin dealer/holder) stays at 512!
         assert_eq!(node.peers().count(), 1);
+        assert!(!node.transport.is_member(id(&remote).0));
+        assert!(node
+            .engine
+            .active_coin_participants()
+            .contains(&id(&remote)));
         let live_frame = encoded(
             &remote,
             99,
@@ -5047,16 +5102,262 @@ mod tests {
             }
         });
         drop(client);
+
+        // Now connect a view member at K = 2 and confirm it gets the scaled 520 budget.
+        let member = signer(3);
+        node.transport
+            .set_view_members(BTreeSet::from([id(&owner).0, id(&member).0]));
+        let (mut m_client, m_req) = peer(&mut node, &member);
+        let member_frame = encoded(
+            &member,
+            99,
+            MessageBody::Accept {
+                amendment_digest: Digest([0xbb; 48]),
+                time: STEP,
+            },
+        );
+        m_client.try_send(m_req.addr, &member_frame).unwrap();
+        drive_until(|| {
+            m_client.poll().unwrap();
+            let mut got = node.transport.poll().unwrap();
+            if let Some(f) = got.pop() {
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::ShouldDrop
+                );
+                true
+            } else {
+                false
+            }
+        });
+        drop(m_client);
         drop(node);
 
         // 3. Reopening from stored state restores K = 2 and exact scaled allowances!
-        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let mut reopened =
+            CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         assert_eq!(reopened.engine.slot_state().coin_keys.len(), 2);
         assert_eq!(reopened.transport.active_coin_keys(), 2);
         let c2 = reopened.transport.effective_charges();
         assert_eq!(c2.drop_threshold, 520);
         assert_eq!(c2.decay_per_sec, 130);
         assert_eq!(c2.oversized, 521);
+
+        // An unrelated stranger (neither view member nor coin participant) stays on the
+        // unscaled base 512 budget (`1 + 2 * 256 = 513 > 512 -> ShouldDrop`).
+        let stranger = signer(4);
+        assert!(!reopened.transport.is_member(id(&stranger).0));
+        assert!(!reopened
+            .engine
+            .active_coin_participants()
+            .contains(&id(&stranger)));
+        let (mut s_client, s_req) = peer(&mut reopened, &stranger);
+        let stranger_frame = encoded(
+            &stranger,
+            99,
+            MessageBody::Accept {
+                amendment_digest: Digest([0xcc; 48]),
+                time: STEP,
+            },
+        );
+        s_client.try_send(s_req.addr, &stranger_frame).unwrap();
+        drive_until(|| {
+            s_client.poll().unwrap();
+            let mut got = reopened.transport.poll().unwrap();
+            if let Some(f) = got.pop() {
+                assert_eq!(
+                    reopened
+                        .transport
+                        .charge(&f, PeerCharge::BadSignature)
+                        .unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    reopened
+                        .transport
+                        .charge(&f, PeerCharge::BadSignature)
+                        .unwrap(),
+                    ChargeResult::ShouldDrop
+                );
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    #[test]
+    fn review_964_r2_point2b_runtime_drops_removed_coin_key_allowance_on_final_block_before_prune()
+    {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        // owner is the sole view member; remote1 is the dealer of keys[0] (to be removed),
+        // while owner holds keys[1] and keys[2] (so K = 2 remains after removal).
+        let (owner, remote1, remote2) = (signer(1), signer(2), signer(3));
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = [11u8, 12, 13].map(|i| CoinSecretShare::from_bytes(&[i; 32]).unwrap());
+        let keys = secrets
+            .each_ref()
+            .map(|s| CoinKey::coefficient(s.public_key().unwrap()).unwrap());
+        let make_cfg = || {
+            // key[0] has non-view holder remote1; keys[1] and keys[2] have holder remote2
+            // so removing key[0] leaves remote1 with zero active coin keys (while K = 2 remains).
+            let (mut cfg, _) = coin_config(&owner, &remote1, dir.path(), &keys[0]);
+            cfg.known_keys
+                .push(remote2.public_key.as_slice().try_into().unwrap());
+            for key in &keys[1..] {
+                let (other, _) = coin_config(&owner, &remote2, dir.path(), key);
+                cfg.genesis
+                    .initial_coin_keys
+                    .extend(other.genesis.initial_coin_keys);
+                cfg.genesis
+                    .initial_coin_subsets
+                    .extend(other.genesis.initial_coin_subsets);
+                cfg.coin
+                    .as_mut()
+                    .unwrap()
+                    .specs
+                    .extend(other.coin.unwrap().specs);
+            }
+            cfg
+        };
+        let cfg = make_cfg();
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        assert!(!node.transport.is_member(id(&remote1).0));
+        assert!(node
+            .engine
+            .active_coin_participants()
+            .contains(&id(&remote1)));
+
+        // Ratify Slot 1 = RemoveCoinKey(owner, keys[0]) WITHOUT listing it in a final block.
+        let remove = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: node.engine.slot_state().previous,
+            body: AmendmentBody::RemoveCoinKey {
+                dealer: id(&owner),
+                key: keys[0].clone(),
+            },
+        };
+        node.propose(remove.clone()).unwrap();
+        node.operator_yes(remove.clone()).unwrap();
+        node.tick(2 * STEP).unwrap();
+        for round in 0..32 {
+            let tag = Digest::coin_tag(&chain, 1, 0, Some(round));
+            for (i, (pk, sec)) in keys.iter().zip(secrets.iter()).enumerate() {
+                let sender = if i == 0 { &remote1 } else { &remote2 };
+                let f = encoded(
+                    sender,
+                    1,
+                    MessageBody::Coin {
+                        tag,
+                        public_key: pk.clone(),
+                        signature: sec.sign_tag(&tag.0).unwrap(),
+                    },
+                );
+                node.change(|e| e.receive(&f)).unwrap();
+            }
+            if node.engine.slot_state().applied_through == 1 {
+                break;
+            }
+        }
+        assert_eq!(node.engine.slot_state().applied_through, 1);
+        assert_eq!(node.engine.slot_state().coin_keys.len(), 2);
+        let v1 = node.engine.ratified()[&1];
+
+        // Before mark_block_final lists Slot 1, remote1 STILL keeps the K = 2 scaled 520 budget.
+        assert!(node
+            .engine
+            .active_coin_participants()
+            .contains(&id(&remote1)));
+        let (mut client, req) = peer(&mut node, &remote1);
+        let f1 = encoded(
+            &remote1,
+            99,
+            MessageBody::Accept {
+                amendment_digest: Digest([0xaa; 48]),
+                time: STEP,
+            },
+        );
+        client.try_send(req.addr, &f1).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            let mut got = node.transport.poll().unwrap();
+            if let Some(f) = got.pop() {
+                // 1 + 2 * 256 = 513 <= 520 -> Keep!
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                true
+            } else {
+                false
+            }
+        });
+        drop(client);
+
+        // Final block lists Slot 1 WITHOUT calling prune_finalized(): remote1 MUST lose the
+        // larger allowance immediately (COB-9 (d)), both live and after reopen!
+        node.mark_block_final(v1.time, [(1, v1)]).unwrap();
+        assert!(!node.engine.is_pruned(1));
+        assert!(
+            !node
+                .engine
+                .active_coin_participants()
+                .contains(&id(&remote1)),
+            "removed coin key dealer must lose allowance as soon as final block lists removal"
+        );
+        drop(node);
+
+        // Reopen (fresh stranger IP table, still unpruned slot 1) and prove remote1 now drops
+        // at the base 512 budget (`1 + 2 * 256 = 513 > 512 -> ShouldDrop`) even though K = 2!
+        let mut reopened =
+            CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert!(!reopened.engine.is_pruned(1));
+        assert_eq!(reopened.transport.active_coin_keys(), 2);
+        assert_eq!(reopened.transport.effective_charges().drop_threshold, 520);
+        assert!(!reopened
+            .engine
+            .active_coin_participants()
+            .contains(&id(&remote1)));
+        let (mut client2, req2) = peer(&mut reopened, &remote1);
+        client2.try_send(req2.addr, &f1).unwrap();
+        drive_until(|| {
+            client2.poll().unwrap();
+            let mut got = reopened.transport.poll().unwrap();
+            if let Some(f) = got.pop() {
+                assert_eq!(
+                    reopened
+                        .transport
+                        .charge(&f, PeerCharge::BadSignature)
+                        .unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    reopened
+                        .transport
+                        .charge(&f, PeerCharge::BadSignature)
+                        .unwrap(),
+                    ChargeResult::ShouldDrop,
+                    "after final block lists removal (before prune), remote1 must drop at base 512"
+                );
+                true
+            } else {
+                false
+            }
+        });
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn disk_round_trip(dir: &std::path::Path, state: StoredState) -> StoredState {
         pending: state.pending.iter().map(|(k, d)| (*k, d.0)).collect(),
         slots_with_valid_value: state.slots_with_valid_value.clone(),
         final_block_z: state.final_block_z,
+        final_block_x: state.final_x_ms,
         listed_amendments: state
             .listed_amendments
             .iter()
@@ -81,6 +82,7 @@ fn disk_round_trip(dir: &std::path::Path, state: StoredState) -> StoredState {
             .collect(),
         slots_with_valid_value: loaded.slots_with_valid_value,
         final_block_z: loaded.final_block_z,
+        final_x_ms: loaded.final_block_x,
         listed_amendments: loaded
             .listed_amendments
             .into_iter()
@@ -123,6 +125,8 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
     let genesis = GenesisConfig {
         start_digest: Digest([0; 48]),
         first_time: CHECK_INTERVAL_MS,
+        find_delay_ms: 0,
+        rule_switch_delay_ms: 0,
         initial_validators: BTreeMap::from([(
             ids[0],
             postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(public[0], [1; 64]),

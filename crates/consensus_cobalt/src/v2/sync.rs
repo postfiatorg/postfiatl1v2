@@ -51,6 +51,8 @@ struct PreparedBaseSnapshot {
     non_tail_revision: u64,
     used_through: u64,
     final_block_z: Option<u64>,
+    final_x_ms: Option<u64>,
+    in_force_through: u64,
     pruned_checks_through: Option<u64>,
     last_pruned_check: Option<u64>,
 }
@@ -63,6 +65,8 @@ impl PreparedBaseSnapshot {
             non_tail_revision: engine.non_tail_revision,
             used_through: engine.state.used_through,
             final_block_z: engine.state.final_block_z,
+            final_x_ms: engine.state.final_x_ms,
+            in_force_through: engine.state.in_force_through,
             pruned_checks_through: engine.state.pruned_checks_through,
             last_pruned_check: engine.state.last_pruned_check,
         }
@@ -81,6 +85,7 @@ impl PreparedBaseSnapshot {
 /// [`SlotsEngine`] state, so callers can persist before swapping memory.
 pub struct PreparedMarkAndPrune<'a> {
     base: PreparedBaseSnapshot,
+    mark_x: Option<u64>,
     mark_z: Option<u64>,
     new_listed: BTreeMap<u64, Value>,
     new_used_through: u64,
@@ -92,6 +97,7 @@ pub struct PreparedMarkAndPrune<'a> {
     clear_dirty_amendments: bool,
     compacted: Option<Box<SlotsEngine<'a>>>,
     compacted_snapshot: Option<Box<StoredState>>,
+    sends: Vec<Outbound>,
     persistence: PreparedPersistence,
 }
 
@@ -102,6 +108,10 @@ impl PreparedMarkAndPrune<'_> {
 
     pub fn persistence(&self) -> &PreparedPersistence {
         &self.persistence
+    }
+
+    pub fn sends(&self) -> &[Outbound] {
+        &self.sends
     }
 
     /// Build the exact full post-transition `StoredState` without mutating
@@ -134,6 +144,9 @@ impl PreparedMarkAndPrune<'_> {
         state.used_through = self.new_used_through;
         if let Some(z) = self.mark_z {
             state.final_block_z = Some(z);
+        }
+        if let Some(x) = self.mark_x {
+            state.final_x_ms = Some(x);
         }
         state.listed_amendments.extend(self.new_listed.clone());
         state.pruned_checks_through = self.next_pruned_checks_through;
@@ -465,6 +478,38 @@ impl<'a> SlotsEngine<'a> {
             }
         }
         peers
+    }
+
+    /// COB-9 (c)-(d) / COB-20 (3): dealers and named holders of every active
+    /// coin key (and any key whose removal is not yet listed in a final block).
+    /// They receive K-scaled connection point allowances even outside the trust
+    /// view, and lose the larger allowance as soon as a final block lists the
+    /// removal (without waiting for slot pruning).
+    pub fn active_coin_participants(&self) -> Validators {
+        let mut active_keys = self.slot_state().coin_keys.clone();
+        for (&slot, &val) in self
+            .state
+            .ratified
+            .range(..=self.slot_state().applied_through)
+        {
+            if self.state.listed_amendments.get(&slot) != Some(&val) {
+                if let Some(a) = self.amendment(val.amendment_digest) {
+                    if let super::AmendmentBody::RemoveCoinKey { dealer, key } = &a.body {
+                        active_keys.insert((*dealer, key.clone()));
+                    }
+                }
+            }
+        }
+        let mut participants = Validators::new();
+        for (dealer, key) in &active_keys {
+            participants.insert(*dealer);
+            if let Some(subsets) = self.genesis.initial_coin_subsets.get(key) {
+                for subset in subsets {
+                    participants.extend(subset.members().iter().copied());
+                }
+            }
+        }
+        participants
     }
 
     fn sync_peers(&self) -> Validators {
@@ -854,13 +899,16 @@ impl<'a> SlotsEngine<'a> {
         Ok(outcome)
     }
 
-    fn validate_mark_block_final(
+    fn validate_mark_block_final_at(
         &self,
+        x: u64,
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> Result<BTreeMap<u64, Value>, Error> {
         if !z.is_multiple_of(CHECK_INTERVAL_MS)
             || self.state.final_block_z.is_some_and(|old| z < old)
+            || self.state.final_x_ms.is_some_and(|old| x < old)
+            || u128::from(x) < u128::from(z) + u128::from(self.genesis.find_delay_ms)
         {
             return Err(Error::InvalidTime);
         }
@@ -894,9 +942,51 @@ impl<'a> SlotsEngine<'a> {
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> Result<PreparedMarkAndPrune<'a>, Error> {
-        let new_listed = self.validate_mark_block_final(z, listed)?;
+        self.prepare_mark_block_final_at(self.default_final_x(z), z, listed)
+    }
+
+    /// Prepare a standalone `mark_block_final_at` without mutating live state.
+    pub fn prepare_mark_block_final_at(
+        &self,
+        x: u64,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<PreparedMarkAndPrune<'a>, Error> {
+        let new_listed = self.validate_mark_block_final_at(x, z, listed)?;
         let new_used_through = self.state.used_through.max(self.lowest_unratified_slot());
+        let base = PreparedBaseSnapshot::capture(self);
+        if self.would_advance_in_force(x, &new_listed) && self.open_slot_has_yes() {
+            let mut snapshot = self.stored_state();
+            snapshot.final_block_z = Some(z);
+            snapshot.final_x_ms = Some(x);
+            snapshot.used_through = new_used_through;
+            snapshot.listed_amendments.extend(new_listed.clone());
+            let (restored, sends) = self.rebuild_from_snapshot(&snapshot)?;
+            if restored.ratified() != self.ratified() || restored.slot_state() != self.slot_state()
+            {
+                return Err(Error::InconsistentLog);
+            }
+            let restored_snapshot = restored.stored_state();
+            return Ok(PreparedMarkAndPrune {
+                base,
+                mark_x: Some(x),
+                mark_z: Some(z),
+                new_listed,
+                new_used_through,
+                outcome: PruneOutcome::Compacted,
+                next_pruned_checks_through: restored.state.pruned_checks_through,
+                next_last_pruned_check: restored.state.last_pruned_check,
+                drop_checks_cutoff: None,
+                dropped_indices: Vec::new(),
+                clear_dirty_amendments: false,
+                compacted: Some(Box::new(restored)),
+                compacted_snapshot: Some(Box::new(restored_snapshot)),
+                sends,
+                persistence: PreparedPersistence::Commit,
+            });
+        }
         let changed = self.state.final_block_z != Some(z)
+            || self.state.final_x_ms != Some(x)
             || new_used_through != self.state.used_through
             || !new_listed.is_empty();
         let persistence = if changed {
@@ -905,7 +995,8 @@ impl<'a> SlotsEngine<'a> {
             PreparedPersistence::None
         };
         Ok(PreparedMarkAndPrune {
-            base: PreparedBaseSnapshot::capture(self),
+            base,
+            mark_x: Some(x),
             mark_z: Some(z),
             new_listed,
             new_used_through,
@@ -917,13 +1008,14 @@ impl<'a> SlotsEngine<'a> {
             clear_dirty_amendments: false,
             compacted: None,
             compacted_snapshot: None,
+            sends: Vec::new(),
             persistence,
         })
     }
 
     /// Prepare `prune_finalized` without mutating live state.
     pub fn prepare_prune_finalized(&self) -> Result<PreparedMarkAndPrune<'a>, Error> {
-        self.prepare_prune_with_mark(None, BTreeMap::new())
+        self.prepare_prune_with_mark(None, None, BTreeMap::new())
     }
 
     /// Prepare combined `mark_block_final` + `prune_finalized` as one atomic
@@ -933,8 +1025,19 @@ impl<'a> SlotsEngine<'a> {
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> Result<PreparedMarkAndPrune<'a>, Error> {
-        let new_listed = self.validate_mark_block_final(z, listed)?;
-        self.prepare_prune_with_mark(Some(z), new_listed)
+        self.prepare_mark_block_final_and_prune_at(self.default_final_x(z), z, listed)
+    }
+
+    /// Prepare combined `mark_block_final_at` + `prune_finalized` as one atomic
+    /// persistence step without mutating live state.
+    pub fn prepare_mark_block_final_and_prune_at(
+        &self,
+        x: u64,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<PreparedMarkAndPrune<'a>, Error> {
+        let new_listed = self.validate_mark_block_final_at(x, z, listed)?;
+        self.prepare_prune_with_mark(Some(x), Some(z), new_listed)
     }
 
     fn final_matches_with_additions(&self, z: u64, new_listed: &BTreeMap<u64, Value>) -> bool {
@@ -980,6 +1083,7 @@ impl<'a> SlotsEngine<'a> {
 
     fn prepare_prune_with_mark(
         &self,
+        mark_x: Option<u64>,
         mark_z: Option<u64>,
         new_listed: BTreeMap<u64, Value>,
     ) -> Result<PreparedMarkAndPrune<'a>, Error> {
@@ -991,11 +1095,16 @@ impl<'a> SlotsEngine<'a> {
         let base = PreparedBaseSnapshot::capture(self);
         let mark_changed = mark_z.is_some()
             && (self.state.final_block_z != mark_z
+                || self.state.final_x_ms != mark_x
                 || new_used_through != self.state.used_through
                 || !new_listed.is_empty());
+        let needs_yes_activation = mark_x
+            .is_some_and(|x| self.would_advance_in_force(x, &new_listed))
+            && self.open_slot_has_yes();
         let Some(z) = mark_z.or(self.state.final_block_z) else {
             return Ok(PreparedMarkAndPrune {
                 base,
+                mark_x,
                 mark_z,
                 new_listed,
                 new_used_through,
@@ -1007,6 +1116,7 @@ impl<'a> SlotsEngine<'a> {
                 clear_dirty_amendments: false,
                 compacted: None,
                 compacted_snapshot: None,
+                sends: Vec::new(),
                 persistence: PreparedPersistence::None,
             });
         };
@@ -1066,6 +1176,7 @@ impl<'a> SlotsEngine<'a> {
             };
             PreparedMarkAndPrune {
                 base,
+                mark_x,
                 mark_z,
                 new_listed: new_listed.clone(),
                 new_used_through,
@@ -1077,11 +1188,13 @@ impl<'a> SlotsEngine<'a> {
                 clear_dirty_amendments,
                 compacted: None,
                 compacted_snapshot: None,
+                sends: Vec::new(),
                 persistence,
             }
         };
 
-        if self.state.pruned_slots.is_empty()
+        if !needs_yes_activation
+            && self.state.pruned_slots.is_empty()
             && newly_pruned.is_empty()
             && next_pruned_checks_through.is_none()
         {
@@ -1097,7 +1210,8 @@ impl<'a> SlotsEngine<'a> {
         // frames in already-pruned slots, and `mention` skips pruned slots.
         // Thus if no CHECKs or slots can be pruned and no fetched `Amendment`
         // frames need checking, compaction cannot drop any frame.
-        if !checks_through_advances
+        if !needs_yes_activation
+            && !checks_through_advances
             && !has_prunable_checks
             && newly_pruned.is_empty()
             && !self.prune_amendments_dirty
@@ -1110,7 +1224,11 @@ impl<'a> SlotsEngine<'a> {
                 false,
             ));
         }
-        if !has_prunable_checks && newly_pruned.is_empty() && !self.prune_amendments_dirty {
+        if !needs_yes_activation
+            && !has_prunable_checks
+            && newly_pruned.is_empty()
+            && !self.prune_amendments_dirty
+        {
             // Only `pruned_checks_through` advances; zero frames, slots, coins,
             // or texts change, so live state already matches a fresh recovery.
             return Ok(build_non_compacted(
@@ -1121,7 +1239,11 @@ impl<'a> SlotsEngine<'a> {
                 false,
             ));
         }
-        if has_prunable_checks && newly_pruned.is_empty() && !self.prune_amendments_dirty {
+        if !needs_yes_activation
+            && has_prunable_checks
+            && newly_pruned.is_empty()
+            && !self.prune_amendments_dirty
+        {
             let cutoff = next_pruned_checks_through.expect("has_prunable_checks implies cutoff");
             let owner = self.owner();
             let mut needs_rebuild = false;
@@ -1173,6 +1295,9 @@ impl<'a> SlotsEngine<'a> {
         }
         let mut snapshot = self.stored_state();
         snapshot.final_block_z = Some(z);
+        if let Some(x) = mark_x {
+            snapshot.final_x_ms = Some(x);
+        }
         snapshot.used_through = new_used_through;
         snapshot.listed_amendments.extend(new_listed.clone());
         snapshot.pruned_checks_through = next_pruned_checks_through;
@@ -1223,7 +1348,7 @@ impl<'a> SlotsEngine<'a> {
                 dropped_any_frame = true;
             }
         }
-        if newly_pruned.is_empty() && !dropped_any_frame {
+        if !needs_yes_activation && newly_pruned.is_empty() && !dropped_any_frame {
             let outcome = if checks_through_advances {
                 PruneOutcome::MetadataOnly
             } else {
@@ -1241,7 +1366,7 @@ impl<'a> SlotsEngine<'a> {
         let (mut restored, sends) = self.rebuild_from_snapshot(&snapshot)?;
         if restored.ratified() != self.ratified()
             || restored.slot_state() != self.slot_state()
-            || sends.iter().any(|send| send.recipient.is_none())
+            || (!needs_yes_activation && sends.iter().any(|send| send.recipient.is_none()))
         {
             return Err(Error::InconsistentLog);
         }
@@ -1258,6 +1383,7 @@ impl<'a> SlotsEngine<'a> {
         let restored_snapshot = restored.stored_state();
         Ok(PreparedMarkAndPrune {
             base,
+            mark_x,
             mark_z,
             new_listed,
             new_used_through,
@@ -1269,6 +1395,7 @@ impl<'a> SlotsEngine<'a> {
             clear_dirty_amendments: false,
             compacted: Some(Box::new(restored)),
             compacted_snapshot: Some(Box::new(restored_snapshot)),
+            sends,
             persistence: PreparedPersistence::Commit,
         })
     }
@@ -1295,6 +1422,10 @@ impl<'a> SlotsEngine<'a> {
         }
         if let Some(z) = prepared.mark_z {
             self.state.final_block_z = Some(z);
+            if let Some(x) = prepared.mark_x {
+                self.state.final_x_ms = Some(x);
+            }
+            self.advance_in_force();
             self.advance_time(z);
             self.state.used_through = prepared.new_used_through;
         }

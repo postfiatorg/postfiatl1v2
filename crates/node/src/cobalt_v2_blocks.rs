@@ -445,6 +445,7 @@ impl<'a> CobaltV2BlockNode<'a> {
                         .map(listed_value)
                         .collect::<io::Result<BTreeMap<_, _>>>()?;
                     if snap.final_block_z.is_some_and(|z| z > state.last_z_ms)
+                        || snap.final_x_ms.is_some_and(|x| x > state.last_x_ms)
                         || !snap
                             .listed_amendments
                             .iter()
@@ -483,9 +484,9 @@ impl<'a> CobaltV2BlockNode<'a> {
             (store, BTreeMap::new(), ReproposalCache::default())
         };
         if state.last_height > 0 {
-            node.mark_block_final_and_prune(state.last_z_ms, listed)?;
+            node.mark_block_final_and_prune_at(state.last_x_ms, state.last_z_ms, listed)?;
         } else {
-            node.mark_block_final(state.last_z_ms, listed)?;
+            node.mark_block_final_at(state.last_x_ms, state.last_z_ms, listed)?;
         }
         Ok(Self {
             node,
@@ -584,7 +585,8 @@ impl<'a> CobaltV2BlockNode<'a> {
         self.store
             .commit_final_block(&block)
             .and_then(|()| {
-                self.node.mark_block_final_and_prune(
+                self.node.mark_block_final_and_prune_at(
+                    block.x_ms,
                     block.fields.z_ms,
                     prepared.values().iter().copied(),
                 )

@@ -3001,6 +3001,8 @@ fn cob14_and_cob20_check_bounds_3674755_bytes_and_live_vs_restart_window_consist
     let g = GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
+        find_delay_ms: 0,
+        rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {
                 (
@@ -3219,6 +3221,8 @@ fn cob14_and_cob20_check_bounds_3674755_bytes_and_live_vs_restart_window_consist
     let solo_genesis = GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
+        find_delay_ms: 0,
+        rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {
                 (
@@ -4691,6 +4695,8 @@ fn evaluate_window_checks_injected_failure_rolls_back_all_stage_writes() {
     let g = GenesisConfig {
         start_digest: Digest([7; 48]),
         first_time: STEP,
+        find_delay_ms: 0,
+        rule_switch_delay_ms: 0,
         initial_validators: (0..6)
             .map(|i| {
                 (
@@ -5240,4 +5246,83 @@ fn cobalt_state_block_c_handover_enforces_single_owner_pq_quota() {
             .unwrap(),
         PqBlockQuota::new(8, 2040).unwrap()
     );
+}
+
+#[test]
+fn followup_957_1_apply_post_c_block_skips_trust_view_decode_when_empty() {
+    let c = chain();
+    let (content, _) = real_start_content(&c);
+    let raw = content.encode().unwrap();
+    let digest = content.digest();
+    let (running, signers_5) = six_running_committee();
+    let x_c = NOON + 7_500;
+    let mut state = CobaltState::default();
+    upload_and_approve_content(
+        &mut state,
+        &c,
+        &raw,
+        digest,
+        [0xaa; 32],
+        &running,
+        &signers_5,
+        250,
+        0,
+        CommitteeTarget::Next,
+    );
+    let HandoverStartOutcome::StartedCobalt(installed) = state.advance_handover(300, x_c).unwrap()
+    else {
+        panic!("expected StartedCobalt");
+    };
+    let block_c_id = Digest([0x77; 48]);
+    state.set_block_c_predecessor(block_c_id).unwrap();
+    let start_block = CobaltState::to_start_block(&installed, block_c_id).unwrap();
+
+    // Corrupt the first validator's stored trust view bytes directly in test state.
+    state
+        .active_mut()
+        .unwrap()
+        .validators
+        .values_mut()
+        .next()
+        .unwrap()
+        .view = vec![0xff];
+    let mut corrupted = state;
+
+    // 1. Empty post-C block (`listed = []`, `waiting = []`) MUST succeed without decoding `v.view`!
+    let empty_block = CobaltBlock {
+        height: 1,
+        x_ms: start_block.x_ms + STEP,
+        fields: CobaltBlockFields {
+            z_ms: start_block.z_ms,
+            listed: Vec::new(),
+        },
+    };
+    corrupted
+        .apply_post_c_block(&empty_block, &AppliedBlockEffects::default(), &[])
+        .expect("empty post-C block must skip decoding first validator trust view");
+
+    // 2. Non-empty post-C block (`listed` non-empty) STILL decodes `v.view` to verify chain and fails!
+    let listed_block = CobaltBlock {
+        height: 2,
+        x_ms: start_block.x_ms + 2 * STEP,
+        fields: CobaltBlockFields {
+            z_ms: start_block.first_check_t_ms(),
+            listed: vec![ListedAmendment {
+                time_ms: start_block.first_check_t_ms(),
+                amendment: Amendment {
+                    chain: content.chain.clone(),
+                    slot: 1,
+                    previous: start_block.id,
+                    body: AmendmentBody::RuleSwitch {
+                        name: "flag".into(),
+                        enabled: true,
+                    },
+                },
+            }],
+        },
+    };
+    assert!(matches!(
+        corrupted.apply_post_c_block(&listed_block, &AppliedBlockEffects::default(), &[]),
+        Err(StartLedgerError::InvalidStartContent(_))
+    ));
 }

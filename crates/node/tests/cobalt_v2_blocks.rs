@@ -1650,3 +1650,241 @@ fn start_refusals_chained_tip_pending_cleanup_and_snapshot_preservation() {
     fs::write(&block1_path, &block1_orig).unwrap();
     assert_eq!(open(dir, 0, &c).unwrap().state().last_height, 2);
 }
+
+#[test]
+fn review_964_r3_point1_two_pq_changes_in_one_or_two_blocks_vote_next_ten_across_restart() {
+    use postfiat_consensus_cobalt::v2::{
+        binary::BinaryMessage,
+        slots::{PQ_MAX_PROOFS_SETTING, PQ_MAX_VERIFY_UNITS_SETTING},
+    };
+    use postfiat_types::pq_proof_quota::PqBlockQuota;
+
+    let base = setup(false);
+    let catalog =
+        RuleCatalog::built_in_from_pq_quota(PqBlockQuota::new(4, 4_080).unwrap()).unwrap();
+    let cfg_blocks = BlockNodeConfig {
+        start: base.start,
+        initial_rules: catalog.switches.clone(),
+        initial_settings: catalog.initial_settings(),
+        capabilities: ProgramCapabilities::built_in(),
+    };
+    let make_node_cfg = |i: usize| {
+        let view = cfg_blocks
+            .start
+            .content
+            .validators
+            .iter()
+            .find(|v| v.validator_id() == id(i))
+            .unwrap()
+            .first_view
+            .view();
+        let mut cfg = NodeConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            view.clone(),
+            cfg_blocks.start.genesis(catalog.clone()),
+        );
+        cfg.known_keys = (0..6).map(public).collect();
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_one = tmp.path().join("one_block");
+    let dir_two = tmp.path().join("two_blocks");
+    let mut node_one = Node::create_new(
+        &dir_one,
+        make_node_cfg(0),
+        cfg_blocks.clone(),
+        signer(0),
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+    let mut node_two = Node::create_new(
+        &dir_two,
+        make_node_cfg(0),
+        cfg_blocks.clone(),
+        signer(0),
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+
+    let t1 = cfg_blocks.start.first_check_t_ms();
+    let t2 = t1 + STEP;
+    let p1 = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: cfg_blocks.start.id,
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 8,
+        },
+    };
+    let p2 = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: p1.digest().unwrap(),
+        body: AmendmentBody::Setting {
+            name: PQ_MAX_PROOFS_SETTING.into(),
+            value: 16,
+        },
+    };
+    let feed_ratification = |node: &mut Node, a: &Amendment, t: u64| {
+        let v = Value {
+            amendment_digest: a.digest().unwrap(),
+            time: t,
+        };
+        // Ratified by validators 1..=5 without validator 0 supporting it.
+        let mut frames = vec![signed(1, a.slot, MessageBody::Init(a.clone()))];
+        for body in [
+            MessageBody::ValueFinish { round: 1, value: v },
+            BinaryMessage::Finish { bit: true }.into_body(1),
+            BinaryMessage::Finish { bit: false }.into_body(0),
+            MessageBody::Accept {
+                amendment_digest: v.amendment_digest,
+                time: v.time,
+            },
+        ] {
+            for i in 1..=5 {
+                frames.push(signed(i, a.slot, body.clone()));
+            }
+        }
+        inject(node, &frames);
+    };
+    let feed_checks = |node: &mut Node, t: u64| {
+        node.runtime_mut().unwrap().tick(t).unwrap();
+        let frames: Vec<Vec<u8>> = (1..6)
+            .map(|i| {
+                signed(
+                    i,
+                    0,
+                    MessageBody::Check {
+                        time: t,
+                        pairs: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        inject(node, &frames);
+    };
+
+    for n in [&mut node_one, &mut node_two] {
+        feed_ratification(n, &p1, t1);
+        feed_ratification(n, &p2, t2);
+        feed_checks(n, t1);
+        feed_checks(n, t2);
+    }
+
+    // Node 1 commits both changes in ONE block; Node 2 commits them in TWO blocks.
+    let b_one = CobaltBlock {
+        height: 1,
+        x_ms: t2 + W,
+        fields: CobaltBlockFields {
+            z_ms: t2,
+            listed: vec![
+                ListedAmendment {
+                    time_ms: t1,
+                    amendment: p1.clone(),
+                },
+                ListedAmendment {
+                    time_ms: t2,
+                    amendment: p2.clone(),
+                },
+            ],
+        },
+    };
+    assert_eq!(node_one.may_vote(&b_one), VoteOutcome::Vote);
+    node_one.commit_block(b_one).unwrap();
+
+    let b_two_1 = CobaltBlock {
+        height: 1,
+        x_ms: t1 + W,
+        fields: CobaltBlockFields {
+            z_ms: t1,
+            listed: vec![ListedAmendment {
+                time_ms: t1,
+                amendment: p1,
+            }],
+        },
+    };
+    assert_eq!(node_two.may_vote(&b_two_1), VoteOutcome::Vote);
+    node_two.commit_block(b_two_1).unwrap();
+
+    let b_two_2 = CobaltBlock {
+        height: 2,
+        x_ms: t2 + W,
+        fields: CobaltBlockFields {
+            z_ms: t2,
+            listed: vec![ListedAmendment {
+                time_ms: t2,
+                amendment: p2,
+            }],
+        },
+    };
+    assert_eq!(node_two.may_vote(&b_two_2), VoteOutcome::Vote);
+    node_two.commit_block(b_two_2).unwrap();
+
+    assert_eq!(node_one.state().settings[PQ_MAX_PROOFS_SETTING], 16);
+    assert_eq!(
+        node_one.state().settings[PQ_MAX_VERIFY_UNITS_SETTING],
+        4_080
+    );
+    assert_eq!(node_one.state().settings, node_two.state().settings);
+
+    // Vote on the next 10 blocks, reopening both nodes from disk after block 5.
+    for step in 1..=10u64 {
+        let z = t2 + step * STEP;
+        let x = z + W;
+        feed_checks(&mut node_one, z);
+        feed_checks(&mut node_two, z);
+        let next_one = CobaltBlock {
+            height: 1 + step,
+            x_ms: x,
+            fields: CobaltBlockFields {
+                z_ms: z,
+                listed: vec![],
+            },
+        };
+        let next_two = CobaltBlock {
+            height: 2 + step,
+            x_ms: x,
+            fields: CobaltBlockFields {
+                z_ms: z,
+                listed: vec![],
+            },
+        };
+        assert_eq!(
+            node_one.may_vote(&next_one),
+            VoteOutcome::Vote,
+            "one-block node must vote on block {step}/10"
+        );
+        assert_eq!(
+            node_two.may_vote(&next_two),
+            VoteOutcome::Vote,
+            "two-block node must vote on block {step}/10"
+        );
+        node_one.commit_block(next_one).unwrap();
+        node_two.commit_block(next_two).unwrap();
+
+        if step == 5 {
+            drop(node_one);
+            drop(node_two);
+            node_one = Node::open_existing(
+                &dir_one,
+                make_node_cfg(0),
+                cfg_blocks.clone(),
+                signer(0),
+                &check_cobalt_coin_key,
+            )
+            .unwrap();
+            node_two = Node::open_existing(
+                &dir_two,
+                make_node_cfg(0),
+                cfg_blocks.clone(),
+                signer(0),
+                &check_cobalt_coin_key,
+            )
+            .unwrap();
+            assert_eq!(node_one.state().settings, node_two.state().settings);
+            assert_eq!(node_one.state().settings[PQ_MAX_PROOFS_SETTING], 16);
+        }
+    }
+}
