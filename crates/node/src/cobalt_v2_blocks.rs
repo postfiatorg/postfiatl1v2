@@ -483,9 +483,10 @@ impl<'a> CobaltV2BlockNode<'a> {
             let store = CobaltV2BlockStore::open(dir, anchor)?;
             (store, BTreeMap::new(), ReproposalCache::default())
         };
-        node.mark_block_final_at(state.last_x_ms, state.last_z_ms, listed)?;
         if state.last_height > 0 {
-            node.prune_finalized()?;
+            node.mark_block_final_and_prune_at(state.last_x_ms, state.last_z_ms, listed)?;
+        } else {
+            node.mark_block_final_at(state.last_x_ms, state.last_z_ms, listed)?;
         }
         Ok(Self {
             node,
@@ -519,6 +520,10 @@ impl<'a> CobaltV2BlockNode<'a> {
 
     pub fn runtime(&self) -> &CobaltV2Node<'a> {
         &self.node
+    }
+
+    pub fn store_written_bytes(&self) -> u64 {
+        self.node.store_written_bytes()
     }
 
     pub fn runtime_mut(&mut self) -> io::Result<&mut CobaltV2Node<'a>> {
@@ -580,13 +585,12 @@ impl<'a> CobaltV2BlockNode<'a> {
         self.store
             .commit_final_block(&block)
             .and_then(|()| {
-                self.node.mark_block_final_at(
+                self.node.mark_block_final_and_prune_at(
                     block.x_ms,
                     block.fields.z_ms,
                     prepared.values().iter().copied(),
                 )
             })
-            .and_then(|()| self.node.prune_finalized())
             .and_then(|()| self.store.clear_pending())
             .map_err(|e| {
                 io::Error::new(
