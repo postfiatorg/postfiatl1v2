@@ -1663,3 +1663,226 @@ fn failed_pruned_relay_commits_neither_the_vote_nor_its_sender() {
     assert_eq!(codes(&healthy.receive(&vote).unwrap()), [5]);
     assert_eq!(healthy.slot_proof(1).unwrap().frames.len(), 3);
 }
+
+#[test]
+fn noop_mark_block_final_and_prune_do_zero_rebuilds_and_zero_verifies() {
+    use crate::v2::sync::PruneOutcome;
+    let mut n = node(0, uniform(0));
+    let mut prev = START;
+    let mut listed = Vec::new();
+    for k in 1..=10u64 {
+        let a = fee(k, prev, k);
+        let d = a.digest().unwrap();
+        let v = val(&a, k * STEP);
+        n.propose(a).unwrap();
+        proof(&mut n, k, v);
+        listed.push((k, v));
+        prev = d;
+    }
+    let z = 10 * STEP;
+    assert!(n.mark_block_final_changed(z, listed.clone()).unwrap());
+    assert_eq!(
+        n.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+
+    let before_state = n.stored_state();
+    let before_rebuilds = n.rebuild_count();
+    let before_verifies = n.sig_verify_count();
+    for _ in 0..5 {
+        assert!(!n.mark_block_final_changed(z, []).unwrap());
+        assert!(!n.mark_block_final_changed(z, listed.clone()).unwrap());
+        assert_eq!(
+            n.prune_finalized_outcome().unwrap(),
+            PruneOutcome::Unchanged
+        );
+    }
+    assert_eq!(n.rebuild_count(), before_rebuilds);
+    assert_eq!(n.sig_verify_count(), before_verifies);
+    assert_eq!(n.stored_state(), before_state);
+}
+
+#[test]
+fn real_prune_skips_redundant_sig_verifies_and_matches_cold_recovery() {
+    use crate::v2::sync::PruneOutcome;
+    let mut n = node(0, uniform(0));
+    let mut prev = START;
+    let mut listed = Vec::new();
+    for k in 1..=10u64 {
+        let a = fee(k, prev, k);
+        let d = a.digest().unwrap();
+        let v = val(&a, k * STEP);
+        n.propose(a).unwrap();
+        proof(&mut n, k, v);
+        listed.push((k, v));
+        prev = d;
+    }
+    let z = 10 * STEP;
+    assert!(n.mark_block_final_changed(z, listed).unwrap());
+    let verifies_before_slot_prune = n.sig_verify_count();
+    assert_eq!(
+        n.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    assert_eq!(
+        n.sig_verify_count(),
+        verifies_before_slot_prune,
+        "in-memory prune rebuild must not re-verify already-authenticated ML-DSA-87 frames"
+    );
+
+    // Emit a CHECK at z + STEP, advance z, and prune the expired CHECK.
+    let next_z = z + STEP;
+    assert!(!n.tick(next_z).unwrap().is_empty());
+    assert!(n.mark_block_final_changed(next_z, []).unwrap());
+    let verifies_before_check_prune = n.sig_verify_count();
+    let rebuilds_before_check_prune = n.rebuild_count();
+    assert_eq!(
+        n.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    assert_eq!(n.rebuild_count(), rebuilds_before_check_prune + 1);
+    assert_eq!(
+        n.sig_verify_count(),
+        verifies_before_check_prune,
+        "CHECK prune rebuild must not re-verify retained proof frames"
+    );
+
+    // Cold recovery from the pruned StoredState MUST still perform full ML-DSA-87
+    // verification and produce the exact same full memory snapshot.
+    let stored = n.stored_state();
+    let (reloaded, sends) = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &[],
+        &stored,
+        &|_| true,
+        next_z,
+    )
+    .unwrap();
+    assert!(sends.is_empty());
+    assert!(
+        reloaded.sig_verify_count() >= stored.stored_frames.len(),
+        "cold recovery must still verify every stored frame signature"
+    );
+    assert_eq!(reloaded.full_memory_snapshot(), n.full_memory_snapshot());
+
+    // Tampering a single signature byte in a pruned slot proof must still be
+    // rejected on cold recovery.
+    let mut bad_frame_state = stored.clone();
+    let last_byte = bad_frame_state.stored_frames[0].last_mut().unwrap();
+    *last_byte ^= 0x01;
+    assert!(matches!(
+        SlotsEngine::from_stored_state(genesis(), &six().keys[0], &[], &bad_frame_state, &|_| true),
+        Err(Error::Signature(_))
+    ));
+
+    // A SignedTrustView with a corrupted signature must be rejected directly
+    // through `from_stored_state` (`restore_sync` VerifyAll).
+    let mut forged_view_state = stored.clone();
+    let owner_id = six().ids[0];
+    let mut raw_view = forged_view_state.signed_views[&owner_id].encode();
+    *raw_view.last_mut().unwrap() ^= 0x01;
+    let forged_view =
+        crate::v2::wire::SignedTrustView::decode_approved_unchecked(&raw_view).unwrap();
+    forged_view_state.signed_views.insert(owner_id, forged_view);
+    assert!(matches!(
+        SlotsEngine::from_stored_state(genesis(), &six().keys[0], &[], &forged_view_state, &|_| {
+            true
+        }),
+        Err(Error::Signature(_))
+    ));
+
+    // A mismatched public key in known_keys must still be rejected on cold load.
+    let mut bad_key_state = stored;
+    bad_key_state
+        .known_keys
+        .insert(six().ids[1], Box::new(six().public[2]));
+    assert_eq!(
+        SlotsEngine::from_stored_state(genesis(), &six().keys[0], &[], &bad_key_state, &|_| true)
+            .err(),
+        Some(Error::InvalidKey)
+    );
+}
+
+#[test]
+fn prune_finalized_advancing_only_checks_through_skips_rebuild_and_matches_cold_recovery() {
+    use crate::v2::sync::PruneOutcome;
+    let mut n = node(0, uniform(0));
+    let a = fee(1, START, 1);
+    let v = val(&a, STEP);
+    n.propose(a).unwrap();
+    proof(&mut n, 1, v);
+    n.mark_block_final(STEP, [(1, v)]).unwrap();
+    n.prune_finalized().unwrap();
+
+    // Advance z to 2*STEP with NO CHECK frames present in self.checks at <= 2*STEP.
+    assert!(n.mark_block_final_changed(2 * STEP, []).unwrap());
+    let rebuilds_before = n.rebuild_count();
+    let verifies_before = n.sig_verify_count();
+    assert_eq!(
+        n.prune_finalized_outcome().unwrap(),
+        PruneOutcome::MetadataOnly
+    );
+    assert_eq!(n.rebuild_count(), rebuilds_before);
+    assert_eq!(n.sig_verify_count(), verifies_before);
+    assert_eq!(n.stored_state().pruned_checks_through, Some(2 * STEP));
+
+    // Subsequent call at the same z is a zero-work no-op.
+    assert_eq!(
+        n.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Unchanged
+    );
+    assert_eq!(n.rebuild_count(), rebuilds_before);
+
+    // Cold recovery matches byte-for-byte.
+    let stored = n.stored_state();
+    let (reloaded, sends) = SlotsEngine::from_stored_state_at(
+        genesis(),
+        &six().keys[0],
+        &[],
+        &stored,
+        &|_| true,
+        2 * STEP,
+    )
+    .unwrap();
+    assert!(sends.is_empty());
+    assert_eq!(reloaded.full_memory_snapshot(), n.full_memory_snapshot());
+}
+
+#[test]
+fn prune_finalized_compacts_unreferenced_fetched_amendment_after_recovery_and_then_is_noop() {
+    use crate::v2::sync::PruneOutcome;
+    let a = fee(1, START, 1);
+    let b = fee(2, a.digest().unwrap(), 2);
+    let v1 = val(&a, STEP);
+    let mut n = node(0, uniform(0));
+    n.propose(a).unwrap();
+    proof(&mut n, 1, v1);
+    n.mark_block_final(STEP, [(1, v1)]).unwrap();
+    n.prune_finalized().unwrap();
+
+    // Inject a fetched Amendment frame for slot 2 that is not referenced by any
+    // frame or pending entry, simulating a recovered snapshot needing compaction.
+    let mut stored = n.stored_state();
+    let orphan = frame(1, 0, Amendment(b));
+    stored.stored_frames.push(orphan.clone());
+    let (mut restored, _) =
+        SlotsEngine::from_stored_state_at(genesis(), &six().keys[0], &[], &stored, &|_| true, STEP)
+            .unwrap();
+    assert!(restored.stored_messages().contains(&orphan));
+
+    // First prune detects dirty fetched amendments and compacts the orphan out.
+    assert_eq!(
+        restored.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Compacted
+    );
+    assert!(!restored.stored_messages().contains(&orphan));
+
+    // Subsequent prune is an O(1) no-op with zero rebuilds.
+    let rebuilds = restored.rebuild_count();
+    assert_eq!(
+        restored.prune_finalized_outcome().unwrap(),
+        PruneOutcome::Unchanged
+    );
+    assert_eq!(restored.rebuild_count(), rebuilds);
+}

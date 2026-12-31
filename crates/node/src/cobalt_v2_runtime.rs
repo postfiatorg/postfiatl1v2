@@ -870,22 +870,33 @@ impl<'a> CobaltV2Node<'a> {
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> io::Result<()> {
-        self.change(|e| {
-            e.mark_block_final(z, listed)?;
-            Ok(Vec::new())
-        })?;
+        self.running()?;
+        let changed = self
+            .engine
+            .mark_block_final_changed(z, listed)
+            .map_err(invalid)?;
+        if !changed {
+            return Ok(());
+        }
+        let start = self.engine.stored_messages().len();
+        self.commit(Vec::new(), start)?;
         self.refresh_members();
         Ok(())
     }
     pub fn prune_finalized(&mut self) -> io::Result<()> {
+        use postfiat_consensus_cobalt::v2::sync::PruneOutcome;
         self.running()?;
-        let before = self.engine.stored_state();
-        self.engine.prune_finalized().map_err(invalid)?;
-        self.refresh_members();
-        if self.engine.stored_state() == before {
-            return Ok(());
+        match self.engine.prune_finalized_outcome().map_err(invalid)? {
+            PruneOutcome::Unchanged => Ok(()),
+            PruneOutcome::MetadataOnly => {
+                let start = self.engine.stored_messages().len();
+                self.commit(Vec::new(), start)
+            }
+            PruneOutcome::Compacted => {
+                self.refresh_members();
+                self.replace_log(Vec::new())
+            }
         }
-        self.replace_log(Vec::new())
     }
 
     fn replace_log(&mut self, sends: Vec<Outbound>) -> io::Result<()> {
@@ -4985,5 +4996,67 @@ mod tests {
         assert_eq!(c2.drop_threshold, 520);
         assert_eq!(c2.decay_per_sec, 130);
         assert_eq!(c2.oversized, 521);
+    }
+
+    #[test]
+    fn noop_mark_block_final_and_prune_skip_disk_commit() {
+        let owner = signer(91);
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = config(&owner);
+            cfg.genesis.catalog.switches.insert("flag".into(), false);
+            cfg
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let a = Amendment {
+            chain: node.engine.view_for_slot(1).chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::RuleSwitch {
+                name: "flag".into(),
+                enabled: true,
+            },
+        };
+        let v = Value {
+            amendment_digest: a.digest().unwrap(),
+            time: 2 * STEP,
+        };
+        node.propose(a.clone()).unwrap();
+        node.operator_yes(a).unwrap();
+        node.tick(2 * STEP).unwrap();
+        node.deliver_binary_coin(1, 0, 0, true).unwrap();
+        assert_eq!(node.engine().ratified().get(&1), Some(&v));
+
+        let commits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = commits.clone();
+        node.after_commit_before_send = Some(Box::new(move |_, _| counter.set(counter.get() + 1)));
+
+        // First finalization & prune each change durable state -> 1 commit each.
+        node.mark_block_final(2 * STEP, [(1, v)]).unwrap();
+        assert_eq!(commits.get(), 1);
+        node.prune_finalized().unwrap();
+        assert_eq!(commits.get(), 2);
+
+        // Repeated no-op L1 blocks must perform ZERO disk commits.
+        for _ in 0..10 {
+            node.mark_block_final(2 * STEP, []).unwrap();
+            node.mark_block_final(2 * STEP, [(1, v)]).unwrap();
+            node.prune_finalized().unwrap();
+        }
+        assert_eq!(commits.get(), 2);
+
+        // Advancing z with no CHECKs still persists pruned_checks_through cleanly.
+        node.mark_block_final(3 * STEP, []).unwrap();
+        assert_eq!(commits.get(), 3);
+        node.prune_finalized().unwrap();
+        assert_eq!(commits.get(), 4);
+        node.mark_block_final(3 * STEP, []).unwrap();
+        node.prune_finalized().unwrap();
+        assert_eq!(commits.get(), 4);
+
+        let expected = node.engine().stored_state();
+        drop(node);
+        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(reopened.engine().stored_state(), expected);
     }
 }

@@ -1,7 +1,7 @@
 //! COB-4, COB-5 and COB-19. Directory traffic never enters agreement logs.
 //! Proofs are ordinary signed votes, checked using the receiver's own views.
 
-use super::{SlotsEngine, StoredState, Validators, CHECK_INTERVAL_MS};
+use super::{SlotsEngine, StoredState, TrustStored, Validators, CHECK_INTERVAL_MS};
 use crate::v2::broadcast::Outbound;
 use crate::v2::wire::{
     check_cobalt_coin_key, CheckCoinKey, CheckedFrame, Digest, DontHaveRequest, Error, Message,
@@ -10,6 +10,19 @@ use crate::v2::wire::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use MessageBody::*;
+
+/// Result of [`SlotsEngine::prune_finalized_outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PruneOutcome {
+    /// Nothing in `StoredState` or live engine state changed.
+    Unchanged,
+    /// Only `pruned_checks_through` advanced; `stored_frames` and active views
+    /// are unchanged, so callers can persist without re-indexing the log.
+    MetadataOnly,
+    /// At least one slot was pruned or at least one frame was compacted out
+    /// and the engine was rebuilt from the compacted snapshot.
+    Compacted,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotProof {
@@ -260,10 +273,14 @@ impl SlotsEngine<'_> {
         &self.keys
     }
 
-    pub(super) fn restore_sync(&mut self, stored: &StoredState) -> Result<(), Error> {
+    pub(super) fn restore_sync(
+        &mut self,
+        stored: &StoredState,
+        trust: TrustStored,
+    ) -> Result<(), Error> {
         let keys = Arc::make_mut(&mut self.keys);
         for (&id, pk) in &stored.known_keys {
-            if ValidatorId::from_public_key(pk.as_ref())? != id {
+            if trust == TrustStored::VerifyAll && ValidatorId::from_public_key(pk.as_ref())? != id {
                 return Err(Error::InvalidKey);
             }
             keys.insert(id, pk.clone());
@@ -273,7 +290,9 @@ impl SlotsEngine<'_> {
                 return Err(Error::InvalidView);
             }
             let key = keys.get(&id).ok_or(Error::WrongSigner)?;
-            SignedTrustView::decode(&signed.encode(), key.as_ref())?;
+            if trust == TrustStored::VerifyAll {
+                SignedTrustView::decode(&signed.encode(), key.as_ref())?;
+            }
         }
         self.state.signed_views = Arc::new(stored.signed_views.clone());
         if stored.pruned_checks_through > stored.final_block_z
@@ -704,34 +723,86 @@ impl SlotsEngine<'_> {
     /// prune that would disappear on restart. Persist the resulting snapshot
     /// atomically before dispatching any further messages.
     pub fn prune_finalized(&mut self) -> Result<(), Error> {
+        self.prune_finalized_outcome().map(drop)
+    }
+
+    pub fn prune_finalized_outcome(&mut self) -> Result<PruneOutcome, Error> {
         let Some(z) = self.state.final_block_z else {
-            return Ok(());
+            return Ok(PruneOutcome::Unchanged);
         };
-        let mut snapshot = self.stored_state();
-        if self.final_matches(z) {
-            snapshot.pruned_checks_through = Some(z);
-        }
-        for (&k, &v) in &snapshot.listed_amendments {
-            if self.active(k) || snapshot.pruned_slots.contains_key(&k) {
-                continue;
+        let next_pruned_checks_through = if self.final_matches(z) {
+            Some(z)
+        } else {
+            self.state.pruned_checks_through
+        };
+        let checks_through_advances =
+            next_pruned_checks_through != self.state.pruned_checks_through;
+        // Every stored CHECK frame is indexed in `self.checks` (live `tick_batch`
+        // / `authenticated` and `recover` reject or index all CHECKs, and slot 0
+        // cannot enter `archived_through`).
+        let has_prunable_checks = next_pruned_checks_through.is_some_and(|t| {
+            self.checks
+                .first_key_value()
+                .is_some_and(|(&check_t, _)| check_t <= t)
+        });
+        // `restore_sync` and this function guarantee `pruned_slots` keys are a
+        // subset of `listed_amendments` keys, so equal cardinality means none
+        // remain unpruned.
+        debug_assert!(self
+            .state
+            .pruned_slots
+            .keys()
+            .all(|k| self.state.listed_amendments.contains_key(k)));
+        let mut newly_pruned = Vec::new();
+        if self.state.pruned_slots.len() < self.state.listed_amendments.len() {
+            for (&k, &v) in &self.state.listed_amendments {
+                if self.active(k) || self.state.pruned_slots.contains_key(&k) {
+                    continue;
+                }
+                let Some(text) = self.amendment(v.amendment_digest).filter(|a| a.slot == k) else {
+                    // Keep the original envelopes until we can persist the winner.
+                    continue;
+                };
+                let (_, round) = self.decision(k).ok_or(Error::InconsistentLog)?;
+                newly_pruned.push((k, v, round, text.clone()));
             }
-            let Some(text) = self.amendment(v.amendment_digest).filter(|a| a.slot == k) else {
-                // Keep the original envelopes until we can persist the winner.
-                continue;
-            };
-            let (_, round) = self.decision(k).ok_or(Error::InconsistentLog)?;
-            snapshot.pruned_slots.insert(k, (v, round));
+        }
+        if self.state.pruned_slots.is_empty()
+            && newly_pruned.is_empty()
+            && next_pruned_checks_through.is_none()
+        {
+            return Ok(PruneOutcome::Unchanged);
+        }
+        // Live `receive_parsed`, `discard_coin`, and `recover` forbid non-proof
+        // frames in already-pruned slots, and `mention` skips pruned slots.
+        // Thus if no CHECKs or slots can be pruned and no fetched `Amendment`
+        // frames need checking, compaction cannot drop any frame.
+        if !checks_through_advances
+            && !has_prunable_checks
+            && newly_pruned.is_empty()
+            && !self.prune_amendments_dirty
+        {
+            return Ok(PruneOutcome::Unchanged);
+        }
+        if !has_prunable_checks && newly_pruned.is_empty() && !self.prune_amendments_dirty {
+            // Only `pruned_checks_through` advances; zero frames, slots, coins,
+            // or texts change, so live state already matches a fresh recovery.
+            self.state.pruned_checks_through = next_pruned_checks_through;
+            return Ok(PruneOutcome::MetadataOnly);
+        }
+        let mut snapshot = self.stored_state();
+        snapshot.pruned_checks_through = next_pruned_checks_through;
+        for (k, v, round, text) in &newly_pruned {
+            snapshot.pruned_slots.insert(*k, (*v, *round));
             snapshot
                 .retained_texts
                 .insert(v.amendment_digest, text.clone());
-            snapshot.stored_coins.remove(&k);
-            snapshot.slots_with_valid_value.remove(&k);
-        }
-        if snapshot.pruned_slots.is_empty() && snapshot.pruned_checks_through.is_none() {
-            return Ok(());
+            snapshot.stored_coins.remove(k);
+            snapshot.slots_with_valid_value.remove(k);
         }
         let mut referenced = snapshot.pending.clone();
         let mut fetched = Vec::new();
+        let mut dropped_any_frame = false;
         for frame in std::mem::take(&mut snapshot.stored_frames) {
             let msg = self.stored_message(&frame)?;
             match &msg.body {
@@ -741,12 +812,14 @@ impl SlotsEngine<'_> {
                     if msg.sender == self.owner() {
                         snapshot.last_pruned_check = snapshot.last_pruned_check.max(Some(*time));
                     }
+                    dropped_any_frame = true;
                     continue;
                 }
                 Amendment(a) => fetched.push((snapshot.stored_frames.len(), a.slot, a.digest()?)),
                 _ => {
                     if let Some(&(v, round)) = snapshot.pruned_slots.get(&msg.slot) {
                         if !self.proof_vote(&msg, v, round) {
+                            dropped_any_frame = true;
                             continue;
                         }
                     } else {
@@ -763,7 +836,16 @@ impl SlotsEngine<'_> {
         for (index, k, d) in fetched {
             if snapshot.pruned_slots.contains_key(&k) || !referenced.contains(&(k, d)) {
                 snapshot.stored_frames[index].clear();
+                dropped_any_frame = true;
             }
+        }
+        if newly_pruned.is_empty() && !dropped_any_frame {
+            self.prune_amendments_dirty = false;
+            if checks_through_advances {
+                self.state.pruned_checks_through = next_pruned_checks_through;
+                return Ok(PruneOutcome::MetadataOnly);
+            }
+            return Ok(PruneOutcome::Unchanged);
         }
         snapshot.stored_frames.retain(|f| !f.is_empty());
         let (mut restored, sends) = self.rebuild_from_snapshot(&snapshot)?;
@@ -782,8 +864,9 @@ impl SlotsEngine<'_> {
             slots.retain(|k| !state.pruned_slots.contains_key(k));
             !slots.is_empty()
         });
+        restored.prune_amendments_dirty = false;
         restored.requested_keys = std::mem::take(&mut self.requested_keys);
         *self = restored;
-        Ok(())
+        Ok(PruneOutcome::Compacted)
     }
 }

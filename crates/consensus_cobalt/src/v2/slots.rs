@@ -673,12 +673,20 @@ impl StageOp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrustStored {
+    VerifyAll,
+    AlreadyVerified,
+}
+
 struct StageUndo {
     used_through: u64,
     last_check_t: Option<u64>,
     retry_after: Option<(Digest, u64, ValidatorId)>,
     projection: Arc<SlotState>,
     frames_len: usize,
+    fetched_amendments: usize,
+    prune_amendments_dirty: bool,
     ops: Vec<StageOp>,
 }
 
@@ -689,6 +697,8 @@ impl StageUndo {
         engine.state.retry_after = self.retry_after;
         engine.state.projection = self.projection;
         engine.frames.truncate(self.frames_len);
+        engine.fetched_amendments = self.fetched_amendments;
+        engine.prune_amendments_dirty = self.prune_amendments_dirty;
         for op in self.ops.into_iter().rev() {
             match op {
                 StageOp::CheckInsert {
@@ -824,7 +834,13 @@ pub struct SlotsEngine<'a> {
     log_revision: u64,
     checks: BTreeMap<u64, Checks>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
+    fetched_amendments: usize,
+    prune_amendments_dirty: bool,
     stage_undo: Option<StageUndo>,
+    #[cfg(test)]
+    rebuild_count: usize,
+    #[cfg(test)]
+    sig_verify_count: std::cell::Cell<usize>,
     #[cfg(test)]
     panic_after_stage_ops: Option<usize>,
     #[cfg(test)]
@@ -1157,7 +1173,13 @@ impl<'a> SlotsEngine<'a> {
             log_revision: 0,
             checks: BTreeMap::new(),
             proof_senders: BTreeMap::new(),
+            fetched_amendments: 0,
+            prune_amendments_dirty: false,
             stage_undo: None,
+            #[cfg(test)]
+            rebuild_count: 0,
+            #[cfg(test)]
+            sig_verify_count: std::cell::Cell::new(0),
             #[cfg(test)]
             panic_after_stage_ops: None,
             #[cfg(test)]
@@ -1221,6 +1243,16 @@ impl<'a> SlotsEngine<'a> {
     }
 
     #[cfg(test)]
+    pub(super) fn rebuild_count(&self) -> usize {
+        self.rebuild_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn sig_verify_count(&self) -> usize {
+        self.sig_verify_count.get()
+    }
+
+    #[cfg(test)]
     pub(super) fn has_binary_question(&self, slot: u64, round: u32) -> bool {
         self.state
             .slots
@@ -1267,7 +1299,11 @@ impl<'a> SlotsEngine<'a> {
             log_revision: _,
             checks: _,
             proof_senders: _,
+            fetched_amendments: _,
+            prune_amendments_dirty: _,
             stage_undo: _,
+            rebuild_count: _,
+            sig_verify_count: _,
             panic_after_stage_ops: _,
             fail_after_stage_ops: _,
             fail_in_window_checks: _,
@@ -1415,6 +1451,8 @@ impl<'a> SlotsEngine<'a> {
             retry_after: self.state.retry_after,
             projection: self.state.projection.clone(),
             frames_len: before_frames_len,
+            fetched_amendments: self.fetched_amendments,
+            prune_amendments_dirty: self.prune_amendments_dirty,
             ops: Vec::new(),
         });
         let mut guard = StageGuard {
@@ -2111,6 +2149,9 @@ impl<'a> SlotsEngine<'a> {
             .copied()
             .filter(|&(slot, _)| slot == k)
             .collect();
+        if !removed.is_empty() && self.fetched_amendments > 0 {
+            self.prune_amendments_dirty = true;
+        }
         for pair in removed {
             self.state.pending.remove(&pair);
             self.push_undo(StageOp::PendingRemove(pair));
@@ -2417,6 +2458,14 @@ impl<'a> SlotsEngine<'a> {
         z: u64,
         listed: impl IntoIterator<Item = (u64, Value)>,
     ) -> Result<(), Error> {
+        self.mark_block_final_changed(z, listed).map(drop)
+    }
+
+    pub fn mark_block_final_changed(
+        &mut self,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<bool, Error> {
         if !z.is_multiple_of(CHECK_INTERVAL_MS)
             || self.state.final_block_z.is_some_and(|old| z < old)
         {
@@ -2443,11 +2492,20 @@ impl<'a> SlotsEngine<'a> {
                 return Err(Error::InconsistentLog);
             }
         }
+        // `additions` rejected any conflicting value for an existing key above,
+        // so `listed_amendments.len()` changes iff a new slot entry was added.
+        // Whenever `final_block_z` was already `Some(z)`, both `mark_block_final`
+        // and `recover` have already called `advance_time(z)`, so `now_ms >= z`.
+        let prev_z = self.state.final_block_z;
+        let prev_used = self.state.used_through;
+        let prev_listed_len = self.state.listed_amendments.len();
         self.state.listed_amendments.extend(additions);
         self.state.final_block_z = Some(z);
         self.advance_time(z);
         self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
-        Ok(())
+        Ok(self.state.final_block_z != prev_z
+            || self.state.used_through != prev_used
+            || self.state.listed_amendments.len() != prev_listed_len)
     }
 
     fn first_after(&self, z: Option<u64>) -> Option<u64> {
@@ -3702,6 +3760,10 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn verify(&self, parsed: ParsedFrame<'_>) -> Result<Message, Error> {
+        self.verify_frame(parsed, TrustStored::VerifyAll)
+    }
+
+    fn verify_frame(&self, parsed: ParsedFrame<'_>, trust: TrustStored) -> Result<Message, Error> {
         let msg = &parsed.message;
         if msg.chain != self.state.views[0].chain {
             return Err(Error::WrongChain);
@@ -3719,7 +3781,12 @@ impl<'a> SlotsEngine<'a> {
             return Err(Error::InvalidTime);
         }
         let key = self.keys.get(&msg.sender).ok_or(Error::WrongSigner)?;
-        parsed.verify(key.as_ref())?;
+        if trust == TrustStored::VerifyAll {
+            #[cfg(test)]
+            self.sig_verify_count
+                .set(self.sig_verify_count.get().saturating_add(1));
+            parsed.verify(key.as_ref())?;
+        }
         Ok(parsed.message)
     }
 
@@ -3873,6 +3940,8 @@ impl<'a> SlotsEngine<'a> {
                     return Err(Error::WrongAmendment);
                 }
                 self.remember(d, a.clone());
+                self.fetched_amendments += 1;
+                self.prune_amendments_dirty = true;
                 self.frames.push(frame.to_vec());
                 self.advance_prefix(&mut out)?;
             }
@@ -3988,15 +4057,25 @@ impl<'a> SlotsEngine<'a> {
         &self,
         snapshot: &StoredState,
     ) -> Result<(Self, Vec<Outbound>), Error> {
-        let (mut engine, mut sends) = Self::from_stored_state_at(
+        // Every frame, key, and signed view in `snapshot` originates from this
+        // live engine's already-authenticated in-memory log (or local signer).
+        let (mut engine, mut sends) = Self::from_stored_state_with_trust(
             self.genesis.as_ref().clone(),
             self.signer,
             &[],
             snapshot,
             self.check,
             self.now_ms,
+            TrustStored::AlreadyVerified,
         )?;
         sends.extend(engine.resume_coin_book(self.state.coin_book.clone())?);
+        #[cfg(test)]
+        {
+            engine.rebuild_count = self.rebuild_count + 1;
+            engine
+                .sig_verify_count
+                .set(self.sig_verify_count.get() + engine.sig_verify_count.get());
+        }
         Ok((engine, sends))
     }
 
@@ -4022,7 +4101,28 @@ impl<'a> SlotsEngine<'a> {
         check: CheckCoinKey<'a>,
         now_ms: u64,
     ) -> Result<(Self, Vec<Outbound>), Error> {
-        let (mut engine, mut out) = Self::recover(genesis, signer, known_keys, stored, check)?;
+        Self::from_stored_state_with_trust(
+            genesis,
+            signer,
+            known_keys,
+            stored,
+            check,
+            now_ms,
+            TrustStored::VerifyAll,
+        )
+    }
+
+    fn from_stored_state_with_trust(
+        genesis: GenesisConfig,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        stored: &StoredState,
+        check: CheckCoinKey<'a>,
+        now_ms: u64,
+        trust: TrustStored,
+    ) -> Result<(Self, Vec<Outbound>), Error> {
+        let (mut engine, mut out) =
+            Self::recover(genesis, signer, known_keys, stored, check, trust)?;
         loop {
             engine.now_ms = engine.now_ms.max(now_ms);
             // Recovery is unordered. Count distinct frames only after
@@ -4044,9 +4144,24 @@ impl<'a> SlotsEngine<'a> {
                 .collect();
             let bounded = engine.snapshot(frames);
             let config = engine.genesis.as_ref().clone();
+            #[cfg(test)]
+            let verified_so_far = engine.sig_verify_count.get();
             drop(engine);
-            let (restored, due) = Self::recover(config, signer, &[], &bounded, check)?;
+            // Every surviving frame, key, and signed view passed full
+            // verification on the initial recover pass above.
+            let (restored, due) = Self::recover(
+                config,
+                signer,
+                &[],
+                &bounded,
+                check,
+                TrustStored::AlreadyVerified,
+            )?;
             engine = restored;
+            #[cfg(test)]
+            engine
+                .sig_verify_count
+                .set(verified_so_far + engine.sig_verify_count.get());
             engine.log_revision = 1;
             out.retain(|s| s.recipient.is_none());
             out.extend(due);
@@ -4059,6 +4174,7 @@ impl<'a> SlotsEngine<'a> {
         known_keys: &[PublicKey],
         stored: &StoredState,
         check: CheckCoinKey<'a>,
+        trust: TrustStored,
     ) -> Result<(Self, Vec<Outbound>), Error> {
         let (first, rest) = stored.views.split_first().ok_or(Error::InvalidView)?;
         let signed = stored
@@ -4076,7 +4192,7 @@ impl<'a> SlotsEngine<'a> {
             check,
             signed.clone(),
         )?;
-        engine.restore_sync(stored)?;
+        engine.restore_sync(stored, trust)?;
         for v in rest {
             engine.check_view(v)?;
             engine.state.views.push(Arc::new(v.clone()));
@@ -4099,7 +4215,7 @@ impl<'a> SlotsEngine<'a> {
         let mut coins = Vec::new();
         for frame in &stored.stored_frames {
             let parsed = ParsedFrame::parse_run(frame, check)?;
-            let msg = engine.verify(parsed)?;
+            let msg = engine.verify_frame(parsed, trust)?;
             if let Some(&(winner, round)) = stored.pruned_slots.get(&msg.slot) {
                 if (msg.sender != engine.owner() && !engine.trusts_in_any_view(msg.sender))
                     || !sync::proves(&msg.body, winner, round)
@@ -4131,7 +4247,12 @@ impl<'a> SlotsEngine<'a> {
                 deferred_proofs.push((msg, frame));
                 continue;
             }
+            let is_fetched_amendment = matches!(msg.body, MessageBody::Amendment(_));
             if engine.load(msg, &mut store)? {
+                if is_fetched_amendment {
+                    engine.fetched_amendments += 1;
+                    engine.prune_amendments_dirty = true;
+                }
                 engine.frames.push(frame.clone());
             }
         }
