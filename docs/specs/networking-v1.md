@@ -6,7 +6,7 @@ A validator receives a request to vote. The payload hash matches. **Can it vote?
 
 | Question | Where to look | What passing establishes |
 | --- | --- | --- |
-| Where should the request go? | Topology and roster (§2) | A configured endpoint for each validator due to participate at this height |
+| Where should the request go? | Topology and roster (§2) | The route for each signing ID |
 | Did I receive the expected bytes? | Frame (§3) | The payload, length and chain domain agree with the supplied frame |
 | Who sent them? | Envelope or session (§4) | A signature or a protected connection binds the request to a registered key |
 | Can the node process it now? | Listener (§5) | The request fits the current byte, time and concurrency limits |
@@ -22,7 +22,7 @@ A validator receives a request to vote. The payload hash matches. **Can it vote?
 
 The **domain** is the chain ID, genesis hash and protocol version. The builder, framer and verifier require a chain ID that remains nonempty after trimming, a genesis hash of exactly 96 lowercase hexadecimal characters and a nonzero unsigned 32-bit version. The original chain ID, including any surrounding spaces, enters the hashes.
 
-A **topology** is a list of named endpoints in that domain. The builder requires at least one peer. It assigns the name `validator-i` to input position i starting at zero. P2P is the validator connection. RPC is the separate application interface.
+For bootstrap and before C, a **topology** is a list of named endpoints in that domain. The builder requires at least one peer. It assigns the name `validator-i` to input position i starting at zero. P2P is the validator connection. RPC is the separate application interface.
 
 | Builder | Host | P2P port | RPC port |
 | --- | --- | --- | --- |
@@ -33,17 +33,26 @@ All index conversions and arithmetic must fit an unsigned 16-bit integer. The de
 
 The builder rejects empty or untrimmed hosts, ASCII whitespace, slash and comma. A colon requires a valid IPv6 address. The P2P address takes the form `/ip4/address/tcp/port`, `/ip6/address/tcp/port` or `/dns4/host/tcp/port`. A repeated literal host/port pair fails even across services. Different host strings can still resolve to the same machine.
 
+**On chain from C (specification).** [COB-11 and COB-21](cobalt-v2.md#appendix-a-formats) carry one P2P multiaddress per validator, 1–256 ASCII bytes. Use exactly one of the three forms above. Use dotted decimal IPv4, [RFC 5952](https://www.rfc-editor.org/rfc/rfc5952) IPv6 without brackets or zone, or a lowercase DNS name. For `/dns4/` require at least two dot-separated labels, at most 253 bytes overall, no final dot and 1–63 letters, digits or interior hyphens per label. Reject numeric names, including dotted IP literals. The last label must contain a letter. Write IPv4 octets and TCP ports in shortest decimal, ports 1–65,535. Reject extra components, whitespace and duplicate address strings. RPC, the local bind address and the separate COB-5 trust connections stay outside this record.
+
 ### R2. Match the topology to the round
 
 After assigning endpoints, sort by textual node ID. At eleven peers the sequence begins 0, 1, 10, 2. Peer 10 keeps its original ports.
 
-Throughout this document, `H(tag, bytes)` is lowercase hex of SHA3-384 over the UTF-8 tag, one zero byte and the supplied bytes. The result has 96 characters. The membership ID in the `topology_id` field is H with tag `postfiat.network.membership.v2` over compact Serde JSON `[chain_id, genesis_hash, protocol_version, sorted_node_ids]`. Host, ports and multiaddress are routing data (Appendix [2]). Rebuild old endpoint-bound topology files together before switching the fleet. Thereafter peers can use different routes to the same IDs. Reload the configuration to use a new endpoint. No registry key change is needed.
+Throughout this document, `H(tag, bytes)` is lowercase hex of SHA3-384 over the UTF-8 tag, one zero byte and the supplied bytes. The result has 96 characters. The membership ID in the `topology_id` field is H with tag `postfiat.network.membership.v2` over compact Serde JSON `[chain_id, genesis_hash, protocol_version, sorted_node_ids]`. Host, ports and multiaddress are routing data (Appendix [2]). Rebuild old endpoint-bound topology files together before switching the fleet. Thereafter peers can use different routes to the same IDs. Before C reload the configuration to use a new endpoint. No registry key change is needed.
 
 The ID scopes the transcript. Authority comes from the height-specific registered key and the signed frame. In particular a new address does not authorize a replacement ML-DSA key. The ephemeral ML-KEM key belongs to the authenticated hello. See `endpoints_are_routes_not_membership` and `wc1_signed_pull_survives_endpoint_change_and_rejects_tampering`.
 
-The node's file reader bounds and deserializes the JSON. It does not repeat construction or recompute the ID. Lookup takes the first matching node ID. The listener checks its own membership and domain against local status. For a round, `active_transport_targets` obtains the roster effective at the block height, including membership changes due then. It requires local participation and an endpoint for every active ID. It excludes self and rejects an empty target list.
+**File-based operation.** The node's file reader bounds and deserializes the JSON. It does not repeat construction or recompute the ID. Lookup takes the first matching node ID. The listener checks its own membership and domain against local status. For a round, `active_transport_targets` obtains the roster effective at the block height, including membership changes due then. It requires local participation and an endpoint for every active ID. It excludes self and rejects an empty target list.
 
 With seven active validators, one sender has six targets. One broadcast by each yields 42 directed sends before retries. This cost explains the importance of connection reuse. There is no peer search when a configured address fails.
+
+**Ledger operation (specification).** After committing C and on restart, build targets from [tag 67](chain-state-v1.md#appendix-a-state-rows) and the committee for the height. Refresh on each committed change. Use these rules even on a node with a different bootstrap file.
+
+1. For C + 1 onward compute `topology_id` by the same formula with **all** signing committee IDs, including self, as sorted 64-digit lowercase hex Cobalt IDs. Keep the previous domain through C. At later handovers the outgoing set signs through H + 1, the incoming set from H + 2. Exclude candidate-only IDs, observers, endpoints and keys from the list. A change of address or block key alone leaves this hash unchanged.
+2. Maintain a connection to each other signing ID. Dial at its running address when needed. Never substitute a file entry or match by position. A missing or unreachable peer costs one destination. Report it, continue to the others and retry independently under R9. Keep it in the hash and quorum.
+3. Let joining members catch up and send Ready before handover. Use the candidate address and key for candidate traffic under the running domain. Keep proposed members’ catch-up access under COB-21. Neither a pending address nor a catch-up session authorizes a block vote. From C + 1 use the R7 v2 handshake with the corresponding ML-DSA-87 block key. Check the expected ID and key for the purpose of each link. Close on mismatch. Apply local outbound restrictions to literal and resolved destinations before dialing. DNS and local reachability never decide whether to accept a block.
+4. On commitment of H + 1 install the new targets before sending for H + 2. Stop retries and close validator links for removed or superseded routes and keys. Drop every session bound to an obsolete membership hash. Keep only links whose purpose, domain, ID, route and key still match. Dial missing peers without a restart. Use the same transition at C for C + 1. Discard stale candidate links when a candidate changes. Apply R8 to the refreshed address list.
 
 ## 3. Reproduce a frame
 
@@ -100,6 +109,12 @@ The four internal quotes each need an escape. Two outer quotes bring the seriali
 
 A **signed envelope** is a request with a signature over its frame and network context. A **sealed session** encrypts and authenticates successive records after a signed exchange. The node selects the validator profile only with the `new-devnet-accounts` feature and a readable stored genesis containing a validator profile.
 
+**From C + 1.** Both validators authenticate the R7 v2 session with their expected block keys before exchanging any application data. Carry every request, reply and relay inside it, including votes, proposals, batches, timeouts, pulls, catch-up, Ready, End, attendance and forwarded transactions. Keep required message signatures. A failed dial or wrong identity gets no application traffic. Close on failure. Never send or accept plain traffic or downgrade on retry, including for historical reads. This overrides the earlier transport choices and settings in R5–R9.
+
+Sui’s validator RPC [serves TLS with the network key](https://github.com/MystenLabs/sui/blob/62b9f371e37e618b7048417e2d232d6cd678c967/crates/sui-node/src/lib.rs#L1528-L1539). Its [client can check the expected key](https://github.com/MystenLabs/sui/blob/62b9f371e37e618b7048417e2d232d6cd678c967/crates/sui-tls/src/lib.rs#L64-L79). R7 applies the same identity check in both directions with the committee’s block keys.
+
+**Through C only.** The following table and handler rules describe the earlier transport.
+
 | Outbound operation | Transport selected by the node |
 | --- | --- |
 | Prepare and Precommit vote requests | Profile nodes share a sealed round session. Legacy nodes sign requests over plain TCP. |
@@ -131,7 +146,7 @@ A signing epoch is the period for which a roster and key selection apply. Sessio
 
 ### R7. Establish and use a session
 
-`POSTFIAT_VALIDATOR_SESSION_HELLO` selects which signature exchange the dialer sends and the listener accepts. Unset or `v1` sends v1 and accepts both. `v2` sends v2 and accepts both. `v2-only` sends and accepts only v2. Other settings fail parsing. **This setting controls hello versions.** It leaves signed plain requests available.
+Through C, `POSTFIAT_VALIDATOR_SESSION_HELLO` selects which signature exchange the dialer sends and the listener accepts. Unset or `v1` sends v1 and accepts both. `v2` sends v2 and accepts both. `v2-only` sends and accepts only v2. Other settings fail parsing. **This setting controls hello versions.** It leaves signed plain requests available.
 
 1. The initiator generates a fresh ML-KEM-1024 key pair. This algorithm lets the parties establish a shared secret. The initiator sends a signed hello carrying its public encapsulation key.
 2. The listener rejects a hello over 96 KiB, a self-hello or a disallowed version. It verifies R6, imports the key and returns a signed ciphertext. The initiator checks the expected peer, reply version and signature before recovering the secret.
@@ -185,7 +200,7 @@ Suppose the receiver commits block 42 and the reply is lost. The fresh session s
 | --- | --- |
 | Vote | The persisted vote authorization constrains a second request for that phase. A new connection cannot erase a conflicting vote. |
 | Certified batch | To return `already_applied`, compare against the stored block at 42, its certification and archived payload. A conflicting block fails even if the local tip is already 43. A differing consensus-v2 certificate for the same block requires independent verification. |
-| Missing history | The catch-up worker pulls through signed plain requests. The server enforces ±120 seconds of clock skew, remembers up to 65,536 nonces and permits one request per second per sender with burst eight. The reader checks the reply ID and verifies the chain and certificates before applying history. |
+| Missing history | Use signed plain requests up to C and authenticated v2 sessions from C + 1. The server enforces ±120 seconds of clock skew, remembers up to 65,536 nonces and permits one request per second per sender with burst eight. The reader checks the reply ID and verifies the chain and certificates before applying history. |
 
 ### R10. Reproduce delivery order offline
 
@@ -208,7 +223,7 @@ Run `cargo test --locked -p postfiat-network --lib` for the pure examples. Node 
 | R9 | `node/src/transport_runtime.rs` · `profile_session_exchange`, `node/src/transport_protocol.rs` · `transport_already_applied_ack` | `node/src/transport_runtime_tests.rs` · `a_changed_peer_key_reopens_the_session_and_the_request_succeeds`, `node/src/transport_protocol.rs` · `transport_duplicate_certified_batch_rejects_conflicting_height` |
 | R10 | `network/src/lib.rs` · `apply_fault_plan` | Same file · `fault_plan_drops_duplicates_and_delays_messages`, `fault_plan_rejects_unknown_conflicting_and_duplicate_ids` |
 
-The references below mark the limits of these results. Scored gossip [1] is a **SPEC ONLY** comparison. Operators configure peer addresses and must coordinate changes. TLS 1.3 [2] provides a benchmark for R7. The wire protocol is custom. The session delegates key import and decapsulation to `aws_lc_rs::kem`. The Rust calls alone cannot establish provider validation, secret erasure or certification under [3].
+The references below mark the limits of these results. Scored gossip [1] is a **SPEC ONLY** comparison. The cited implementation uses configured addresses. The ledger procedure in R1–R2 and mandatory sessions in R5 still need integration tests. TLS 1.3 [2] provides a benchmark for R7. The wire protocol is custom. The session delegates key import and decapsulation to `aws_lc_rs::kem`. The Rust calls alone cannot establish provider validation, secret erasure or certification under [3].
 
 ## Appendix: Academic Literature & Standards
 

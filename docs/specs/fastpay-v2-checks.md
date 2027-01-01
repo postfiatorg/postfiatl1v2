@@ -2,6 +2,32 @@
 
 This page belongs to the [FastPay specification](fastpay-v2.md).
 
+**Ready quotes (FPAY-4).** Six members, q = 5, running price 100. The bounds illustrate the selection rule.
+
+```python
+def ready(own, bound):
+    return min(100 if own is None else own, bound)
+
+assert ready(None, 80) == 80
+assert ready(None, 500) == 100
+assert ready(150, 500) == 150 and ready(150, 80) == 80
+for bound, expected in [(80, 80), (500, 100)]:
+    quotes = [ready(None, bound) for _ in range(6)]
+    assert sorted(quotes, reverse=True)[1] == expected
+
+# Five new Ready words and one silent member with an earlier signed quote.
+signed = [10, 20, 30, 40, 50, 150]
+contributions = [min(value, 80) for value in signed]
+assert contributions[-1] == 80 and signed[-1] == 150
+assert sorted(contributions, reverse=True)[1] == 50
+
+# The last proposer can include the sixth member’s new 15 or close with five.
+assert sorted(signed[:5] + [15], reverse=True)[1] == 40
+for n in (2, 3):
+    q = 2*n//3 + 1
+    assert sorted([80] + [10]*(n-1), reverse=True)[n-q] == 80
+```
+
 **Counting votes, receipts and End words (FPAY-9, FPAY-28).** The program goes through every case for six validators with one faulty. It is an illustration, not a proof for other sizes.
 
 ```python

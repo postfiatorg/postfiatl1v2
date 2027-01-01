@@ -88,6 +88,8 @@ on:
       - "docs/evidence/arc-mvp-20260828/arc-ingress-execute/public-values.bin"
       - "docs/security/peel-binius-shielded-pq-payments.md"
       - "docs/specs/bridge-core-v1.md"
+      - "docs/specs/block-rules-v1.md"
+      - "docs/specs/chain-state-v1.md"
       - "docs/specs/cobalt-v2.md"
       - "docs/specs/fast-lanes-v1.md"
       - "docs/specs/fastpay-v2.md"
@@ -162,6 +164,10 @@ jobs:
             [[ -z "$f" ]] && continue
             case "$f" in
               scripts/check-lean-formal-proofs|.github/workflows/lean-formal-verification.yml|formal/lean/lean-release.sha256|formal/lean/lean4checker.sha256)
+                models=true
+                pfsh02=true
+                ;;
+              docs/specs/block-rules-v1.md|docs/specs/chain-state-v1.md)
                 models=true
                 pfsh02=true
                 ;;

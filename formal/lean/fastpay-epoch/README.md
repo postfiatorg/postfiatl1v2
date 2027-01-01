@@ -15,7 +15,7 @@ Model of `docs/specs/fastpay-v2.md`, sections 2 to 7. The SHA-256 of the text is
 | FPAY-20 | `block_proves_votes`, `replayed_has_no_rival` | Replay |
 | FPAY-11 | `certificate_stays_good` | Replay |
 | FPAY-10, 20 | `all_judge_alike`: whether a block is valid depends on the committed blocks and the block alone. `votes_in_block`, `shortcut_splits`: with a shortcut for orders carried out before, validators would judge differently | Blocks |
-| FPAY-24 | `closes_iff`, `same_closing`, `root_comes_back`, `closing_is_possible`, `words_inv`: one word for each member and root, and closing at a quorum for the present next root | Blocks |
+| FPAY-24 | `closes_iff`, `same_closing`, `root_comes_back`, `closing_is_possible`, `words_inv`: one word per member per candidacy. A returning root starts empty and rejects old openings. Final heights model block IDs. Checkpoint eligibility is an input to the model, and closing assumes eligibility and valid signatures | Blocks |
 | FPAY-27 | `only_handover`: after block H only the handover is valid, and it holds nothing else | Blocks |
 | FPAY-4 | `same_price`, `quorum_is_willing`. Every member has one quote (`State.quote`) | Blocks |
 | all | `block_is_history`: a valid block is a piece of the history of single entries | Blocks |

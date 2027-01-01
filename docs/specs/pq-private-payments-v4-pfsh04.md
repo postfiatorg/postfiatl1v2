@@ -16,11 +16,11 @@ The [Hinoki decision](https://postfiat.org/blog/hinoki-private-payments-decision
 
 PFSH04 retains PFSH03 settlement and initially uses binary-tower Binius over a fixed χ-only SHAKE256 circuit. Six changes follow.
 
-1. **Spend authorization moves in-circuit.** A slot-separated SHAKE256 MAC replaces two on-chain ML-DSA-65 keys and signatures (`10,522 B`), ends spend-key linkage, and deletes the 256-key ring. External ML-DSA-65 survives only as an opt-in custody address type and on public Shield deposits.
+1. **Spend authorization moves in-circuit.** A slot-separated SHAKE256 MAC replaces two on-chain ML-DSA-65 keys and signatures (`10,522 B`), ends spend-key linkage, and deletes the 256-key ring. Custody inputs use ML-DSA-65. Shield accepts ML-DSA-65 or ML-DSA-87 (§3.5).
 2. **The soundness claim is re-based** on classical ROM round-by-round soundness in the Johnson/BCIKS20 regime plus an independent clean-room verifier. `Peel(M)`, Theorem 2A and Appendix A.4 leave the ship gate. Quantum security is stated as conjectural.
 3. **Each input carries its own anchor**, so two notes from different tree epochs are jointly spendable. Trees stay per-asset, depth 24.
 4. **PFSH04 Exits survive temporary stops.** Only final events start irreversible wind-down. A bounded freeze and shared outflow limit protect reserves.
-5. **Hash boundary.** Only the proof compiler uses SHA-512. Pool hashes and key derivation use SHAKE256 and KMAC256. Shield keeps the existing L1 account ID.
+5. **Hash boundary.** Only the proof compiler uses SHA-512. Pool hashes and key derivation use SHAKE256 and KMAC256. Public L1 accounts use 32 bytes (Appendix B).
 6. **Viewing keys exist.** Independent KMAC256 branches give incoming, full and outgoing viewing keys with zero spend authority.
 
 ### 1.1 PFSH03 (`630af73f9`) vs PFSH04
@@ -29,7 +29,7 @@ PFSH04 retains PFSH03 settlement and initially uses binary-tower Binius over a f
 |---|---|---|
 | Max proof | `136,828 B` structural (`135,340 B` measured fixture) | `137,868 B` structural |
 | Payment (Internal/Exit) | `149,582 B` measured; `151,070 B` structural max | `141,732 B` structural max (`auth_kind = 0`) |
-| Max archived Shield | `157,102 B` (`2,898 B` headroom) | `147,764 B` default (`12,236 B` headroom); `158,286 B` all-custody (`1,714 B` headroom under `160,000 B`) |
+| Max archived Shield | `157,102 B` (`2,898 B` spare) | Legacy `147,776 B` default, `158,298 B` all-custody (`1,702 B` spare). Root sizes in §2.3. |
 | External spend auth bytes | `10,522 B` (2 keys + 2 signatures) | `0 B` (`auth_kind = 0`); `+5,261 B` per `auth_kind = 1` input |
 | Circuit | 56 Keccak-f[1600] perms, `447,014` active rows, 28 packed subrows | 58 perms, `462,528` active rows, 29 packed subrows; same `2^19` domain |
 | Committed matrix | `M_K = 163` rows, `748 B` opened column | `M_K = 168` rows, `768 B` opened column |
@@ -50,7 +50,7 @@ PFSH04 retains PFSH03 settlement and initially uses binary-tower Binius over a f
 | Envelope KDF | Two truncated HMAC-SHA-384 calls | One KMAC256 SP 800-227 combiner, ACVP vectors |
 | Viewing keys | None; all secrets from one spend seed | `ivk = dk`, `fvk = (A, dk, nk)`, independent `ovk` |
 
-The PFSH03 fixture measures `135,340 + 14,170 + 72 B` (`docs/specs/pq-private-payments-integration.md:631`). Payment and archived Shield maxima each shrink by `9,338 B`. The new payment maximum undercuts the fixture by `7,850 B`.
+The PFSH03 fixture measures `135,340 + 14,170 + 72 B` (`docs/specs/pq-private-payments-integration.md:631`). Default Internal/Exit saves `7,850 B` against this fixture.
 
 ## 2. Wire Format & Circuit Arithmetization
 
@@ -143,25 +143,24 @@ Inner body, in wire order. PFSH03 offsets are `wire.rs:26-42` and `crates/types/
 | Max inner body | `150,998` | `141,660` |
 | Fixed outer `PFPQ` header (`4+1+1+1+48+8+8+1`) | `72` | `72` |
 | **Max payment (Internal/Exit, default `k = 0,0`)** | **`151,070`** | **`141,732`** |
-| Shield account fields (`20 + 8 + 1,952`) + ML-DSA-65 signature (`3,309`) | `5,289` | `5,289` |
-| Max raw Shield (default `k = 0,0`) | `156,359` | `147,021` |
-| Archive framing (`408 + 1 + 334`) | `743` | `743` |
-| **Max archived Shield (default `k = 0,0`)** | **`157,102`** | **`147,764`** |
-| Headroom under `160,000 B` (default `k = 0,0`) | `2,898` | `12,236` |
+| Archive framing | `408 + 1 + 334 = 743` | `743` |
+| Shield fields and signature | `20 + 8 + 1,952 + 3,309 = 5,289` | Legacy `5,301`. Root `49 + 3,309 = 3,358` or `49 + 4,627 = 4,676`. |
+| Max raw / archived Shield | `156,359 / 157,102` | See below |
 
-The archive framing is the 408-byte detached reference, one multi-payment byte, and `PQ_REHEARSAL_ARCHIVE_OVERHEAD = 334` (`crates/types/src/shielded_bridge_governance.rs:228`, `crates/types/src/pq_proof_quota.rs:288-306`, `docs/specs/pq-proof-block-quota-v1.md:32`). PFSH04 default overhead above the proof is `3,792 + 72 + 5,289 + 743 = 9,896 B`. `ARCHIVE_LIMIT` stays `160,000` (`pq_payment.rs:8`); `INNER_LIMIT` becomes `141,660 + 5,261·(k_0 + k_1)`.
+Framing covers the detached reference, multi-payment byte and archive overhead (`pq_proof_quota.rs:288-306`). `ARCHIVE_LIMIT` stays `160,000`. `INNER_LIMIT` is `141,660 + 5,261·(k_0 + k_1)`.
 
-**Version dispatch.** At the block height, select the verifier by (outer version, inner magic, proof selector). The baseline tuple is `(2, "PFSH04", "PFSHPK01")`. Dispatch uses the first six bytes of the eight-byte inner magic. The last two are authorization kinds `k_0` and `k_1`. Each new proof engine needs a distinct selector and an activation height. Validators MUST reject unknown, mismatched, premature or retired tuples without fallback. Keep historical readers for replay. [Appendix B](#appendix-b-byte-conventions) defines the fields. The old eight-byte epoch field now holds the two read epochs (§3.6).
+**Version dispatch.** Select by height, outer version, first six inner magic bytes and proof selector. Baseline is `(2, "PFSH04", "PFSHPK01")`. Each engine needs its own selector and activation height. Validators MUST reject unknown, mismatched, premature or retired tuples without fallback. Keep historical readers for replay.
 
-**Custody inputs.** Parsers MUST reject `k_i ∉ {0, 1}`. Between `auth_0 ‖ auth_1` and `proof_len`, insert `pk_i` (1,952 bytes) then `sig_i` (3,309 bytes) for each kind 1 slot, in order from slot 0 to slot 1. Shield still permits real and dummy inputs together (`payment.rs:270-274,352-365`). Standard wallets use two dummies.
+**Custody.** Parsers MUST reject either trailing magic byte `k_i` outside `{0,1}`. The circuit MUST enforce `is_dummy_i · k_i = 0` (§3.1). Insert each custody key (1,952 bytes) and signature (3,309 bytes) after the tags in slot order, before `proof_len`. Shield allows mixed inputs. Wallets normally use two dummies.
 
-| Inputs with `auth_kind = 1` | Max payment B | Max archived payment B | Max archived Shield B |
-|---:|---:|---:|---:|
-| 0 | `141,732` | `142,475` | `147,764` |
-| 1 | `146,993` | `147,736` | `153,025` |
-| 2 | `152,254` | `152,997` | `158,286` |
+Maximum raw / archived bytes by custody count (`k_0 + k_1`).
 
-All baseline rows fit `160,000 B`. Dummy inputs MUST use `k_i = 0`, enforced in-circuit by `is_dummy_i · k_i = 0` (§3.1).
+| Payment | 0 | 1 | 2 |
+|---|---:|---:|---:|
+| Internal/Exit | `141,732 / 142,475` | `146,993 / 147,736` | `152,254 / 152,997` |
+| Shield, legacy | `147,033 / 147,776` | `152,294 / 153,037` | `157,555 / 158,298` |
+| Shield, root ML-DSA-65 | `145,090 / 145,833` | `150,351 / 151,094` | `155,612 / 156,355` |
+| Shield, root ML-DSA-87 | `146,408 / 147,151` | `151,669 / 152,412` | `156,930 / 157,673` |
 
 ### 2.4 Baseline parameter set (locked)
 
@@ -173,14 +172,13 @@ All baseline rows fit `160,000 B`. Dummy inputs MUST use `k_i = 0`, enforced in-
 | Degree bound `D` | 565; rate `ρ = 565 / 2^21 ≈ 2^-11.86` |
 | Grinding | 20 bits, 384-bit nonce, attempt cap `2^27` |
 | Extension field | 384-bit (`GF(2^32)` degree-12 tower) |
-| Max proof / default (`k=0,0`) payment / default archived Shield | `137,868 B` / `141,732 B` / `147,764 B` (all-custody Shield: `158,286 B`) |
-| Archive cap | `160,000 B` (`12,236 B` default / `1,714 B` all-custody headroom) |
+| Max proof / archive cap | `137,868 B` / `160,000 B` (§2.3) |
 
 **Query sampler capacity.** The C4 oracle call emits 1,536 bits: 24 reserved for the 20-bit grinding check and `1,512` for indices (`binius_pcs.rs:281-337`). At 21 bits per index the capacity is `floor(1512/21) = 72` queries. Any `t > 72` at `n = 2^21` requires a versioned compiler change.
 
 ### 2.5 Pre-freeze external-review candidate (locked evaluation option)
 
-One alternative set is recorded for evaluation by the external reviewers before parameter freeze. It is not a second shipping mode: exactly one set is frozen into genesis (§7.4).
+External reviewers evaluate one alternative. Freeze exactly one set in genesis (§7.4).
 
 | | Baseline | Candidate |
 |---|---|---|
@@ -189,8 +187,8 @@ One alternative set is recorded for evaluation by the external reviewers before 
 | `s_max` | `64 + 14·52 = 792` | `128 + 8·82 = 784` |
 | Max proof | `137,868 B` | `5,676 + 57,120 + 62,976 + 37,632 = 163,404 B` |
 | Default (`k=0,0`) max payment | `141,732 B` | `167,268 B` |
-| Default (`k=0,0`) max archived Shield | `147,764 B` (`158,286 B` at `k=1,1`) | `173,300 B` (`173,272 B` archived payment at `k=1,0`) |
-| Archive cap / launch (`P=4`) / max (`P=16`) block bytes | `160,000` / `640,000` / `2,560,000 B` | `176,000` / `704,000` / `2,816,000 B` (`2,700 B` Shield headroom) |
+| Archived Shield maxima (legacy / root 65 / root 87, no custody) | `147,776 / 145,833 / 147,151` | `173,312 / 171,369 / 172,687` |
+| Archive cap / launch (`P=4`) / max (`P=16`) block bytes | `160,000` / `640,000` / `2,560,000 B` | `176,000` / `704,000` / `2,816,000 B` (`2,688 B` minimum Shield headroom) |
 | Default inner limit (`k = 0,0`) | `141,660 B` | `167,196 B` |
 | Commitment work | 1× | `32×` less (`2^21 / 2^16`) |
 | Classical unique-decoding + grinding floor | `71.98` bits | `100.93` bits |
@@ -202,7 +200,7 @@ The unique-decoding floor is `20 + t·[1 − log2(1 + D/n)]`. It covers only the
 - Sumcheck and weight construction are unchanged, so end-to-end proving improves by far less than 32×.
 - The higher rate cuts the Johnson-regime margin: §6.2 gives `≈ 2^-70` at `Q = 2^80` under the same formula.
 - Masking and correlated agreement must be re-derived at the new rate.
-- Custody inputs barely fit: a payment with one `auth_kind = 1` input archives at `173,272 B`, with two at `178,533 B`, and a Shield with one at `178,561 B`. The candidate therefore permits at most one custody input per Internal/Exit payment and none in a Shield.
+- Add `25,536 B` to each §2.3 size. Allow one custody input at most for Internal/Exit (`173,272 B` archived). Forbid custody in Shield. Even root ML-DSA-65 with one reaches `176,630 B`.
 
 ## 3. Versioned Spend Authorization, Unlinkability & Duplicate-Note Defense
 
@@ -232,7 +230,7 @@ auth_i = SHAKE256(0x05 ‖ byte(i) ‖ ask_i ‖ ctx, 48)        i ∈ {0, 1}
 Effects relative to PFSH03:
 
 - Removes `pk_in0/1` and `sig_in0/1`: `2 × 1,952 + 2 × 3,309 = 10,522 B`.
-- Net wire change `−10,522 + 96 (tags) + 48 (anchor_1) + 1,040 (proof growth) = −9,338 B` (≈ 9.4 KB) on both the structural payment and the archived Shield; `7,850 B` against the measured `149,582 B` payment.
+- Internal/Exit saves `10,522 − 96 − 48 − 1,040 = 9,338 B`. Default Shield saves `9,326 B` legacy, `11,269 B` root 65 or `9,951 B` root 87.
 - Eliminates spend-key linkage and the up-to-256-key recovery ring (`crates/privacy_binius_wallet/src/wallet.rs:193,392-407`) together with its change-cursor wrap (`wallet.rs:242-245`).
 - Worst-case scanning drops from up to 256 trial decapsulations per output (with early exit on ring match) to one ML-KEM decapsulation per output per live scope.
 - Removes two ML-DSA-65 verifications per payment from the validator path.
@@ -246,7 +244,11 @@ For hardware wallets that sign but cannot prove. The circuit is identical; `auth
 1. recompute `auth_i' = SHAKE256(0x05 ‖ byte(i) ‖ SHAKE256(0x04 ‖ pk_i, 48) ‖ ctx, 48)` and require `auth_i' = auth_i`, which binds `pk_i` to the spent note through the proof;
 2. verify `sig_i` under `pk_i` over the 48-byte message `auth_i` with ML-DSA-65 context string `"PFSH04-SPEND"`.
 
-Theft resistance for these notes reduces to ML-DSA-65 EUF-CMA plus extraction, as in PFSH03, with no zero-knowledge dependency. The host holds `nk` and `dk` and proves; the device holds only the signing key. Wire delta: `+5,261 B` per input (§2.3). Consensus verify-unit metering MUST be a deterministic function of canonical serialized fields (`crates/types/src/pq_proof_quota.rs:19-27,214-245`, `crates/types/src/pq_tree.rs:273-279`, `crates/execution/src/pq_proof_quota.rs:479-483`), never runtime execution or cache state: `verify_units = 240 + 5 · (k_0 + k_1 + [mode == Shield])` (`account_units` stay mode-based: `2` for Internal/Exit, `3` for Shield). The versioned PFSH04 `PqPair` record (extending `pq_payment.rs:341-355`, `crates/node/src/pq_pool_state.rs:88-94`, `pq_tree.rs:223-234`) MUST persist `(k_0, k_1)`, `(epoch_0, epoch_1)`, and `(anchor_0, anchor_1)` so admission, execution, cold reconstruction, checkpoint recovery and historical replay validate both ordered anchors and compute identical charges.
+Theft resistance uses ML-DSA-65 EUF-CMA and extraction, independent of zero knowledge. The host holds `nk` and `dk` and proves. The device holds only the signing key.
+
+Validators MUST meter canonical fields independently of runtime and caches. For `a = k_0 + k_1 + [mode == Shield]`, FPAY-20 charges `a` shared signature units. ML-DSA-87 counts once, like ML-DSA-65. Separately charge `verify_units = 240 + 5a` and `account_units = 2 + [mode == Shield]`.
+
+PFSH04 `PqPair` MUST persist both input kinds, read epochs and anchors in slot order. Admission, execution, cold reconstruction, checkpoint recovery and replay MUST validate both anchors and charge identically.
 
 ### 3.4 Position-bound nullifier
 
@@ -259,32 +261,37 @@ Reject leaf indices outside 24 bits and epochs outside 32 bits before packing by
 
 ### 3.5 Shield deposit authorization
 
-Public Shield deposits keep an account-level ML-DSA-65 signature (`5,289 B` with account fields).
+Genesis fixes the payer format ([Appendix B](#appendix-b-byte-conventions)). Require the next sequence without overflow. Validators MUST recheck the key and §3.6 signature against the ordered ledger at execution, even on cache or `PqPins` hits. Never remember these failures as invalid proofs (§7.2).
 
-- **Hedged signing.** Three baseline signing paths exist: live L1 Shield signing (`crates/privacy_binius/src/lib.rs:145-182` via `crates/crypto_provider/src/lib.rs:87-103` `.try_sign(message, context)` over `Terms::signing_message` at `pq_payment.rs:111-122`), standalone `MintAuth::sign` (`mint_auth.rs:25-28`, digest `:116-123`), and standalone `SpendAuth::sign` (`mint_auth.rs:54-56`, digest `:94-106`). Every live ML-DSA-65 signer MUST supply fresh OS randomness for the FIPS-204 `rnd` input (`rnd != 0`); deterministic `rnd = 0^32` is reserved exclusively for golden-vector generation. Verifier vectors are unaffected.
-- **First-debit key pinning.** Settlement MUST use `prepare_pq_account_debit_pinned` (`crates/execution/src/entrypoints.rs:3013-3024`) in place of the unpinned call at `crates/node/src/pq_payment_actions.rs:765` (`db159c4e1`). This removes the 160-bit unpinned-address window on a fresh account. It is a consensus rule change and activates only behind a height gate (Phase 1-C), because an ungated swap would break replay of historical Shields from unpinned accounts.
+- **Legacy.** Require the pinned ML-DSA-65 key even on first debit (`prepare_pq_account_debit_pinned` from Phase 1-C). Preserve earlier replay.
+- **Root.** Require the current everyday key, matching epoch and kind, and `ledger.allows_appointment` at this height. Reject missing, disabled, retired or replaced keys. For SLH-DSA report “Shield signature too large. Transfer first to an account with an eligible ML-DSA key.”
+- **Root debit.** Call `check_guarded_debit` in `crates/execution/src/entrypoints.rs` with `discretionary = true`. Reject guarded accounts. This calls the ordinary transfer meter `meter_native_debit` once at execution height for `v_mint` in PFT or `pub_fee` for issued assets. Enforce spending limits. Commit meter, sequence and debit atomically with Shield.
+- **Hedging.** Every live ML-DSA signer MUST use fresh OS randomness for FIPS-204 `rnd != 0`. Reserve `rnd = 0^32` for golden vectors.
 
 ### 3.6 Canonical `ctx`
 
 ```
 outer_fixed    = 72 B  ("PFPQ" ‖ version=2 ‖ profile ‖ mode ‖ asset[48] ‖ LE32(epoch_0) ‖ LE32(epoch_1) ‖ LE64(pub_fee) ‖ has_acct)
-account_fields = account_id[20] ‖ LE64(sequence) ‖ pk[1952]   (1,980 B for Shield; empty otherwise)
-outer_prefix   = outer_fixed ‖ account_fields                  (72 B Internal/Exit; 2,052 B Shield; mirrors pq_payment.rs:17-18,78-104)
+account_fields = empty for Internal/Exit
+               = account_id[32] ‖ LE64(sequence) ‖ pk[1952]                      (legacy Shield, 1,992 B)
+               = account_id[32] ‖ LE64(sequence) ‖ LE64(key_epoch) ‖ key_kind[1] (root Shield, 49 B)
+outer_prefix   = outer_fixed ‖ account_fields                                    (72 / 2,064 / 121 B)
 POOL_ID_V2     = "PFT-PQ-SHIELDED-POOL-V2"                     (23 B ASCII; distinct from PFSH03 "PFT-PQ-SHIELDED-POOL-V1" at pq_payment.rs:23)
 
 ctx_raw = SHAKE256("PFSH04-TXCTX" ‖ magic ‖ anchor_0 ‖ anchor_1 ‖ LE64(v_mint) ‖ LE64(v_unshield)
                    ‖ unshield_dest ‖ LE64(fee) ‖ SN_0 ‖ SN_1 ‖ C_out0 ‖ C_out1 ‖ env_0 ‖ env_1, 48)   (3,704 B preimage)
 ctx     = SHAKE256("PFSH04-L1CTX" ‖ LE64(len(chain_id)) ‖ chain_id ‖ genesis_hash[48] ‖ LE32(protocol)
-                   ‖ POOL_ID_V2 ‖ outer_prefix ‖ ctx_raw, 48)                                         (215 + len(chain_id) B, or 2,195 + len(chain_id) B for Shield)
+                   ‖ POOL_ID_V2 ‖ outer_prefix ‖ ctx_raw, 48)                                         (215 / 2,207 / 264 B plus chain_id)
 ```
 
-Use the field encodings in [Appendix B](#appendix-b-byte-conventions). For `ctx_raw`, `magic` includes both kind bytes. Apply the public amount checks in §2.1 before accepting the statement.
+Use [Appendix B](#appendix-b-byte-conventions) and §2.1. Include both input kinds in `magic`. The circuit and 467-byte statement layout stay fixed. The Exit recipient in `ctx_raw` and Shield fields in `outer_prefix` bind through `ctx` and both tags.
 
-`ctx` explicitly excludes `auth_0`, `auth_1`, any `pk_i`/`sig_i`, the 3,309-byte Shield signature and the proof bytes. Including them would be circular. Consequences:
+Exclude tags, custody keys, signatures and proof bytes from `ctx`. Validators MUST detect duplicates and conflicts by nullifier. Proof bytes may vary. Changing bound fields requires fresh tags and separate authorization. Earlier replacements remain executable while otherwise valid and unspent.
 
-- Proof bytes are malleable in principle without changing `ctx`. Duplicate and conflict detection MUST key on nullifiers, not on the body digest.
-- Changing a bound field changes `ctx` and requires fresh tags. A replacement is owner-authorized separately. An older authorized replacement stays executable until consensus state spends its nullifiers.
-- The Shield ML-DSA-65 signature uses context string `"PFSH04-SHIELD"` over `"PFSH04-MINT-AUTH" ‖ account_id[20] ‖ ctx_raw[48] ‖ LE32(48) ‖ ctx[48]` (mirroring `pq_payment.rs:111-122`).
+Sign `"PFSH04-MINT-AUTH" ‖ payer ‖ ctx_raw[48] ‖ LE32(48) ‖ ctx[48]`.
+
+- Legacy uses `payer = account_id[32]` (148-byte message) and context `"PFSH04-SHIELD"`.
+- Root uses `payer = account_fields` verbatim (165-byte message). Use `everyday_lane_context`, exactly `"postfiat.account.everyday.v1/" ‖ BE64(key_epoch) ‖ "PFSH04-SHIELD"`.
 
 ### 3.7 Hard activation prerequisites for the MAC
 
@@ -318,7 +325,7 @@ The reduction MUST extract on the real winning proof while the reduction still h
 | Wallet key hierarchy | Hand-rolled HMAC-SHA-384 expand (`crates/privacy_binius_wallet/src/keys.rs:34-62`) | KMAC256 |
 | Address framing, admission & review digests, `PqFrame` metadata digest | SHA-384 (`pq_address.rs:40-43,57-58`, `private_action_admission.rs:277-280`, `wallet.rs:471-483`, `pq_proof_quota.rs:845-857,910-923`) | SHAKE256 |
 
-Only the Binius compiler uses SHA-512. PFSH04 removes SHA-384. Existing L1 payer IDs keep FIPS-202 SHA3-384. Keep the PFSH03 hash rules for decoding and replay. [Appendix B](#appendix-b-byte-conventions) specifies the address, envelope and digest bytes.
+Only the proof compiler uses SHA-512. L1 account derivation follows genesis. Preserve PFSH03 hashing and replay. See [Appendix B](#appendix-b-byte-conventions).
 
 ### 4.2 Envelope encryption
 
@@ -335,7 +342,7 @@ K = first 32 B (AES-256-GCM key),  N = next 12 B (nonce),  AAD = Coin
 
 ### 4.3 Key hierarchy and viewing keys
 
-Each `(account, asset_id, scope)` derives four secrets through independent hardened KMAC256 branches. No branch is derivable from another. Use the asset selector in Appendix B and the `network_frame` of `pq_address.rs:25-35`.
+The wallet index `account`, series `asset_id` and `scope` select four independent hardened KMAC256 branches. None derives another. Use Appendix B for the asset and address.
 
 ```
 network_frame = BE32(len(chain_id)) ‖ chain_id ‖ BE32(48) ‖ genesis_hash[48]
@@ -357,7 +364,7 @@ dk      = ML-KEM-1024.KeyGen(d = dk_seed[0..32], z = dk_seed[32..64])   (matches
 
 - **Zero spend authority** is derivable from `ivk`, `fvk` or `ovk`. Exporting a viewing key never exports the seed.
 - **Outbound receipts (v1).** For each payment the wallet generates a fresh 96-bit OS-random `salt[12]`, derives a one-time 256-bit key `K_rec = KMAC256(key = ovk, X = "PFSH04-OREC-KEY" ‖ ctx[48] ‖ salt[12], L = 256 bits, S = "")`, and encrypts the `316 B` plaintext `A_0[48] ‖ LE64(v_0)[8] ‖ R_0[78] ‖ A_1[48] ‖ LE64(v_1)[8] ‖ R_1[78] ‖ ctx[48]` (`2 × 134 + 48 B`, matching `BLIND_SECRET_BYTES = 78` at `shake256.rs:22` and `wire.rs:28`) with AES-256-GCM under `(K_rec, N = 0^12, AAD = "PFSH04-OREC-V1" ‖ ctx)`. Because each `(ctx, salt)` derives a fresh 256-bit key used with `N = 0^12` at most once, nonce uniqueness satisfies NIST SP 800-38D §8 even across concurrent wallet instances and restore. Stored record: `salt[12] ‖ ct[316] ‖ tag[16] = 344 B` (`≈ 0.35 KB`). Receipts are wallet/gateway data, not consensus bytes, and do not change §2.3.
-- **Scoping.** Series scope is built into `asset_id` in `branch(label, L)`. Time scope is achieved by rotating `scope`, yielding a fresh `(A, ek)`. Live scopes per `(account, asset_id)` are bounded (wallet default 8), since scan cost is one decapsulation per output per live scope. Unlinkable identities are separate accounts.
+- **Scoping.** Rotate `scope` for a fresh `(A, ek)`. Bound live scopes per `(account, asset_id)` (default 8). Each costs one decapsulation per output. Use separate accounts for unlinkability.
 - Out of scope by decision: oblivious message retrieval, fuzzy tags and view tags.
 
 ## 5. Pool, Anchors, Lifecycle & Blast-Radius Controls
@@ -365,8 +372,8 @@ dk      = ML-KEM-1024.KeyGen(d = dk_seed[0..32], z = dk_seed[32..64])   (matches
 ### 5.1 Per-asset depth-24 trees with per-input anchors
 
 - One depth-24 SHAKE256 tree per asset series, with epochs of `2^24` leaves and a 256-anchor window (`crates/types/src/pq_tree.rs:11-13`). The asset selector stays public.
-- **Independent anchors.** Validators MUST check each retained root under [Appendix B](#appendix-b-byte-conventions). The versioned `PqPair` MUST store `(epoch_0, anchor_0)` and `(epoch_1, anchor_1)` (§3.3). The inputs may come from different epochs. Each reveals its epoch, with up to `2^24` leaves.
-- **Position counters.** Pool state and wallets use `u64` for the 56-bit position (§3.4). Before packing `pos`, implementations MUST check the `u64` to `u32` conversion of `PqAsset.epoch` and reject epochs ≥ `2^32` without truncation. Upgrade the format before epoch `2^32` becomes writable.
+- **Independent anchors.** Validators MUST check both retained roots under [Appendix B](#appendix-b-byte-conventions). Inputs reveal their epochs, which may differ (§3.3).
+- **Position counters.** Store 56-bit positions in `u64` (§3.4). Before packing, wallets and consensus MUST reject `PqAsset.epoch >= 2^32` without truncating. Upgrade before that epoch.
 - **Versioned extension.** Tag each pool head with its version. Dispatch payments under §2.3.
 
 ### 5.2 Lifecycle state machine
@@ -401,35 +408,36 @@ Consensus MUST verify PFSH04 with `wind_down = 0` throughout `ACTIVE`. In `EXIT_
 
 ### 5.3 PFSH04 Exit liveness and impaired-bucket accounting
 
-PFSH04 Exit MUST pass §5.2, fee, disclosure and settlement checks.
+Exit MUST pass §5.2, fee and disclosure checks. Enforce these settlement checks.
 
-1. structural validity (issue and family identity, immutable series ID, bucket record well-formed);
-2. `reserve >= outflow`, with `outflow = X + F`, in checked arithmetic;
-3. before-and-after backing conservation (`pq_payment_actions.rs:624-635`): `next_held = C + F`, `before = R + C`, `after = R' + next_held`, `required_backing = max(before, after) = R + C`, requiring `outstanding >= required_backing` in checked arithmetic;
-4. recipient eligibility and trustline authorization and capacity;
-5. the freeze (§5.5) and outflow limiter (§5.6).
+1. For issued assets verify issue, family, immutable series ID and bucket structure.
+2. Require reserve `R >= X + F`.
+3. For issued assets require `outstanding >= max(R + C, R' + C') = R + C`.
+4. Resolve the recipient under Appendix B. Run `check_pq_recipient` including `require_destination_memo`. Issued credits require a reserve-funded non-issuer account and an authorized, unfrozen trustline with sufficient capacity.
+5. Apply the freeze (§5.5) and outflow limit (§5.6).
 
-Exit MUST NOT require a live route, running NAV or active bucket. Credit only the original series.
+For PFT, `prepare_pq_native_credit` credits `X` without a root key, guard or spending meter. Create missing accounts, adding `TRANSFER_ACCOUNT_CREATION_FEE` to the minimum fee. Require the ordinary account reserve.
 
-With shielded reserve `R`, collector custody `C`, exit amount `X`, fee `F` and recipient trustline balance `L`:
+Use checked arithmetic. For issued assets, `R` is reserve, `C` collected fees and `L` the recipient’s trustline balance.
 
 ```
-Exit:                 R' = R − X − F,   C' = C + F,   L' = L + X   (R' + C' + L' = R + C + L; required_backing = R + C)
-Collector withdrawal: R' = R,           C' = C − W,   L' = L + W   (R' + C' + L' = R + C + L; required_backing = R + C)
+Exit X, fee F:    R' = R − X − F,   C' = C + F,   L' = L + X
+Withdrawal W:     R' = R,           C' = C − W,   L' = L + W
+Both:             R' + C' + L' = R + C + L
 ```
 
-Outstanding liabilities and backing assets are unchanged. Holders share impairment pari passu under the original series’ redemption rules. Exit gives no treasury guarantee.
+Exit MUST NOT require a live route, running NAV or active bucket. Credit only the original series. Liabilities and backing stay unchanged. Holders share impairment pari passu without treasury guarantees.
 
 **Disclosure.** For PFSH04 only an active rule for this exact series triggers `pq_unsupported_disclosure`. Consensus MUST exempt Exits proving `wind_down = 1`. PFSH03 MUST check series, family and registry.
 
 ### 5.4 Wind-down and dust
 
-- **Collector withdrawal.** Allow `pq_private_fee_withdraw_v1` until `CLOSED`. Bypass `enabled_issue` deposit health and disclosure checks. Enforce §5.3 backing.
+- **Collector withdrawal.** Until `CLOSED`, allow `pq_private_fee_withdraw_v2` (Appendix B) on every PFSH04-enabled domain. Enforce §5.3 checks 1, 3 and 4. Bypass `enabled_issue` deposit health and disclosure checks. Keep v1 for PFSH03.
 - **Dust.** Issued Internal fees MUST be positive. Issued Exit fees MUST be zero for PFSH04 with `wind_down = 1` and positive otherwise. At PFSH04 activation, governance, pricing, candidate checks, settlement, RPC quotes, native wallet, CLI and browser MUST apply the exception together, including `pq_minimum_v1` in `check_pq_fee_at_height`. Native fees, quotas and admission limits remain unchanged.
 
 ### 5.5 Reformed emergency exit-freeze
 
-At PFSH04 activation, `pq_series_exit_freeze_v2` MUST replace `PQ_EXIT_FREEZE_UNTIL_V1` for both pool versions of each series. Use the old rule for earlier heights.
+At PFSH04 activation, `pq_series_exit_freeze_v2` MUST replace `PQ_EXIT_FREEZE_UNTIL_V1` for both pool versions of each series. Use the old rule for earlier heights. Keep v2 off and block activation until [proposed kind 5](chain-state-v1.md#blk-7-extensions-to-the-amendment-list) is implemented and enabled. A setting alone cannot freeze exits.
 
 | Rule | PFSH03 (`shielded_bridge_governance.rs:173-181,2359-2378`; `consensus_artifacts.rs:4497-4511`; `execution_actions.rs:2294-2313`) | PFSH04 (`pq_series_exit_freeze_v2(asset_id)`) |
 |---|---|---|
@@ -538,18 +546,20 @@ Even ideal four-worker scaling misses the 10 s target.
 
 ### 7.2 Transport and DoS posture
 
-`pq_batch_v2` is cut from PFSH04 (Appendix A, clash 5). One proof per payment; no aggregator dependency.
+For block kind and budgets see [BLK-1](block-rules-v1.md#blk-1-kinds-of-block) and [BLK-2](block-rules-v1.md#blk-2-limits-on-bytes-and-work). Apply §5 at every height, including [handover](block-rules-v1.md#blk-8-handover-in-three-blocks). Commit fields in [header order](block-rules-v1.md#blk-3-header-and-votes).
 
-At the baseline `PqFrame` (`crates/types/src/pq_proof_quota.rs:809-817`) and its split/restore codec (`crates/node/src/pq_transport.rs:161-223`) have no live transport caller; digest-first propagation does not exist on `main`. Before any governance raise of the proof quota above the launch value `P = 4` (`PQ_QUOTA_LAUNCH_PROOFS`, `pq_proof_quota.rs:11`), all of the following MUST be wired and live:
+Use one proof per payment (Appendix A, clash 5). Verdict caches and scoped batch pins (`PqPins`) MUST key on `(chain_id, genesis, protocol, payment_digest)` plus derived `wind_down` for PFSH04. A positive verdict covers only the proof. Never cache or pin Shield key or signature failures, other ordered-state failures, `Aborted`, `AdmissionTimeout` or `LocalUnavailable`.
 
-1. `PqFrame` digest-first binary transport for proposals, votes, certified delivery and catch-up;
-2. authenticated digest announcements;
-3. bounded missing-body retrieval;
-4. full body availability before a validator votes;
-5. per-peer invalid-body rate limits;
-6. a 1,024-entry FIFO negative cache for definite `InvalidProof` and `Encoding` only. Both verdict caches and scoped batch pins (`PqPins`) MUST key on `(chain_id, genesis, protocol, payment_digest)` and include the derived `wind_down` for PFSH04. Never cache `Aborted`, `AdmissionTimeout`, `LocalUnavailable` or ordered-state failures.
+All six controls MUST operate before governance raises the four-proof launch quota ([BLK-2](block-rules-v1.md#blk-2-limits-on-bytes-and-work)).
 
-Attack surface at the hard ceiling of 16 proofs per block (`PQ_QUOTA_MAX_PROOFS`, `PQ_QUOTA_MAX_BYTES = 2,560,000`; `pq_proof_quota.rs:12-15`), six validators:
+1. Digest-first `PqFrame` transport for proposals, votes, certified delivery and catch-up.
+2. Authenticated digest announcements.
+3. Bounded missing-body retrieval.
+4. Full body availability before voting.
+5. Per-peer invalid-body rate limits.
+6. A 1,024-entry FIFO negative cache only for definite, state-independent `InvalidProof` and `Encoding` failures.
+
+The hard ceiling allows 16 proofs and 2,560,000 bytes per block (`pq_proof_quota.rs:12-15`).
 
 | Cold workload | Per validator | Six-validator cluster |
 |---|---:|---:|
@@ -557,7 +567,7 @@ Attack surface at the hard ceiling of 16 proofs per block (`PQ_QUOTA_MAX_PROOFS`
 | 16 full verifications × 25 ms | `400 ms` CPU | `2.40 CPU-s` |
 | Maximum charged bodies | `2.56 MB` | `15.36 MB` |
 
-A rejected body pays no fee, and one grind (about `2^20` SHA-512 calls) can be replayed indefinitely without a negative cache. There is therefore no protocol-enforced ceiling on validator cost per attacker dollar; the per-peer budget plus the negative cache are the controls. Consensus-class verifier pools stay separate from admission pools (`crates/node/src/pq_payment_actions.rs:32-87,189-245`).
+Rejected bodies pay nothing. Without negative caching one grind (about `2^20` SHA-512 calls) permits unlimited replay. Per-peer budgets and caching limit abuse, with no consensus cost bound per attacker dollar. Keep consensus and admission verifier pools separate (`pq_payment_actions.rs:32-87,189-245`).
 
 ### 7.3 Phased rollout
 
@@ -578,7 +588,7 @@ byte-for-byte replay across every client.
 
 **Phase 1-C — height-gated governance wave (default off; replay byte-identical below the gate).**
 
-- [ ] `prepare_pq_account_debit_pinned` enforcement (§3.5).
+- [ ] Enforce pinned debits (§3.5).
 - [ ] Lifecycle, temporary stops and collector withdrawal (§§5.2–5.4), with archived-chain replay.
 - [ ] Live `PqFrame` transport wiring (§7.2).
 
@@ -596,6 +606,7 @@ PFSH04 MUST NOT activate on any value-bearing network until every item holds. No
 - [ ] Complete, externally reviewed adaptive MAC ZK/PRF reduction covering the five obligations of §3.7.
 - [ ] Independent clean-room verifier in agreement on all shared PFSH04 transcript vectors (§2.2) and adversarial rejects.
 - [ ] Constant-time prover qualification: differential equivalence across accelerated and portable builds, plus timing qualification of generated native and WASM code.
+- [ ] Renew wallet address vectors for Appendix B, including wrong-network and wrong-series rejects.
 - [ ] ACVP vectors for KMAC256 (envelope KDF and key hierarchy) and ML-KEM-1024, frozen.
 - [ ] Frozen genesis hash comparison and exact replay equivalence of affected historical chains.
 - [ ] Parameter freeze confirmation: exactly one of `n = 2^21, t = 52` (`160,000 B` cap) or `H = 512, n = 2^16, t = 82` (`176,000 B` cap) is selected on the external reviewers' written assessment and frozen into genesis. Absent a written recommendation for the candidate, the baseline ships.
@@ -639,23 +650,31 @@ Offsets start at zero in the named object. Ranges exclude the end. Reject noncan
 |---|---|
 | Outer 5 | Profile 2 for issued Internal and issued Exit. Profile 1 otherwise. |
 | Outer 6 | Internal 0, Shield 1, Exit 2. |
-| Outer 7..55 | PFT uses 48 zero bytes. An issued asset uses the exact source-series ID. |
+| Outer 7..55 | `asset_id` is 48 zero bytes for PFT or the exact source-series ID. |
+| Outer 55..63 | `LE32(epoch_0) ‖ LE32(epoch_1)`. |
 | Outer 63..71 and inner 152..160 | Issued Shield requires a positive public fee and zero inner fee. Otherwise the public fee is zero. The PFT inner fee MUST meet the minimum. Issued Internal and Exit require an exact accepted fee, including zero under §5.4. |
-| Outer 71 | Payer flag 1 for Shield and 0 otherwise. The inner body starts at 72 without a payer. |
-| Shield 72..92 | Use the first 20 bytes of `SHA3-384("postfiat.address.v1" ‖ 0x00 ‖ pk)`, the existing L1 payer ID. Omit the text prefix `pf`. Reject the all-zero ID. |
-| Shield 92..100, 100..2052, 2052..5361 | Positive LE64 sequence, payer key, signature. The §3.6 prefix ends just before the signature at 2052. The inner body starts at 5361. |
+| Outer 71 | Payer flag 1 for Shield. Otherwise 0 and inner body starts at 72. |
+| Public account ID | Resolve each payer, Exit recipient or collector to its canonical L1 owner. With `root_account_hash` use `pf` plus 64 lowercase hex digits (all 32 bytes). Otherwise require twelve zero bytes before the 20-byte ID (`pf` plus 40 lowercase hex digits). Validators MUST reject aliases and wrong formats. Reject an all-zero ID with a separate check. |
+| Root-chain wallets and CLIs | Never pad legacy addresses. Reject IDs starting with twelve zero bytes unless the account exists in the ledger. |
+| Shield 72..104 | Payer ID. For legacy payers, bytes 84..104 are the first 20 bytes of `SHA3-384("postfiat.address.v1" ‖ 0x00 ‖ pk)`. |
+| Shield 104..112 | Positive LE64 sequence. |
+| Legacy 112..2064, 2064..5373 | ML-DSA-65 key and signature. `outer_prefix` ends at 2064. Inner body starts at 5373. |
+| Root 112..120, 120..121 | Positive `key_epoch` (LE64 here and in `payer`, BE64 in §3.6 `everyday_lane_context`), then kind. No public key. `outer_prefix` ends at 121. |
+| Root 121 onward | `0x01` selects ML-DSA-65 (signature 121..3430), `0x02` ML-DSA-87 (121..4748). Reject other kinds. The inner body follows immediately. |
 | Inner 104..112, 112..120 | Mint and exit must pass §2.1. |
-| Inner 120..152 | Exit uses twelve zero bytes then the nonzero raw 20-byte L1 recipient ID. Other modes use 32 zero bytes. |
-| Inner `(3788 + 5261(k_0 + k_1))..(3792 + 5261(k_0 + k_1))` | The LE32 length counts all remaining proof bytes. Baseline framing requires 9 through 137,868 bytes, including the eight-byte selector and at least one payload byte. Parsers MUST then read and verify the complete proof. |
-| Statement 106 | Encode `wind_down` as 0 for false or 1 for true. No payment byte carries it. |
-| Chain ID | Count exact UTF-8 bytes without normalization or terminator. Use LE64 for the length in §3.6 and BE32 in §4.3. The network frame requires 1 through 255 chain ID bytes. |
+| Inner 120..152 | Exit recipient public account ID (§5.3). Otherwise 32 zero bytes. |
+| Signed collector amendment | ASCII `pq_private_fee_withdraw_v2:`, 96 lowercase hex digits of `asset_id`, `:pf`, then 64 lowercase hex digits of the collector ID. `GovernanceAmendment.value` holds `u32` amount `0 < W ≤ C` for that PFSH04 series. Split larger `u64` balances across amendments. |
+| Inner `(3788 + 5261(k_0 + k_1))..(3792 + 5261(k_0 + k_1))` | LE32 length of all remaining bytes (baseline 9–137,868 including eight-byte selector and nonempty payload). Parsers MUST read and verify the whole proof. |
+| Statement 106 | `wind_down` is 0 (false) or 1 (true). Omit from payment. |
+| Chain ID | Exact UTF-8 without normalization or terminator. Length in bytes is LE64 in §3.6 and BE32 in §4.3 (network frame accepts 1–255). |
 | Coin preimage 0..135 | For inputs and outputs, `Coin = X(0x01 ‖ A[48] ‖ LE64(value) ‖ blinding[78])`. |
 | Pool leaf and parent | The empty leaf is 48 zero bytes. A parent is `X(0x03 ‖ left[48] ‖ right[48])`. Hash two copies of each empty node for 24 levels to get the empty root. Each empty epoch starts with this root as its only retained anchor. |
 | Path `48j..48(j+1)` | Start with the coin. For siblings 0 through 23 use leaf-index bits from least significant to most significant. A zero bit puts the running node on the left. A one bit puts it on the right. |
 | Input anchor | Even for a dummy, require a retained root for that series, pool version and epoch. A dummy skips only the membership equality. The empty root is valid only if retained. |
 | Envelope 0..1568, 1568..1654, 1654..1670 | KEM ciphertext, GCM encryption of `LE64(value) ‖ blinding[78]`, then the full 16-byte tag. Derive the nonce under §4.2. Omit it from the envelope. |
-| Decoded address 0..1665 | `0x02 ‖ X(network_frame) ‖ A[48] ‖ ek[1568]`. Require a canonical ML-KEM-1024 key. |
-| Decoded address 1665..1677 | Append the first 12 bytes of `X(address[0..1665])`. |
+| Decoded address 0..49 | `0x02 ‖ X("PFSH04-ADDRESS" ‖ network_frame ‖ asset_id[48])`. Wallets MUST recompute for the payment network (§4.3) and series (outer 7..55) and reject mismatches. |
+| Decoded address 49..1665 | `A[48] ‖ ek[1568]`. Require a canonical ML-KEM-1024 key. |
+| Decoded address 1665..1677 | Append the first 12 bytes of `X(address[0..1665])`. Reject checksum mismatches. |
 | Text address 0..2241 | ASCII `pfpq2` followed by unpadded URL-safe Base64 of all 1,677 decoded bytes. |
 | Digests 0..48 | Identify the statement for review and admission by `ctx`. The conflict rule in §3.6 still applies. Before PFSH04 activation, detached frames use `PQD1` with `PQC1` chunks and SHA-384. From activation, even mixed batches MUST use `PQD2` with `PQC2` chunks and `X(exact metadata bytes)`. The header and every chunk MUST carry the same digest. Reject wrong or mixed versions. |
 | Base fields | `K16 = GF(2)[x]/(x^16 + x^5 + x^3 + x + 1)`. Bit `i` is the coefficient of `x^i`, least significant first. `K = K16[Z]/(Z^2 + Z + x^11)`. Encode `a + bZ` as LE32 with `a` in the low 16 bits and `b` in the high 16. |
