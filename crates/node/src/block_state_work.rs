@@ -230,7 +230,7 @@ static MEASURED: std::sync::Mutex<Option<MeasuredState>> = std::sync::Mutex::new
 
 #[cfg(test)]
 thread_local! {
-    static STATE_FILE_LIMIT: std::cell::Cell<u64> =
+    pub(crate) static STATE_FILE_LIMIT: std::cell::Cell<u64> =
         const { std::cell::Cell::new(postfiat_storage::MAX_STATE_FILE_BYTES) };
 }
 

@@ -3522,13 +3522,14 @@ fn propose(
             view,
             state.consecutive_failures,
         );
-        match postfiat_node::create_mempool_batch_with_max_bytes_retaining_pending(
+        match postfiat_node::create_mempool_batch_for_round(
             MempoolBatchOptions {
                 data_dir: runtime.config.data_dir.clone(),
                 batch_file: batch_file.clone(),
                 max_transactions: effective_max_transactions,
             },
             Some(effective_max_bytes),
+            view == 0 && state.consecutive_failures == 0,
         ) {
             Ok(batch) => (
                 "transparent".to_string(),

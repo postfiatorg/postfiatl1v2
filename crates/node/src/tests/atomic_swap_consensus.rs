@@ -232,6 +232,33 @@ fn resign_atomic_node_transaction(
 }
 
 fn atomic_node_fixture() -> AtomicNodeFixture {
+    let fixture = atomic_node_fixture_for_issuers(None);
+    fixture.transaction.validate().unwrap();
+    fixture
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn install_root_swap_fixture(
+    store: &NodeStore,
+    issuers: [String; 2],
+) -> UnsignedAtomicSwapTransaction {
+    let fixture = atomic_node_fixture_for_issuers(Some(issuers));
+    let mut ledger = store.read_ledger().unwrap();
+    ledger.asset_definitions = fixture.ledger.asset_definitions;
+    ledger.nav_proof_profiles = fixture.ledger.nav_proof_profiles;
+    ledger.nav_assets = fixture.ledger.nav_assets;
+    ledger.market_ops_policies = fixture.ledger.market_ops_policies;
+    ledger.market_ops_envelopes = fixture.ledger.market_ops_envelopes;
+    store.write_ledger(&ledger).unwrap();
+    let mut governance = store.read_governance().unwrap();
+    governance.apply(atomic_node_activation_amendment(1));
+    store.write_governance(&governance).unwrap();
+    let mut swap = fixture.transaction.unsigned;
+    swap.genesis_hash = genesis_hash(&store.read_genesis().unwrap());
+    swap
+}
+
+fn atomic_node_fixture_for_issuers(issuers: Option<[String; 2]>) -> AtomicNodeFixture {
     let genesis = Genesis::new("postfiat-local");
     let owner_0_key = ml_dsa_65_keygen().expect("owner 0 key");
     let owner_1_key = ml_dsa_65_keygen().expect("owner 1 key");
@@ -241,8 +268,12 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     let owner_0 = address_from_public_key(&owner_0_key.public_key);
     let owner_1 = address_from_public_key(&owner_1_key.public_key);
     let bystander = address_from_public_key(&bystander_key.public_key);
-    let issuer_0 = address_from_public_key(&issuer_0_key.public_key);
-    let issuer_1 = address_from_public_key(&issuer_1_key.public_key);
+    let [issuer_0, issuer_1] = issuers.unwrap_or_else(|| {
+        [
+            address_from_public_key(&issuer_0_key.public_key),
+            address_from_public_key(&issuer_1_key.public_key),
+        ]
+    });
     let asset_a =
         AssetDefinition::new(&genesis.chain_id, &issuer_0, "NODEA", 1, 6).expect("asset a");
     let asset_b =
@@ -414,7 +445,6 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     transaction.authorization_1.signature_hex = bytes_to_hex(
         &ml_dsa_65_sign(&owner_1_key.private_key, &signing_bytes).expect("sign owner 1"),
     );
-    assert!(transaction.validate().is_ok());
     AtomicNodeFixture {
         genesis,
         ledger,
