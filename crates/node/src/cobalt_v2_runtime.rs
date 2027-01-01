@@ -436,7 +436,8 @@ pub struct CobaltV2Node<'a> {
     in_flight_texts: BTreeMap<Digest, SocketAddr>,
     last_text: Option<Digest>,
     traffic: Traffic,
-    /// Called synchronously after directory fsync, before any batch dispatch.
+    /// Called synchronously after a full snapshot commit's directory fsync,
+    /// before any batch dispatch (not invoked for 88-byte `FinalXOnly` sidecar writes).
     pub after_commit_before_send: Option<CommitHook<'a>>,
 }
 
@@ -728,6 +729,15 @@ impl<'a> CobaltV2Node<'a> {
                 let (outcome, dropped_hashes) = self.engine.apply_prepared_mark_and_prune(prepared);
                 debug_assert_eq!(outcome, PruneOutcome::Unchanged);
                 debug_assert!(dropped_hashes.is_empty());
+                Ok(())
+            }
+            PreparedPersistence::FinalXOnly(final_x) => {
+                self.halted = true;
+                self.store.commit_final_x(*final_x)?;
+                let (outcome, dropped_hashes) = self.engine.apply_prepared_mark_and_prune(prepared);
+                debug_assert_eq!(outcome, PruneOutcome::Unchanged);
+                debug_assert!(dropped_hashes.is_empty());
+                self.halted = false;
                 Ok(())
             }
             PreparedPersistence::Commit => {
@@ -5961,6 +5971,301 @@ mod tests {
             Some(4 * STEP)
         );
         assert_eq!(reopened.engine().stored_state().final_x_ms, Some(x_due));
+        assert!(reopened.engine().supports(&p16));
+    }
+
+    #[test]
+    fn final_x_only_block_writes_constant_sidecar_bytes_at_0_50_100_slots() {
+        use postfiat_storage::cobalt_v2_store::FINAL_X_RECORD_BYTES;
+        assert_eq!(FINAL_X_RECORD_BYTES, 88);
+
+        let (owner, remote) = (signer(96), signer(97));
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = remote_config(&owner, &remote);
+            cfg.view = TrustView::new(
+                cfg.view.chain.clone(),
+                id(&owner),
+                1,
+                1,
+                vec![EssentialSubset::new(vec![id(&remote)], 0, 1).unwrap()],
+            )
+            .unwrap();
+            cfg.genesis.catalog.switches.insert("flag".into(), false);
+            cfg
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let chain = node.engine().view_for_slot(1).chain.clone();
+
+        let mut prev = node.engine().slot_state().previous;
+        let mut next_slot = 1u64;
+        let mut current_z = STEP;
+        let mut current_x = current_z;
+        node.mark_block_final_and_prune_at(current_x, current_z, [])
+            .unwrap();
+
+        let mut per_block_bytes = Vec::new();
+        let mut snapshot_sizes = Vec::new();
+        for target_slots in [0usize, 50, 100] {
+            let mut newly_listed = Vec::new();
+            while node.engine().stored_state().pruned_slots.len() + newly_listed.len()
+                < target_slots
+            {
+                let k = next_slot;
+                next_slot += 1;
+                current_z += STEP;
+                current_x = current_x.max(current_z);
+                let a = Amendment {
+                    chain: chain.clone(),
+                    slot: k,
+                    previous: prev,
+                    body: AmendmentBody::RuleSwitch {
+                        name: "flag".into(),
+                        enabled: k % 2 == 1,
+                    },
+                };
+                let d = a.digest().unwrap();
+                let v = Value {
+                    amendment_digest: d,
+                    time: current_z,
+                };
+                node.propose(a).unwrap();
+                let accept = encoded(
+                    &remote,
+                    k,
+                    MessageBody::Accept {
+                        amendment_digest: d,
+                        time: current_z,
+                    },
+                );
+                let vfin = encoded(&remote, k, MessageBody::ValueFinish { round: 0, value: v });
+                let bfin = encoded(
+                    &remote,
+                    k,
+                    MessageBody::BinaryFinish {
+                        cob10_round: 0,
+                        round: 0,
+                        bit: true,
+                    },
+                );
+                node.change(|e| {
+                    let mut out = e.receive(&accept)?;
+                    out.extend(e.receive(&vfin)?);
+                    out.extend(e.receive(&bfin)?);
+                    Ok(out)
+                })
+                .unwrap();
+                assert_eq!(node.engine().ratified().get(&k), Some(&v));
+                newly_listed.push((k, v));
+                prev = d;
+            }
+            if !newly_listed.is_empty() {
+                node.mark_block_final_and_prune_at(current_x, current_z, newly_listed)
+                    .unwrap();
+            }
+            assert_eq!(
+                node.engine().stored_state().pruned_slots.len(),
+                target_slots
+            );
+            let snap_bytes_before = std::fs::read(dir.path().join("cobalt-v2.snapshot")).unwrap();
+            let snap_len = snap_bytes_before.len() as u64;
+            let snap_hash_before = sha3_256_bytes(&snap_bytes_before);
+            snapshot_sizes.push(snap_len);
+
+            // Advance 5 blocks where only final_x_ms changes (z_ms and listed unchanged).
+            // Each block must write only the 88-byte sidecar while leaving cobalt-v2.snapshot untouched.
+            let mut checkpoint_writes = Vec::new();
+            let t0 = Instant::now();
+            for _ in 0..5 {
+                current_x += 250;
+                let before_metrics = node.engine().metrics();
+                let before_written = node.store_written_bytes();
+                node.mark_block_final_and_prune_at(current_x, current_z, [])
+                    .unwrap();
+                let delta = node.store_written_bytes() - before_written;
+                assert_eq!(
+                    delta, 88,
+                    "at {target_slots} finished slots (snapshot={snap_len} B): final_x-only block must write exact 88 B, got {delta} B"
+                );
+                assert_eq!(
+                    std::fs::metadata(dir.path().join("cobalt-v2.final-x"))
+                        .unwrap()
+                        .len(),
+                    88
+                );
+                assert_eq!(node.engine().metrics(), before_metrics);
+                checkpoint_writes.push(delta);
+            }
+            let elapsed_us = t0.elapsed().as_micros();
+            assert_eq!(
+                sha3_256_bytes(&std::fs::read(dir.path().join("cobalt-v2.snapshot")).unwrap()),
+                snap_hash_before,
+                "cobalt-v2.snapshot must remain byte-for-byte unchanged across FinalXOnly updates"
+            );
+            eprintln!(
+                "FINAL_X_CHECKPOINT slots={target_slots} snapshot_bytes={snap_len} per_block_written={checkpoint_writes:?} total_5_blocks_us={elapsed_us}"
+            );
+            per_block_bytes.push((target_slots, snap_len, checkpoint_writes));
+
+            // Cold restart must restore the exact StoredState including the latest final_x_ms.
+            let expected = node.engine().stored_state();
+            assert_eq!(expected.final_x_ms, Some(current_x));
+            drop(node);
+            node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+            assert_eq!(node.engine().stored_state(), expected);
+        }
+
+        // Confirm the underlying snapshot truly grew across 0 -> 50 -> 100 finished slots
+        // while every advancing final_x-only block stayed constant at 88 B.
+        assert!(
+            snapshot_sizes[0] < snapshot_sizes[1] && snapshot_sizes[1] < snapshot_sizes[2],
+            "snapshot sizes must grow with finished slots: {:?}",
+            per_block_bytes
+        );
+        for (slots, snap_len, _) in &per_block_bytes {
+            assert!(
+                *snap_len > 88 * 10,
+                "at {slots} slots snapshot ({snap_len} B) must be much larger than 88 B sidecar"
+            );
+        }
+
+        // Standalone mark_block_final_at (Control::MarkBlockFinal path) also uses the 88 B sidecar.
+        current_x += 250;
+        let before = node.store_written_bytes();
+        node.mark_block_final_at(current_x, current_z, []).unwrap();
+        assert_eq!(node.store_written_bytes() - before, 88);
+        let expected = node.engine().stored_state();
+        drop(node);
+        let mut reopened =
+            CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(reopened.engine().stored_state(), expected);
+
+        // Failed commit_final_x (pre-existing cobalt-v2.final-x.tmp) must halt the node
+        // without mutating live final_x_ms.
+        std::fs::write(dir.path().join("cobalt-v2.final-x.tmp"), b"collision").unwrap();
+        assert!(reopened
+            .mark_block_final_and_prune_at(current_x + 250, current_z, [])
+            .is_err());
+        assert_eq!(reopened.engine().stored_state().final_x_ms, Some(current_x));
+        let _ = std::fs::remove_file(dir.path().join("cobalt-v2.final-x.tmp"));
+        assert!(
+            reopened
+                .mark_block_final_at(current_x + 250, current_z, [])
+                .is_err(),
+            "halted node must refuse further calls until reload"
+        );
+    }
+
+    #[test]
+    fn final_x_only_escalates_to_full_commit_when_yes_activation_triggers_and_stays_88b_otherwise()
+    {
+        use postfiat_consensus_cobalt::v2::slots::PQ_MAX_PROOFS_SETTING;
+        let owner = signer(98);
+        let dir = tempfile::tempdir().unwrap();
+        let w = 4 * STEP;
+        let d = 8 * STEP;
+        let make_cfg = || {
+            let mut cfg = config(&owner);
+            cfg.genesis.find_delay_ms = w;
+            cfg.genesis.rule_switch_delay_ms = d;
+            cfg.genesis.catalog = RuleCatalog::built_in_with_pq_quota(4, 4_080).unwrap();
+            cfg.genesis.catalog.switches.insert("upgrade".into(), false);
+            cfg
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let chain = node.engine().view_for_slot(1).chain.clone();
+
+        // Slot 1: RuleSwitch at T1 = 2*STEP (held until a final block has X >= T1 + W + D).
+        let sw = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::RuleSwitch {
+                name: "upgrade".into(),
+                enabled: true,
+            },
+        };
+        let d1 = sw.digest().unwrap();
+        let v1 = Value {
+            amendment_digest: d1,
+            time: 2 * STEP,
+        };
+        node.propose(sw.clone()).unwrap();
+        node.operator_yes(sw).unwrap();
+        node.tick(2 * STEP).unwrap();
+        node.deliver_binary_coin(1, 0, 0, true).unwrap();
+        assert_eq!(node.engine().ratified().get(&1), Some(&v1));
+
+        // Slot 2: PQ proofs 4 -> 8 at T2 = 3*STEP (held behind Slot 1 RuleSwitch until X >= T1 + W + D).
+        let p8 = Amendment {
+            chain: chain.clone(),
+            slot: 2,
+            previous: d1,
+            body: AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: 8,
+            },
+        };
+        let d2 = p8.digest().unwrap();
+        let v2 = Value {
+            amendment_digest: d2,
+            time: 3 * STEP,
+        };
+        node.propose(p8.clone()).unwrap();
+        node.operator_yes(p8).unwrap();
+        node.tick(3 * STEP).unwrap();
+        node.deliver_binary_coin(2, 0, 0, true).unwrap();
+        assert_eq!(node.engine().ratified().get(&2), Some(&v2));
+
+        // Queue operator_yes for Slot 3 (PQ proofs 8 -> 16): ineligible until X >= T1 + W + D.
+        let p16 = Amendment {
+            chain,
+            slot: 3,
+            previous: d2,
+            body: AmendmentBody::Setting {
+                name: PQ_MAX_PROOFS_SETTING.into(),
+                value: 16,
+            },
+        };
+        node.operator_yes(p16.clone()).unwrap();
+        assert!(!node.engine().supports(&p16));
+
+        // List Slots 1 & 2 at z = 3*STEP, x = 3*STEP + w (< T1 + W + D).
+        node.mark_block_final_and_prune_at(3 * STEP + w, 3 * STEP, [(1, v1), (2, v2)])
+            .unwrap();
+        assert!(!node.engine().supports(&p16));
+
+        // Advancing x BEFORE activation (z unchanged) uses the 88-byte sidecar.
+        let x_due = 2 * STEP + w + d;
+        let before_pre = node.store_written_bytes();
+        node.mark_block_final_and_prune_at(x_due - 1, 3 * STEP, [])
+            .unwrap();
+        assert_eq!(node.store_written_bytes() - before_pre, 88);
+        assert_eq!(
+            std::fs::metadata(dir.path().join("cobalt-v2.final-x"))
+                .unwrap()
+                .len(),
+            88
+        );
+        assert!(!node.engine().supports(&p16));
+
+        // Crossing x == T1 + W + D with z UNCHANGED and queued operator_yes MUST
+        // escalate to a full snapshot commit (NOT 88 B sidecar) and persist activation!
+        let before_act = node.store_written_bytes();
+        node.mark_block_final_and_prune_at(x_due, 3 * STEP, [])
+            .unwrap();
+        assert!(
+            node.store_written_bytes() - before_act > 88,
+            "crossing in-force boundary with queued operator_yes must perform full snapshot commit"
+        );
+        assert!(!dir.path().join("cobalt-v2.final-x").exists());
+        assert!(node.engine().supports(&p16));
+
+        // Cold restart preserves activated Slot 3 support and exact final_x_ms.
+        let expected = node.engine().stored_state();
+        drop(node);
+        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(reopened.engine().stored_state(), expected);
         assert!(reopened.engine().supports(&p16));
     }
 }

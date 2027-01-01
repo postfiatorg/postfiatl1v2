@@ -10,10 +10,16 @@ use std::path::{Path, PathBuf};
 
 const SNAPSHOT: &str = "cobalt-v2.snapshot";
 const TEMP: &str = "cobalt-v2.snapshot.tmp";
+const FINAL_X: &str = "cobalt-v2.final-x";
+const FINAL_X_TEMP: &str = "cobalt-v2.final-x.tmp";
 const LOCK: &str = "cobalt-v2.lock";
 const MAGIC_V4: &[u8] = b"PFT-Cobalt-v2\x04";
 const MAGIC: &[u8] = b"PFT-Cobalt-v2\x05";
+const FINAL_X_MAGIC: &[u8] = b"PFT-Cobalt-v2-X\x01";
 const CHECKSUM: usize = 32;
+/// Fixed serialized byte size of an atomic `cobalt-v2.final-x` record:
+/// 16-byte magic + 32-byte bound snapshot checksum + 8-byte `final_block_x` + 32-byte checksum.
+pub const FINAL_X_RECORD_BYTES: usize = 16 + CHECKSUM + 8 + CHECKSUM;
 
 /// Storage representation of an Appendix A value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,7 +303,11 @@ pub struct CobaltV2DiskStore {
     root: PathBuf,
     lock: File,
     fresh: bool,
+    poisoned: bool,
     written_bytes: u64,
+    last_snapshot_checksum: Option<[u8; CHECKSUM]>,
+    last_snapshot_has_final_z: bool,
+    last_final_x: Option<u64>,
 }
 
 fn ensure_directory(path: &Path) -> io::Result<()> {
@@ -316,31 +326,96 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
-fn load_snapshot_from(root: &Path) -> io::Result<Option<CobaltV2Snapshot>> {
-    let bytes = match fs::read(root.join(SNAPSHOT)) {
+struct LoadedSnapshot {
+    snapshot: CobaltV2Snapshot,
+    checksum: [u8; CHECKSUM],
+    stale_final_x: bool,
+}
+
+fn read_final_x_record(root: &Path) -> io::Result<Option<([u8; CHECKSUM], u64)>> {
+    let bytes = match fs::read(root.join(FINAL_X)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let (data, checksum) = bytes.split_at(
+    if bytes.len() != FINAL_X_RECORD_BYTES {
+        return Err(invalid_snapshot());
+    }
+    let (data, checksum) = bytes.split_at(FINAL_X_RECORD_BYTES - CHECKSUM);
+    if Sha3_256::digest(data)[..] != *checksum {
+        return Err(invalid_snapshot());
+    }
+    let body = data
+        .strip_prefix(FINAL_X_MAGIC)
+        .ok_or_else(invalid_snapshot)?;
+    let bound_checksum: [u8; CHECKSUM] = body[..CHECKSUM]
+        .try_into()
+        .map_err(|_| invalid_snapshot())?;
+    let final_x = u64::from_be_bytes(
+        body[CHECKSUM..CHECKSUM + 8]
+            .try_into()
+            .map_err(|_| invalid_snapshot())?,
+    );
+    Ok(Some((bound_checksum, final_x)))
+}
+
+fn load_snapshot_with_meta(root: &Path) -> io::Result<Option<LoadedSnapshot>> {
+    let bytes = match fs::read(root.join(SNAPSHOT)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // An orphaned sidecar (even a dangling symlink) without a snapshot is corrupt state; fail closed.
+            match fs::symlink_metadata(root.join(FINAL_X)) {
+                Ok(_) => return Err(invalid_snapshot()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let (data, checksum_slice) = bytes.split_at(
         bytes
             .len()
             .checked_sub(CHECKSUM)
             .ok_or_else(invalid_snapshot)?,
     );
-    if Sha3_256::digest(data)[..] != *checksum {
+    let computed: [u8; CHECKSUM] = Sha3_256::digest(data).into();
+    if computed[..] != *checksum_slice {
         return Err(invalid_snapshot());
     }
-    if let Some(body) = data.strip_prefix(MAGIC) {
-        CobaltV2Snapshot::decode_binary(body).map(Some)
+    let mut snapshot = if let Some(body) = data.strip_prefix(MAGIC) {
+        CobaltV2Snapshot::decode_binary(body)?
     } else if data.starts_with(MAGIC_V4) {
-        Err(io::Error::new(
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported Cobalt v2 snapshot format v4 (missing final_block_x); format v5 required",
-        ))
+        ));
     } else {
-        Err(invalid_snapshot())
+        return Err(invalid_snapshot());
+    };
+    let mut stale_final_x = false;
+    if let Some((bound_checksum, sidecar_x)) = read_final_x_record(root)? {
+        if bound_checksum == computed {
+            if snapshot.final_block_z.is_none()
+                || snapshot.final_block_x.is_some_and(|prev| sidecar_x < prev)
+            {
+                return Err(invalid_snapshot());
+            }
+            snapshot.final_block_x = Some(sidecar_x);
+        } else {
+            // Crash between renaming a newer full snapshot and removing the
+            // old sidecar; the newer snapshot already carries the latest X.
+            stale_final_x = true;
+        }
     }
+    Ok(Some(LoadedSnapshot {
+        snapshot,
+        checksum: computed,
+        stale_final_x,
+    }))
+}
+
+fn load_snapshot_from(root: &Path) -> io::Result<Option<CobaltV2Snapshot>> {
+    Ok(load_snapshot_with_meta(root)?.map(|loaded| loaded.snapshot))
 }
 
 impl CobaltV2DiskStore {
@@ -368,15 +443,15 @@ impl CobaltV2DiskStore {
         // directory lock disappears on crash, unlike an empty lock file.
         let directory = File::open(&root)?;
         directory.try_lock()?;
-        let lock = if fresh {
-            for name in [SNAPSHOT, LOCK] {
+        let (lock, loaded) = if fresh {
+            for name in [SNAPSHOT, LOCK, FINAL_X] {
                 match fs::symlink_metadata(root.join(name)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                     Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
                 }
             }
-            directory
+            (directory, None)
         } else {
             // Check any existing snapshot format/integrity before creating a
             // missing lock file or deleting a leftover `.tmp`, so a refused
@@ -384,33 +459,56 @@ impl CobaltV2DiskStore {
             match File::options().write(true).open(root.join(LOCK)) {
                 Ok(lock) => {
                     lock.try_lock()?;
-                    load_snapshot_from(&root)?;
-                    lock
+                    let loaded = load_snapshot_with_meta(&root)?;
+                    (lock, loaded)
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    load_snapshot_from(&root)?;
+                    // Validate format/integrity before creating LOCK so a refused
+                    // v4 directory stays untouched, then reload under the exclusive lock.
+                    load_snapshot_with_meta(&root)?;
                     let lock = File::options()
                         .create(true)
                         .truncate(false)
                         .write(true)
                         .open(root.join(LOCK))?;
                     lock.try_lock()?;
-                    lock
+                    let loaded = load_snapshot_with_meta(&root)?;
+                    (lock, loaded)
                 }
                 Err(e) => return Err(e),
             }
         };
+        let stale_final_x = loaded.as_ref().is_some_and(|l| l.stale_final_x);
         let store = Self {
             root,
             lock,
             fresh,
+            poisoned: false,
             written_bytes: 0,
+            last_snapshot_checksum: loaded.as_ref().map(|l| l.checksum),
+            last_snapshot_has_final_z: loaded
+                .as_ref()
+                .is_some_and(|l| l.snapshot.final_block_z.is_some()),
+            last_final_x: loaded.and_then(|l| l.snapshot.final_block_x),
         };
         // Never promote a temporary file, even one with a valid checksum.
-        match fs::remove_file(store.root.join(TEMP)) {
-            Ok(()) => File::open(&store.root)?.sync_all()?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        let mut cleaned = false;
+        for name in [TEMP, FINAL_X_TEMP] {
+            match fs::remove_file(store.root.join(name)) {
+                Ok(()) => cleaned = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if stale_final_x {
+            match fs::remove_file(store.root.join(FINAL_X)) {
+                Ok(()) => cleaned = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if cleaned {
+            File::open(&store.root)?.sync_all()?;
         }
         Ok(store)
     }
@@ -432,16 +530,29 @@ impl CobaltV2DiskStore {
     /// Replace every field in one transaction. This is also the compaction
     /// operation after the engine drops obsolete mail under COB-19 (4).
     pub fn commit(&mut self, snapshot: &CobaltV2Snapshot) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "Cobalt v2 disk store commit failed previously; reopen required",
+            ));
+        }
         let mut data = MAGIC.to_vec();
         snapshot.encode_binary(&mut data)?;
-        let checksum = Sha3_256::digest(&data);
-        self.replace(|file| {
-            file.write_all(&data)?;
-            file.write_all(&checksum)
-        })?;
+        let checksum: [u8; CHECKSUM] = Sha3_256::digest(&data).into();
+        self.replace_path(
+            TEMP,
+            SNAPSHOT,
+            |file| {
+                file.write_all(&data)?;
+                file.write_all(&checksum)
+            },
+            true,
+        )?;
         self.written_bytes = self
             .written_bytes
             .saturating_add((data.len() + checksum.len()) as u64);
+        self.last_snapshot_checksum = Some(checksum);
+        self.last_snapshot_has_final_z = snapshot.final_block_z.is_some();
+        self.last_final_x = snapshot.final_block_x;
         if self.fresh {
             // The snapshot alone is already a claim and can be reopened.
             // Keep the directory locked until the permanent lock takes over.
@@ -451,23 +562,81 @@ impl CobaltV2DiskStore {
             self.lock = lock;
             self.fresh = false;
         }
+        self.poisoned = false;
         Ok(())
     }
 
-    fn replace(&self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-        let temp = self.root.join(TEMP);
+    /// Atomically persist an updated `final_block_x` in the 88-byte sidecar
+    /// file bound to the current durable snapshot checksum, avoiding a full
+    /// snapshot rewrite when only `final_block_x` advances on a final block.
+    pub fn commit_final_x(&mut self, final_x: u64) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "Cobalt v2 disk store commit failed previously; reopen required",
+            ));
+        }
+        let Some(snap_checksum) = self.last_snapshot_checksum else {
+            return Err(invalid_snapshot());
+        };
+        if self.fresh
+            || !self.last_snapshot_has_final_z
+            || self.last_final_x.is_some_and(|prev| final_x < prev)
+        {
+            return Err(invalid_snapshot());
+        }
+        let mut record = [0u8; FINAL_X_RECORD_BYTES];
+        record[..16].copy_from_slice(FINAL_X_MAGIC);
+        record[16..16 + CHECKSUM].copy_from_slice(&snap_checksum);
+        record[16 + CHECKSUM..16 + CHECKSUM + 8].copy_from_slice(&final_x.to_be_bytes());
+        let checksum = Sha3_256::digest(&record[..FINAL_X_RECORD_BYTES - CHECKSUM]);
+        record[FINAL_X_RECORD_BYTES - CHECKSUM..].copy_from_slice(&checksum);
+        self.replace_path(FINAL_X_TEMP, FINAL_X, |file| file.write_all(&record), false)?;
+        self.written_bytes = self
+            .written_bytes
+            .saturating_add(FINAL_X_RECORD_BYTES as u64);
+        self.last_final_x = Some(final_x);
+        self.poisoned = false;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn replace(&mut self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        self.replace_path(TEMP, SNAPSHOT, write, true)
+    }
+
+    fn replace_path(
+        &mut self,
+        temp_name: &str,
+        target_name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        remove_final_x: bool,
+    ) -> io::Result<()> {
+        let temp = self.root.join(temp_name);
         let result = (|| {
             let mut file = File::create_new(&temp)?;
             write(&mut file)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp, self.root.join(SNAPSHOT))
+            fs::rename(&temp, self.root.join(target_name))
         })();
         if let Err(e) = result {
             let _ = fs::remove_file(&temp);
             return Err(e);
         }
-        File::open(&self.root)?.sync_all()
+        // Disk now holds the renamed target; poison the handle until the
+        // caller updates cached metadata and clears `self.poisoned`.
+        self.poisoned = true;
+        // Barrier: make the renamed target durable before removing any old
+        // sidecar so a crash cannot persist the unlink without the new snapshot.
+        File::open(&self.root)?.sync_all()?;
+        if remove_final_x {
+            match fs::remove_file(self.root.join(FINAL_X)) {
+                Ok(()) => File::open(&self.root)?.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -806,5 +975,205 @@ mod tests {
         s.last_pruned_check = Some(15_000);
         dir.open().commit(&s).unwrap();
         assert_eq!(dir.open().load().unwrap(), s);
+    }
+
+    #[test]
+    fn final_x_sidecar_persists_across_reopen_supersedes_on_commit_and_fails_closed_on_corruption()
+    {
+        assert_eq!(FINAL_X_RECORD_BYTES, 88);
+        let dir = Directory::new();
+
+        // 1. Fresh store refuses commit_final_x before first snapshot commit.
+        let mut store = CobaltV2DiskStore::create_new(&dir.0).unwrap();
+        assert_eq!(
+            store.commit_final_x(30_000).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 2. Snapshot without final_block_z refuses commit_final_x.
+        let mut snap = CobaltV2Snapshot {
+            views: vec![vec![1, 2]],
+            ..Default::default()
+        };
+        store.commit(&snap).unwrap();
+        assert_eq!(
+            store.commit_final_x(30_000).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. Snapshot with final_block_z allows monotonic commit_final_x of exact 88 bytes.
+        snap.final_block_z = Some(30_000);
+        snap.final_block_x = Some(30_000);
+        store.commit(&snap).unwrap();
+        let snap_bytes_before = fs::read(dir.0.join(SNAPSHOT)).unwrap();
+        let before = store.written_bytes();
+        store.commit_final_x(30_250).unwrap();
+        assert_eq!(store.written_bytes() - before, 88);
+        assert_eq!(fs::metadata(dir.0.join(FINAL_X)).unwrap().len(), 88);
+        assert_eq!(fs::read(dir.0.join(SNAPSHOT)).unwrap(), snap_bytes_before);
+        // Monotonic guard rejects decreasing final_x.
+        assert_eq!(
+            store.commit_final_x(30_200).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Second advance updates sidecar in place and persists across cold reopen.
+        store.commit_final_x(30_500).unwrap();
+        assert_eq!(store.written_bytes() - before, 176);
+        assert_eq!(fs::metadata(dir.0.join(FINAL_X)).unwrap().len(), 88);
+        drop(store);
+
+        let reopened = CobaltV2DiskStore::open_existing(&dir.0).unwrap();
+        let mut expected = snap.clone();
+        expected.final_block_x = Some(30_500);
+        assert_eq!(reopened.load_existing().unwrap().unwrap(), expected);
+        assert!(CobaltV2DiskStore::create_new(&dir.0).is_err());
+
+        // 4. Subsequent full commit removes sidecar and supersedes final_block_x.
+        let sidecar_bytes_from_snap1 = fs::read(dir.0.join(FINAL_X)).unwrap();
+        let mut reopened = reopened;
+        let mut snap2 = expected.clone();
+        snap2.final_block_z = Some(45_000);
+        snap2.final_block_x = Some(45_100);
+        reopened.commit(&snap2).unwrap();
+        assert!(!dir.0.join(FINAL_X).exists());
+        drop(reopened);
+
+        // 5. Simulated crash after renaming snap2 before deleting old snap1 sidecar:
+        // stale sidecar bound to snap1's checksum must be ignored & cleaned up on reopen.
+        fs::write(dir.0.join(FINAL_X), &sidecar_bytes_from_snap1).unwrap();
+        fs::write(dir.0.join(FINAL_X_TEMP), b"torn-temp").unwrap();
+        let after_crash = CobaltV2DiskStore::open_existing(&dir.0).unwrap();
+        assert_eq!(after_crash.load_existing().unwrap().unwrap(), snap2);
+        assert!(!dir.0.join(FINAL_X).exists());
+        assert!(!dir.0.join(FINAL_X_TEMP).exists());
+        drop(after_crash);
+
+        // 6. Corrupted sidecar (bit flip, truncation, oversized, bad magic, decreasing x)
+        // all fail closed on reopen.
+        let mut store = CobaltV2DiskStore::open_existing(&dir.0).unwrap();
+        store.commit_final_x(45_400).unwrap();
+        let snap2_bytes = fs::read(dir.0.join(SNAPSHOT)).unwrap();
+        let snap2_checksum: [u8; CHECKSUM] = snap2_bytes[snap2_bytes.len() - CHECKSUM..]
+            .try_into()
+            .unwrap();
+        drop(store);
+        let good_sidecar = fs::read(dir.0.join(FINAL_X)).unwrap();
+
+        let make_valid_sidecar = |magic: &[u8; 16], bound: [u8; CHECKSUM], x: u64| {
+            let mut rec = [0u8; FINAL_X_RECORD_BYTES];
+            rec[..16].copy_from_slice(magic);
+            rec[16..16 + CHECKSUM].copy_from_slice(&bound);
+            rec[16 + CHECKSUM..16 + CHECKSUM + 8].copy_from_slice(&x.to_be_bytes());
+            let cs = Sha3_256::digest(&rec[..FINAL_X_RECORD_BYTES - CHECKSUM]);
+            rec[FINAL_X_RECORD_BYTES - CHECKSUM..].copy_from_slice(&cs);
+            rec.to_vec()
+        };
+        let mut flipped = good_sidecar.clone();
+        flipped[FINAL_X_RECORD_BYTES - 1] ^= 0x80;
+        let mut oversized = good_sidecar.clone();
+        oversized.push(0);
+        let bad_magic = make_valid_sidecar(b"PFT-Cobalt-v2-X\x02", snap2_checksum, 45_500);
+        let regressed_x = make_valid_sidecar(b"PFT-Cobalt-v2-X\x01", snap2_checksum, 45_000);
+        for variant in [
+            flipped,
+            good_sidecar[..FINAL_X_RECORD_BYTES - 1].to_vec(),
+            oversized,
+            bad_magic,
+            regressed_x,
+        ] {
+            fs::write(dir.0.join(FINAL_X), &variant).unwrap();
+            assert_eq!(
+                CobaltV2DiskStore::open_existing(&dir.0)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
+        }
+        // Restore good sidecar and verify reopen succeeds again.
+        fs::write(dir.0.join(FINAL_X), &good_sidecar).unwrap();
+        let mut store = CobaltV2DiskStore::open_existing(&dir.0).unwrap();
+
+        // 7. Post-rename error (e.g. removing FINAL_X fails after SNAPSHOT rename)
+        // poisons the store so stale cached metadata can never be reused for commit_final_x.
+        let mut snap3 = snap2.clone();
+        snap3.final_block_x = Some(45_600);
+        fs::remove_file(dir.0.join(FINAL_X)).unwrap();
+        fs::create_dir(dir.0.join(FINAL_X)).unwrap();
+        assert!(
+            store.commit(&snap3).is_err(),
+            "remove_file on directory FINAL_X must fail after snapshot rename"
+        );
+        fs::remove_dir(dir.0.join(FINAL_X)).unwrap();
+        assert!(
+            store.commit_final_x(45_700).is_err(),
+            "poisoned store must refuse subsequent commit_final_x until reopen"
+        );
+        assert!(
+            store.commit(&snap3).is_err(),
+            "poisoned store must refuse subsequent commit until reopen"
+        );
+        drop(store);
+        let recovered = CobaltV2DiskStore::open_existing(&dir.0).unwrap();
+        assert_eq!(recovered.load_existing().unwrap().unwrap(), snap3);
+        drop(recovered);
+
+        // 8. Valid-checksum sidecar bound to a snapshot with final_block_z == None fails closed.
+        let no_z_dir = Directory::new();
+        let mut no_z_store = CobaltV2DiskStore::create_new(&no_z_dir.0).unwrap();
+        let no_z_snap = CobaltV2Snapshot {
+            views: vec![vec![1, 2]],
+            ..Default::default()
+        };
+        no_z_store.commit(&no_z_snap).unwrap();
+        let no_z_bytes = fs::read(no_z_dir.0.join(SNAPSHOT)).unwrap();
+        let no_z_cs: [u8; CHECKSUM] = no_z_bytes[no_z_bytes.len() - CHECKSUM..]
+            .try_into()
+            .unwrap();
+        drop(no_z_store);
+        fs::write(
+            no_z_dir.0.join(FINAL_X),
+            make_valid_sidecar(b"PFT-Cobalt-v2-X\x01", no_z_cs, 30_000),
+        )
+        .unwrap();
+        assert_eq!(
+            CobaltV2DiskStore::open_existing(&no_z_dir.0)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+
+        // 9. Orphaned sidecar without snapshot fails closed and blocks create_new.
+        let orphan_dir = Directory::new();
+        fs::create_dir_all(&orphan_dir.0).unwrap();
+        fs::write(orphan_dir.0.join(FINAL_X), &sidecar_bytes_from_snap1).unwrap();
+        assert_eq!(
+            CobaltV2DiskStore::open(&orphan_dir.0)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(
+            CobaltV2DiskStore::create_new(&orphan_dir.0)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+
+        // 10. Legacy v4 directory with sidecar + temp stays completely untouched on refusal.
+        let v4_dir = Directory::new();
+        fs::create_dir_all(&v4_dir.0).unwrap();
+        let mut v4_data = MAGIC_V4.to_vec();
+        v4_data.extend_from_slice(&[0u8; 16]);
+        let v4_cs = Sha3_256::digest(&v4_data);
+        v4_data.extend_from_slice(&v4_cs);
+        fs::write(v4_dir.0.join(SNAPSHOT), &v4_data).unwrap();
+        fs::write(v4_dir.0.join(FINAL_X), &sidecar_bytes_from_snap1).unwrap();
+        fs::write(v4_dir.0.join(FINAL_X_TEMP), b"leave-me").unwrap();
+        let err = CobaltV2DiskStore::open_existing(&v4_dir.0).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("v4"));
+        assert!(!v4_dir.0.join(LOCK).exists());
+        assert!(v4_dir.0.join(FINAL_X).exists());
+        assert!(v4_dir.0.join(FINAL_X_TEMP).exists());
     }
 }
