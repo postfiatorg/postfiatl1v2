@@ -6458,3 +6458,228 @@ fn review_964_r2_point3_slot_state_apply_sets_rules_known_false_on_illegal_pq_st
         "unchanged 4 -> 4 amendment must keep rules_known = true"
     );
 }
+
+#[test]
+fn in_window_check_fast_paths_skip_reparse_and_preserve_portion_checks() {
+    use crate::v2::sync::{OpenPortion, PortionFrame};
+    use crate::v2::wire::MAX_MESSAGE_BYTES;
+
+    let mut local = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let mut peer = SlotsEngine::new(
+        uniform(1),
+        &six().keys[1],
+        &six().public,
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let t0 = 2 * STEP;
+    local.advance_time(t0);
+    peer.advance_time(t0);
+
+    // Build a multi-pair in-window CHECK from validator 2 (trusted by both local=0 and peer=1)
+    // and an out-of-window CHECK (> +2 min).
+    let pairs: Vec<(u64, Digest)> = (0..2_000u64)
+        .map(|i| {
+            let mut d = [0u8; 48];
+            d[..8].copy_from_slice(&i.to_be_bytes());
+            (1, Digest(d))
+        })
+        .collect();
+    let in_window_check = frame(
+        2,
+        0,
+        Check {
+            time: t0 + STEP,
+            pairs: pairs.clone(),
+        },
+    );
+    let out_of_window_check = frame(
+        2,
+        0,
+        Check {
+            time: t0 + MAX_FUTURE_CHECK_MS + STEP,
+            pairs,
+        },
+    );
+    let slot_vote = frame(
+        2,
+        1,
+        Init(Amendment {
+            chain: chain(),
+            slot: 1,
+            previous: START,
+            body: AmendmentBody::Setting {
+                name: "fee".into(),
+                value: 1,
+            },
+        }),
+    );
+
+    // Admit the in-window CHECK and slot vote into both engines.
+    local.receive(&in_window_check).unwrap();
+    local.receive(&slot_vote).unwrap();
+    peer.receive(&in_window_check).unwrap();
+    peer.receive(&slot_vote).unwrap();
+    assert!(peer.stored_messages().contains(&in_window_check));
+    assert!(peer.stored_messages().contains(&slot_vote));
+
+    // 1. discarded_gossip must NOT parse in-window CHECKs (fails without fast path),
+    // while still parsing and returning valid out-of-window CHECKs so peer_marks observes them.
+    let before_discard = local.metrics().parsed_frames;
+    assert!(local
+        .discarded_gossip(six().ids[1], &in_window_check)
+        .is_none());
+    assert_eq!(
+        local.metrics().parsed_frames,
+        before_discard,
+        "in-window CHECK must bypass ParsedFrame::parse in discarded_gossip"
+    );
+    let observed = local.discarded_gossip(six().ids[1], &out_of_window_check);
+    assert!(matches!(
+        observed,
+        Some(Message {
+            body: Check { time, .. },
+            ..
+        }) if time == t0 + MAX_FUTURE_CHECK_MS + STEP
+    ));
+
+    // 2. answer_get_messages_with_limit must build the canonical PORTION without reparsing stored frames.
+    let req_bytes = local.get_messages_request_for(six().ids[1]).unwrap();
+    let req_msg = Message::decode(&req_bytes, Some(&six().public[0]), &|_| true).unwrap();
+    let before_answer = peer.metrics().parsed_frames;
+    let answer = peer
+        .answer_get_messages_with_limit(&req_msg, MAX_MESSAGE_BYTES)
+        .unwrap();
+    assert_eq!(
+        peer.metrics().parsed_frames,
+        before_answer,
+        "answer_get_messages_with_limit must compute positions without reparsing stored frames"
+    );
+    assert!(
+        answer.iter().any(|o| o.frame == in_window_check)
+            && answer.iter().any(|o| o.frame == slot_vote),
+        "PORTION must include both the slot vote and the in-window CHECK"
+    );
+
+    // 3. OpenPortion::receive_portion_frame_for must take the StoredCheck fast path for the
+    // already-stored CHECK (0 parses, 0 ML-DSA verifies) while still checking keys, order, and tampering.
+    let mut open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    let mut saw_stored_check = false;
+    for (idx, item) in answer.iter().enumerate() {
+        let is_check = item.frame == in_window_check;
+        let parses_before = local.metrics().parsed_frames;
+        let sigs_before = local.metrics().sig_verifies;
+        let res = open
+            .receive_portion_frame_for(
+                &item.frame,
+                &six().public[1],
+                |sender| local.known_keys().get(&sender).map(Box::as_ref),
+                Some(&local),
+            )
+            .unwrap();
+        if is_check {
+            assert!(
+                matches!(res, PortionFrame::StoredCheck { sender, time } if sender == six().ids[2] && time == t0 + STEP),
+                "already-stored CHECK in portion should return StoredCheck (idx={idx})"
+            );
+            assert_eq!(local.metrics().parsed_frames, parses_before);
+            assert_eq!(local.metrics().sig_verifies, sigs_before);
+            saw_stored_check = true;
+        }
+    }
+    assert!(saw_stored_check);
+    assert!(open.complete());
+
+    // 4. Negative checks on OpenPortion::receive_portion_frame_for:
+    let header_two = frame(
+        1,
+        0,
+        Portion {
+            request_digest: req_msg.digest().unwrap(),
+            count: 2,
+            more: 0,
+        },
+    );
+    // (a) Missing sender key from lookup must still fail WrongSigner.
+    let mut missing_key_open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    missing_key_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert_eq!(
+        missing_key_open
+            .receive_portion_frame_for(&in_window_check, &six().public[1], |_| None, Some(&local))
+            .unwrap_err(),
+        Error::WrongSigner
+    );
+
+    // (b) Wrong sender key from lookup must fall through to full verify and fail WrongSigner.
+    let mut bad_key_open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    bad_key_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert_eq!(
+        bad_key_open
+            .receive_portion_frame_for(
+                &in_window_check,
+                &six().public[1],
+                |_| Some(&six().public[3]),
+                Some(&local),
+            )
+            .unwrap_err(),
+        Error::WrongSigner
+    );
+
+    // (c) Duplicate / non-rising position inside the same portion must still fail InvalidValueSet.
+    let mut dup_pos_open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    dup_pos_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert!(matches!(
+        dup_pos_open
+            .receive_portion_frame_for(
+                &in_window_check,
+                &six().public[1],
+                |sender| local.known_keys().get(&sender).map(Box::as_ref),
+                Some(&local),
+            )
+            .unwrap(),
+        PortionFrame::StoredCheck { .. }
+    ));
+    assert_eq!(
+        dup_pos_open
+            .receive_portion_frame_for(
+                &in_window_check,
+                &six().public[1],
+                |sender| local.known_keys().get(&sender).map(Box::as_ref),
+                Some(&local),
+            )
+            .unwrap_err(),
+        Error::InvalidValueSet
+    );
+
+    // (d) Tampered byte in the stored CHECK must fall through to full verification and fail Signature.
+    let mut tampered = in_window_check.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let mut tampered_open = OpenPortion::new(req_msg, six().ids[1]).unwrap();
+    tampered_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert!(matches!(
+        tampered_open.receive_portion_frame_for(
+            &tampered,
+            &six().public[1],
+            |sender| local.known_keys().get(&sender).map(Box::as_ref),
+            Some(&local),
+        ),
+        Err(Error::Signature(_))
+    ));
+}

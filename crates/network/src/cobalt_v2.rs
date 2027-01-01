@@ -10,6 +10,7 @@ mod tests;
 use handshake::{Handshake, Identity};
 use postfiat_consensus_cobalt::v2::{
     slots::SlotsEngine,
+    sync::PortionFrame,
     wire::{CheckedFrame, Message, MessageBody},
 };
 use postfiat_crypto_provider::{SignatureKeyPair, ML_DSA_87_PUBLIC_KEY_BYTES};
@@ -38,12 +39,21 @@ fn invalid(_: impl std::fmt::Debug) -> io::Error {
 }
 
 const QUANTUM: usize = 64 * 1024;
+const IO_BUDGET_PER_POLL: usize = 4 * 1024 * 1024;
 
 /// COB-5 (1): once a frame begins, allow at least timeout (10s) plus 1 second
 /// per 65,536 bytes of declared plaintext length to finish it.
 fn frame_total_timeout(base: Duration, declared_len: usize) -> Duration {
     let extra_secs = (declared_len as u64).div_ceil(65_536);
     base.saturating_add(Duration::from_secs(extra_secs))
+}
+
+fn extra_live_bytes(frame: &[u8], chain: &[u8], requested: bool, cfg: PeerChargeConfig) -> usize {
+    if requested || matches!(requests::kind(frame, chain), Some(20 | 22 | 24 | 26)) {
+        return 0;
+    }
+    let threshold = usize::try_from(cfg.bytes_per_point.max(1)).unwrap_or(usize::MAX);
+    frame.len().saturating_sub(threshold)
 }
 
 fn check_len(n: usize) -> io::Result<usize> {
@@ -82,6 +92,7 @@ pub fn read_frame(reader: &mut (impl Read + ?Sized)) -> io::Result<Vec<u8>> {
 pub enum PeerCharge {
     Valid,
     Duplicate,
+    DuplicateBytes(usize),
     Malformed,
     Oversized,
     BadSignature,
@@ -248,6 +259,10 @@ impl PeerChargeTracker {
         let points = match event {
             PeerCharge::Valid => cfg.valid,
             PeerCharge::Duplicate => cfg.duplicate,
+            PeerCharge::DuplicateBytes(n) => {
+                let chunks = (n as u64).div_ceil(cfg.bytes_per_point.max(1)).max(1);
+                cfg.duplicate.saturating_mul(chunks)
+            }
             PeerCharge::Malformed => cfg.malformed,
             PeerCharge::Oversized => cfg.oversized,
             PeerCharge::BadSignature => cfg.bad_signature,
@@ -445,7 +460,7 @@ impl Peer {
     }
 
     fn write_once(&mut self, now: Instant) -> io::Result<()> {
-        let mut budget = QUANTUM;
+        let mut budget = IO_BUDGET_PER_POLL;
         while budget > 0 {
             let Some(queued) = self.outgoing.front() else {
                 break;
@@ -483,26 +498,38 @@ impl Peer {
     }
 
     fn read_once(&mut self, now: Instant, buf: &mut [u8; QUANTUM]) -> io::Result<Option<Vec<u8>>> {
-        let before = self.incoming.len();
-        let frame = match self.first.take() {
-            Some(frame) => Some(frame),
-            None => self.incoming.read_with_limit(
+        if let Some(frame) = self.first.take() {
+            self.last_read = now;
+            self.frame_started = None;
+            return Ok(Some(frame));
+        }
+        let mut read_budget = IO_BUDGET_PER_POLL;
+        loop {
+            let before = self.incoming.len();
+            let frame = self.incoming.read_with_limit(
                 &mut self.stream,
                 &mut self.session,
                 buf,
                 COBALT_V2_MAX_FRAME_BYTES,
-            )?,
-        };
-        if frame.is_some() || before != self.incoming.len() {
-            self.last_read = now;
-            if frame.is_some() {
-                self.frame_started = None;
-            } else {
+            )?;
+            let after = self.incoming.len();
+            if frame.is_some() || after != before {
+                self.last_read = now;
+                if frame.is_some() {
+                    self.frame_started = None;
+                    return Ok(frame);
+                }
                 self.requests.note_peer_activity(now);
                 self.frame_started.get_or_insert(now);
+                let advanced = after.saturating_sub(before);
+                if advanced == 0 || read_budget <= advanced {
+                    return Ok(None);
+                }
+                read_budget -= advanced;
+            } else {
+                return Ok(None);
             }
         }
-        Ok(frame)
     }
 }
 
@@ -1132,18 +1159,43 @@ impl<'a> CobaltV2Transport<'a> {
             // The first live copy already paid Valid, even if another
             // connection or a requested portion delivered it first.
             PeerCharge::Duplicate if !received.repeated_live => PeerCharge::Requested,
+            PeerCharge::Duplicate if received.repeated_live => {
+                PeerCharge::DuplicateBytes(received.frame.len())
+            }
             other => other,
         };
         let stranger = !self.view_members.contains(&peer.id);
-        let result = peer.meter(
+        let now = Instant::now();
+        let extra_bytes = if matches!(event, PeerCharge::Valid) {
+            extra_live_bytes(
+                &received.frame,
+                &self.local.chain,
+                received.requested,
+                peer.charges.config(),
+            )
+        } else {
+            0
+        };
+        let mut result = peer.meter(
             event,
-            Instant::now(),
+            now,
             self.start,
             stranger.then_some((
                 &mut self.stranger_charges,
                 received.addr.ip().to_canonical(),
             )),
         );
+        if result == ChargeResult::Keep && extra_bytes > 0 {
+            result = peer.meter(
+                PeerCharge::AnswerBytes(extra_bytes),
+                now,
+                self.start,
+                stranger.then_some((
+                    &mut self.stranger_charges,
+                    received.addr.ip().to_canonical(),
+                )),
+            );
+        }
         if result == ChargeResult::ShouldDrop {
             self.peers.remove(&received.addr);
             self.charge_drops += 1;
@@ -1226,10 +1278,7 @@ impl<'a> CobaltV2Transport<'a> {
             // and large frames as individual turns for fairness.
             let mut budget = QUANTUM;
             for _ in 0..8 {
-                let mut read = p.read_once(now, &mut self.scratch);
-                if engine.is_some() && matches!(read, Ok(None)) && p.incoming.len() == PREFIX {
-                    read = p.read_once(now, &mut self.scratch);
-                }
+                let read = p.read_once(now, &mut self.scratch);
                 match read {
                     Ok(Some(frame)) => {
                         p.first_received.get_or_insert(now);
@@ -1258,14 +1307,20 @@ impl<'a> CobaltV2Transport<'a> {
                             Reply::Portion {
                                 complete,
                                 next,
-                                checked,
-                            } => {
-                                let msg = checked.message();
-                                if let MessageBody::Check { time, .. } = msg.body {
-                                    observe(msg.sender.0, time);
+                                item,
+                            } => match item {
+                                PortionFrame::Checked(checked) => {
+                                    let msg = checked.message();
+                                    if let MessageBody::Check { time, .. } = msg.body {
+                                        observe(msg.sender.0, time);
+                                    }
+                                    (None, complete, next.map(|m| *m), Some(checked))
                                 }
-                                (None, complete, next.map(|m| *m), Some(checked))
-                            }
+                                PortionFrame::StoredCheck { sender, time } => {
+                                    observe(sender.0, time);
+                                    (None, complete, next.map(|m| *m), None)
+                                }
+                            },
                             Reply::Coin(checked) => (None, false, None, Some(checked)),
                             Reply::Other => (None, false, None, None),
                         };
@@ -1281,6 +1336,10 @@ impl<'a> CobaltV2Transport<'a> {
                             }) {
                                 if let MessageBody::Check { time, .. } = msg.body {
                                     observe(msg.sender.0, time);
+                                }
+                                budget = budget.saturating_sub(frame.len());
+                                if budget == 0 {
+                                    break;
                                 }
                                 continue;
                             }
@@ -1300,14 +1359,35 @@ impl<'a> CobaltV2Transport<'a> {
                         } else {
                             PeerCharge::Valid
                         };
-                        if p.meter(
+                        let extra_bytes = if matches!(charge, PeerCharge::Valid) {
+                            extra_live_bytes(
+                                &frame,
+                                &self.local.chain,
+                                requested,
+                                p.charges.config(),
+                            )
+                        } else {
+                            0
+                        };
+                        let mut meter_res = p.meter(
                             charge,
                             now,
                             self.start,
                             (!member)
                                 .then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
-                        ) == ChargeResult::ShouldDrop
-                        {
+                        );
+                        if meter_res == ChargeResult::Keep && extra_bytes > 0 {
+                            meter_res = p.meter(
+                                PeerCharge::AnswerBytes(extra_bytes),
+                                now,
+                                self.start,
+                                (!member).then_some((
+                                    &mut self.stranger_charges,
+                                    addr.ip().to_canonical(),
+                                )),
+                            );
+                        }
+                        if meter_res == ChargeResult::ShouldDrop {
                             self.charge_drops += 1;
                             disconnected.push(addr);
                             break;

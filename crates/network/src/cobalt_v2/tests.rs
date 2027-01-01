@@ -256,7 +256,9 @@ fn slow_maximum_frame_resets_both_timers_and_stalled_partial_read_expires() {
     let start = Instant::now();
     let mut now = start;
     loop {
-        now += Duration::from_millis(20);
+        // Advance the synthetic clock enough per poll that a 64 MiB transfer
+        // spans well past the 10 s idle timers under the 4 MiB/poll budget.
+        now += Duration::from_millis(1_500);
         a.poll_at(now).unwrap();
         let received = b.poll_at(now).unwrap();
         assert!(a.peers.contains_key(&remote) && b.peers.contains_key(&other));
@@ -3154,4 +3156,188 @@ fn review_964_r2_point2a_shared_ip_prevents_penalty_laundering_and_unbanning() {
         recv2.charge_drops() >= 2
     });
     assert!(recv2.peers().next().is_none());
+}
+
+fn large_check_frame(sender_idx: usize, time: u64, pairs_count: usize) -> Vec<u8> {
+    let pairs: Vec<(u64, Digest)> = (0..pairs_count)
+        .map(|i| {
+            let mut d = [0u8; 48];
+            d[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            d[8] = sender_idx as u8;
+            (1u64, Digest(d))
+        })
+        .collect();
+    message(sender_idx, 0, MessageBody::Check { time, pairs })
+        .encode(Some(key(sender_idx)))
+        .unwrap()
+}
+
+#[test]
+fn large_portion_drains_within_bounded_polls_and_delivers_trailing_live_vote() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    a.set_view_members(BTreeSet::from([id(1)]));
+    b.set_view_members(BTreeSet::from([id(0)]));
+    let (remote, other) = connect(&mut a, &mut b);
+    answer_confirmation(&mut a, &mut b, other);
+
+    // Send a GET-MESSAGES request from a -> b so b answers with a ~14.7 MiB PORTION
+    // (4 x 3.50 MiB CHECKs) followed immediately by a small trailing live vote.
+    let request = get_messages(0);
+    a.try_send(remote, &request.encode(Some(key(0))).unwrap())
+        .unwrap();
+    let mut req_event = None;
+    until(|| {
+        a.poll().unwrap();
+        req_event = b.poll().unwrap().pop();
+        req_event.is_some()
+    });
+    let req_event = req_event.unwrap();
+
+    // 65,535 pairs per CHECK matches the confirmed-flood max CHECK size (~3.50 MiB each).
+    let mut checks: Vec<Vec<u8>> = (1..=4u64)
+        .map(|k| large_check_frame(1, k * 15_000, 65_535))
+        .collect();
+    let header = portion(1, &request, checks.len() as u32);
+    let trailing_vote = vote(1, 1);
+
+    b.try_send_answer(&req_event, &header).unwrap();
+    for check in &checks {
+        b.try_send_answer(&req_event, check).unwrap();
+    }
+    b.try_send(other, &trailing_vote).unwrap();
+
+    // With QUANTUM = 64 KiB/poll, 14.74 MiB required >= 225 polls per direction.
+    // With IO_BUDGET_PER_POLL = 4 MiB, the entire PORTION + trailing live vote
+    // must drain within <= 48 poll rounds without stalling behind the portion.
+    let mut polls = 0usize;
+    let mut received = Vec::new();
+    while received.len() < 6 && polls < 48 {
+        b.poll().unwrap();
+        received.extend(a.poll().unwrap().into_iter().map(|e| e.frame));
+        polls += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut expected = vec![header];
+    expected.append(&mut checks);
+    expected.push(trailing_vote);
+    assert_eq!(
+        received.len(),
+        expected.len(),
+        "14.7 MiB portion + trailing live vote must drain within 48 polls (took {polls} polls)"
+    );
+    assert_eq!(received, expected);
+    assert!(a.peers.contains_key(&remote) && b.peers.contains_key(&other));
+}
+
+#[test]
+fn large_repeated_live_duplicates_drop_proportionally_to_frame_size() {
+    // Match the 6-validator COB-20 allowance (K = 6 => drop_threshold = 552, decay_per_sec = 138).
+    let mut cfg = TransportConfig::default();
+    cfg.charges = cfg.charges.for_coin_keys(6);
+    let mut receiver = server(0, cfg);
+    let mut flooder = server(1, TransportConfig::default());
+    receiver.set_view_members(BTreeSet::from([id(1)]));
+    let (remote, other) = connect(&mut receiver, &mut flooder);
+    answer_confirmation(&mut receiver, &mut flooder, other);
+
+    // 0. Exact byte-weighted DuplicateBytes arithmetic (small, boundary, 3.50 MiB, fatal weight).
+    let base_k6 = PeerChargeConfig::default().for_coin_keys(6);
+    let mut tracker = PeerChargeTracker::new(base_k6);
+    let bpp = base_k6.bytes_per_point as usize;
+    assert_eq!(
+        tracker.charge(PeerCharge::DuplicateBytes(4_800), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        tracker.score, 16_000,
+        "small duplicate <= bytes_per_point must cost exact 16 pts"
+    );
+    assert_eq!(
+        tracker.charge(PeerCharge::DuplicateBytes(bpp), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        tracker.score, 32_000,
+        "exact bytes_per_point boundary stays 1 chunk (16 pts)"
+    );
+    assert_eq!(
+        tracker.charge(PeerCharge::DuplicateBytes(bpp + 1), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        tracker.score, 64_000,
+        "bytes_per_point + 1 crosses into 2 chunks (32 pts)"
+    );
+    let mut large_tracker = PeerChargeTracker::new(base_k6);
+    let max_check_len = 3_674_734usize;
+    assert_eq!(
+        large_tracker.charge(PeerCharge::DuplicateBytes(max_check_len), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        large_tracker.score,
+        16 * 15 * 1000,
+        "3.50 MiB duplicate must cost 15 * 16 = 240 pts"
+    );
+
+    // 1. Small live duplicate (<= 256 KiB) preserves the exact 1 + 16 point scale.
+    let small = vote(1, 1);
+    let small_first = deliver_at(&mut receiver, &mut flooder, other, &small, Instant::now());
+    assert_eq!(
+        receiver
+            .charge(&small_first, PeerCharge::Duplicate)
+            .unwrap(),
+        ChargeResult::Keep
+    );
+    let small_repeat = deliver_at(&mut receiver, &mut flooder, other, &small, Instant::now());
+    assert_eq!(
+        receiver
+            .charge(&small_repeat, PeerCharge::Duplicate)
+            .unwrap(),
+        ChargeResult::Keep
+    );
+    assert!(
+        receiver.peers[&remote].charges.score <= 18_000,
+        "two small live frames (first + 1 repeat) must stay at most 1 + 1 + 16 = 18 pts"
+    );
+
+    // 2. Repeated 3.50 MiB live CHECK duplicates must drop within <= 3 repeats
+    // under K = 6 instead of letting a liar sustain 28+ MiB/s at 17 pts/frame.
+    let max_check = large_check_frame(1, 15_000, 65_535);
+    let first = deliver_at(
+        &mut receiver,
+        &mut flooder,
+        other,
+        &max_check,
+        Instant::now(),
+    );
+    assert_eq!(
+        receiver.charge(&first, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::Keep
+    );
+    let mut dropped_on_repeat = None;
+    for attempt in 1..=3 {
+        flooder.try_send(other, &max_check).unwrap();
+        let mut got = None;
+        until(|| {
+            let _ = flooder.poll();
+            got = receiver.poll().unwrap().pop();
+            got.is_some() || receiver.charge_drops() > 0
+        });
+        if receiver.charge_drops() > 0 {
+            dropped_on_repeat = Some(attempt);
+            break;
+        }
+        let ev = got.unwrap();
+        if receiver.charge(&ev, PeerCharge::Duplicate).unwrap() == ChargeResult::ShouldDrop {
+            dropped_on_repeat = Some(attempt);
+            break;
+        }
+    }
+    assert!(
+        dropped_on_repeat.is_some(),
+        "repeated 3.50 MiB live CHECK duplicates must exceed drop_threshold within 3 repeats"
+    );
+    assert_eq!(receiver.charge_drops(), 1);
 }

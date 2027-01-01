@@ -1,7 +1,7 @@
 //! Associate replies only with requests fully written on this socket.
 use super::*;
 use postfiat_consensus_cobalt::v2::{
-    sync::OpenPortion,
+    sync::{OpenPortion, PortionFrame},
     wire::{check_cobalt_coin_key, DontHaveRequest, Message, ValidatorId as Id},
 };
 
@@ -191,8 +191,8 @@ impl Requests {
             let (open, _) = self.portion.as_mut().ok_or(ErrorKind::InvalidData)?;
             // Check G2 keys before advancing the cursor. The engine also
             // verifies shares and signatures against its commitments.
-            let checked = open
-                .receive_checked_for(
+            let item = open
+                .receive_portion_frame_for(
                     frame,
                     peer_key,
                     |id| keys.get(&id.0).map(Box::as_ref),
@@ -207,7 +207,7 @@ impl Requests {
                 None
             };
             return Ok(Reply::Portion {
-                checked: Box::new(checked),
+                item,
                 complete: self.portion.is_none(),
                 next: next.map(Box::new),
             });
@@ -274,7 +274,7 @@ pub(super) enum Reply {
     Coin(Box<CheckedFrame>),
     Single(SingleTarget, Box<CheckedFrame>),
     Portion {
-        checked: Box<CheckedFrame>,
+        item: PortionFrame,
         complete: bool,
         next: Option<Box<Message>>,
     },

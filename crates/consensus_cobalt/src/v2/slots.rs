@@ -1930,6 +1930,14 @@ impl<'a> SlotsEngine<'a> {
         &self.frames
     }
 
+    pub(crate) fn has_stored_check(&self, time: u64, sender: ValidatorId, frame: &[u8]) -> bool {
+        self.check_frames.get(&(time, sender)).is_some_and(|&idx| {
+            self.frames
+                .get(idx)
+                .is_some_and(|stored| stored.as_slice() == frame)
+        })
+    }
+
     pub fn stored_coins(&self) -> BTreeMap<u64, ValueCoins> {
         self.state
             .slots
@@ -4155,6 +4163,21 @@ impl<'a> SlotsEngine<'a> {
     pub fn discarded_gossip(&self, peer: ValidatorId, frame: &[u8]) -> Option<Message> {
         if !self.trusts_in_any_view(peer) {
             return None;
+        }
+        // In-window CHECKs are always admitted under COB-20 (4) and never
+        // discarded here; avoid allocating and parsing up to 65,535 pairs on
+        // every live duplicate before CobaltV2Node checks `self.stored`.
+        let chain = self.state.views[0].chain.encode();
+        if let Some(header) = frame
+            .get(4..)
+            .and_then(|b| b.strip_prefix(chain.as_slice()))
+        {
+            if header.len() >= 49 && header[32..40] == [0; 8] && header[40] == 4 {
+                let time = u64::from_be_bytes(header[41..49].try_into().unwrap());
+                if time <= self.now_ms.saturating_add(MAX_FUTURE_CHECK_MS) {
+                    return None;
+                }
+            }
         }
         if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
             if !self.too_far_ahead(cont.slot) && !self.exceeds_budget(cont.slot, cont.sender, frame)

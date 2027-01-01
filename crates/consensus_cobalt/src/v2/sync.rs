@@ -191,6 +191,73 @@ enum Position {
     Check(u64, Digest),
 }
 
+/// Outcome of validating one frame inside an [`OpenPortion`].
+#[derive(Debug)]
+pub enum PortionFrame {
+    Checked(Box<CheckedFrame>),
+    StoredCheck { sender: ValidatorId, time: u64 },
+}
+
+fn stored_frame_position(
+    request: &Message,
+    answerer: ValidatorId,
+    chain: &[u8],
+    frame: &[u8],
+) -> Result<Option<Position>, Error> {
+    let GetMessages {
+        first_slot,
+        first_time,
+        senders,
+        start,
+        mark,
+    } = &request.body
+    else {
+        return Err(Error::UnsupportedType(request.body.type_code()));
+    };
+    let Some(payload) = frame.get(4..).and_then(|b| {
+        b.len()
+            .checked_sub(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES)
+            .map(|n| &b[..n])
+    }) else {
+        return Err(Error::Length);
+    };
+    let Some(header) = payload.strip_prefix(chain) else {
+        return Err(Error::WrongChain);
+    };
+    if header.len() < 41 {
+        return Err(Error::Length);
+    }
+    let sender = ValidatorId(header[..32].try_into().unwrap());
+    if sender != answerer && senders.binary_search(&sender).is_err() {
+        return Ok(None);
+    }
+    let slot = u64::from_be_bytes(header[32..40].try_into().unwrap());
+    let code = header[40];
+    let pos = match code {
+        4 if slot == 0 => {
+            if header.len() < 49 {
+                return Err(Error::Length);
+            }
+            let time = u64::from_be_bytes(header[41..49].try_into().unwrap());
+            if time < *first_time {
+                return Ok(None);
+            }
+            Position::Check(time, Digest::message_payload(payload))
+        }
+        1..=3 | 5..=13 | 15 | 16 if slot >= *first_slot => {
+            Position::Slot(slot, Digest::message_payload(payload))
+        }
+        _ => return Ok(None),
+    };
+    let after = match start {
+        0 => true,
+        1 => pos > Position::Slot(*first_slot, *mark),
+        2 => pos > Position::Check(*first_time, *mark),
+        _ => return Err(Error::InvalidValueSet),
+    };
+    Ok(after.then_some(pos))
+}
+
 // Both ends apply the same ordered range. A mark need not still be present
 // in the answerer's log after a prune or a restart.
 fn position(
@@ -297,6 +364,76 @@ impl OpenPortion {
             engine.is_some_and(|n| n.prepared_coin_key(bytes)) || check_cobalt_coin_key(bytes)
         })?;
         Ok(CheckedFrame::verified(frame, message))
+    }
+
+    /// Validate a portion frame while avoiding redundant pair parsing and
+    /// ML-DSA-87 re-verification for CHECK frames whose exact signed bytes and
+    /// verifying key are already stored in `engine`.
+    pub fn receive_portion_frame_for<'a>(
+        &mut self,
+        frame: &[u8],
+        answerer_key: &PublicKey,
+        lookup: impl FnOnce(ValidatorId) -> Option<&'a PublicKey>,
+        engine: Option<&SlotsEngine<'_>>,
+    ) -> Result<PortionFrame, Error> {
+        if let (Some(n), Some(eng)) = (self.remaining, engine) {
+            if n > 0 {
+                let chain = self.request.chain.encode();
+                if let Some(payload) = frame.get(4..).and_then(|b| {
+                    b.len()
+                        .checked_sub(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES)
+                        .map(|len| &b[..len])
+                }) {
+                    if let Some(header) = payload.strip_prefix(chain.as_slice()) {
+                        if header.len() >= 49 && header[32..40] == [0; 8] && header[40] == 4 {
+                            let sender = ValidatorId(header[..32].try_into().unwrap());
+                            let time = u64::from_be_bytes(header[41..49].try_into().unwrap());
+                            if eng.has_stored_check(time, sender, frame) {
+                                let bytes = self.bytes + frame.len() - 4;
+                                if bytes > MAX_MESSAGE_BYTES {
+                                    return Err(Error::MessageTooLarge);
+                                }
+                                let key = if sender == self.answerer {
+                                    answerer_key
+                                } else {
+                                    lookup(sender).ok_or(Error::WrongSigner)?
+                                };
+                                let key_matches = eng
+                                    .known_keys()
+                                    .get(&sender)
+                                    .is_some_and(|stored| stored.as_ref() == key);
+                                if key_matches {
+                                    let pos = stored_frame_position(
+                                        &self.request,
+                                        self.answerer,
+                                        &chain,
+                                        frame,
+                                    )?
+                                    .ok_or(Error::InvalidValueSet)?;
+                                    if Some(pos) <= self.last {
+                                        return Err(Error::InvalidValueSet);
+                                    }
+                                    self.bytes = bytes;
+                                    self.last = Some(pos);
+                                    self.remaining = Some(n - 1);
+                                    return Ok(PortionFrame::StoredCheck { sender, time });
+                                }
+                                // Fall through to full signature verification against the caller's key.
+                                let message =
+                                    self.consume(frame, answerer_key, |_| Some(key), &|bytes| {
+                                        eng.prepared_coin_key(bytes) || check_cobalt_coin_key(bytes)
+                                    })?;
+                                return Ok(PortionFrame::Checked(Box::new(
+                                    CheckedFrame::verified(frame, message),
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.receive_checked_for(frame, answerer_key, lookup, engine)
+            .map(|checked| PortionFrame::Checked(Box::new(checked)))
     }
 
     fn consume<'a>(
@@ -569,12 +706,12 @@ impl<'a> SlotsEngine<'a> {
         }
         let request_digest = request.digest()?;
         let limit = portion_max_bytes.min(MAX_MESSAGE_BYTES);
+        let chain = self.state.views[0].chain.encode();
         let mut ordered = BTreeMap::new();
         let mut bytes = 0;
         let mut omitted = None;
         for frame in &self.frames {
-            let m = self.stored_message(frame)?;
-            let Some(pos) = position(request, self.owner(), &m)? else {
+            let Some(pos) = stored_frame_position(request, self.owner(), &chain, frame)? else {
                 continue;
             };
             // Keep the earliest contiguous prefix only. Once a tail item is
