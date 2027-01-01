@@ -1134,7 +1134,7 @@ pub(super) mod release_path {
     /// committee (validator ids `validator-0..3`, deterministic checkpoint
     /// keys). A signed FastSwap governance bootstrap registers it, so replay,
     /// prune and snapshots reproduce it.
-    mod l1 { include!("../../../execution/test_support/base_finality.rs"); }
+    pub(in crate::tests) mod l1 { include!("../../../execution/test_support/base_finality.rs"); }
     fn lane_chain(label: &str) -> Chain {
         lane_chain_with_window(label, 86_400)
     }
@@ -1374,6 +1374,13 @@ pub(super) mod release_path {
     fn unsigned_lock_proof(
         genesis: &Genesis, recipient: &str, committee: &FastSwapCommitteeV1, nonce: u64, amount: u64,
     ) -> EthereumExternalEventProofV1 {
+        lock_proof_with_extra_log(genesis, recipient, committee, nonce, amount, 0)
+    }
+
+    pub(in crate::tests) fn lock_proof_with_extra_log(
+        genesis: &Genesis, recipient: &str, committee: &FastSwapCommitteeV1, nonce: u64, amount: u64,
+        extra_bytes: usize,
+    ) -> EthereumExternalEventProofV1 {
         let lane = &genesis.external_lanes()[0];
         let lock_contract = lane_bytes(&lane.policy.lock_contract_address);
         let mut holder = [0_u8; 32];
@@ -1394,9 +1401,14 @@ pub(super) mod release_path {
             0xc0,
             &[rlp(0x80, &lock_contract), rlp(0xc0, &topic_items), rlp(0x80, &data)].concat(),
         );
+        let mut logs = log;
+        if extra_bytes != 0 {
+            let fields = [rlp(0x80, &[0x22; 20]), rlp(0xc0, &[]), rlp(0x80, &vec![0xff; extra_bytes])];
+            logs.extend(rlp(0xc0, &fields.concat()));
+        }
         let receipt = rlp(
             0xc0,
-            &[rlp(0x80, &[1]), rlp(0x80, &[1]), rlp(0x80, &[0; 256]), rlp(0xc0, &log)].concat(),
+            &[rlp(0x80, &[1]), rlp(0x80, &[1]), rlp(0x80, &[0; 256]), rlp(0xc0, &logs)].concat(),
         );
         let leaf = rlp(0xc0, &[rlp(0x80, &[0x20, 0x80]), rlp(0x80, &receipt)].concat());
         let checkpoint = EthereumFinalizedCheckpointV1 {

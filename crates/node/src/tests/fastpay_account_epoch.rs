@@ -274,6 +274,8 @@ fn switch_with_fastpay_anchor_replays_through_checkpoint() {
 /// The block that anchors the keyed fixture's direct unwrap.
 #[derive(Clone, Copy, PartialEq)]
 enum Anchor {
+    WaitsForRoom,
+    RecoveryFit(bool),
     Switch(u64),
     /// A payment misses the last pre-activation block and is carried into activation.
     StrictVotes,
@@ -346,6 +348,18 @@ fn exercise_epoch_mode(
     let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
     genesis.ordered_history_v2_activation_height = transactional.then_some(1);
     genesis.heartbeat_block_activation_height = (anchor == Anchor::StrictVotes).then_some(1);
+    if anchor == Anchor::WaitsForRoom {
+        genesis.heartbeat_block_activation_height = Some(1);
+        let root = root_accounts::ROOT_VERIFY_FEE;
+        genesis.account_verification_units =
+            std::num::NonZeroU32::new((8 * root + 2 * (root + 1)) as u32);
+    }
+    if let Anchor::RecoveryFit(fits) = anchor {
+        let root = root_accounts::ROOT_VERIFY_FEE;
+        let work = 2 * (1 + 2 * root + MAX_FASTPAY_RECOVERY_VALIDATORS as u64);
+        let limit = 8 * root + work - 1 + 2 * u64::from(fits);
+        genesis.account_verification_units = std::num::NonZeroU32::new(limit as u32);
+    }
     genesis.governance_bft_quorum_v1_activation_height = deposit_only.then_some(3);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
     if keyed_fee.is_some() {
@@ -501,6 +515,83 @@ fn exercise_epoch_mode(
     }
     let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx.clone());
     assert!(receipt.accepted, "{receipt:?}");
+    if let Anchor::RecoveryFit(fits) = anchor {
+        let store = NodeStore::new(&first);
+        let tip = store.read_chain_tip().unwrap().height;
+        let ledger = store.read_ledger().unwrap();
+        let input = &ledger.owned_objects[0];
+        let (order, cert) = certified_transfer(
+            &committee,
+            &keys,
+            &key,
+            vec![OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version,
+            }],
+            vec![OwnedOutputSpec {
+                owner_pubkey_hex: bytes_to_hex(&key.public_key),
+                asset: "PFT".into(),
+                value: 99,
+            }],
+            1,
+            60,
+            (tip, tip, tip + 2),
+        );
+        assert!(commit_fastlane_primary_for_test(&first, "reveal", recovery_reveal(cert)).accepted);
+        let decision = recovery_decision(FastPaySignedOrderV1::Transfer(order), tip + 2);
+        if fits {
+            assert!(commit_fastlane_primary_for_test(&first, "decision", decision).accepted);
+        } else {
+            let error = admit_fastlane_primary_to_mempool(&first, decision.clone()).unwrap_err();
+            assert_eq!(error.to_string(), "exceeds_block_limits");
+            let mut next = deposit_tx;
+            let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut next.operation else {
+                unreachable!()
+            };
+            signed.deposit.sequence += 1;
+            signed.deposit.nonce = [43; 32];
+            signed.signature = signature::sign(
+                EVERYDAY,
+                &key.private_key,
+                &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+                &signed.deposit.signing_bytes().unwrap(),
+            )
+            .unwrap();
+            let id = bytes_to_hex(&decision.tx_id().unwrap().0);
+            eprintln!("recovery expected {id}");
+            let mut pool = MempoolState::empty();
+            pool.pending_fastlane_primary
+                .push(MempoolFastLanePrimaryEntry::new(id, decision));
+            pool.pending_fastlane_primary
+                .push(MempoolFastLanePrimaryEntry::new(
+                    bytes_to_hex(&next.tx_id().unwrap().0),
+                    next.clone(),
+                ));
+            store.write_mempool(&pool).unwrap();
+            let file = first.join("selected.json");
+            let batch = create_mempool_batch_with_max_bytes_retaining_pending(
+                MempoolBatchOptions {
+                    data_dir: first.clone(),
+                    batch_file: file.clone(),
+                    max_transactions: 2,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(batch.fastlane_primary_transactions, [next]);
+            assert_eq!(store.read_mempool().unwrap().len(), 1);
+            let cert = certify(&first, &file, BATCH_KIND_TRANSPARENT);
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: first.clone(),
+                batch_file: file,
+                certificate_file: Some(cert),
+            })
+            .unwrap();
+            assert!(receipts[0].accepted);
+        }
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
     if anchor == Anchor::ReceiptPins {
         exercise_receipt_pins(&genesis, &first, &old, &committee, &keys);
         fs::remove_dir_all(root_dir).unwrap();
@@ -709,6 +800,73 @@ fn exercise_epoch_mode(
         votes,
     };
     let cert_json = serde_json::to_string(&cert).unwrap();
+    if anchor == Anchor::WaitsForRoom {
+        use postfiat_rpc_sdk::root_accounts::{approve_payment, sign_root_payment};
+        let store = NodeStore::new(&first);
+        let mut payment = RootPayment {
+            account: root.address.to_string(),
+            epoch: 1,
+            recipient: recipient.clone(),
+            amount: 100,
+            memos: vec![],
+            everyday_approval: None,
+        };
+        approve_payment(&old, &domain, &mut payment, 2, 5000).unwrap();
+        let wire = sign_root_payment(&root, &domain, payment, 2, 5000).unwrap();
+        let pending = submit_signed_asset_transaction_json_to_mempool(
+            SignedAssetTransactionJsonSubmitOptions {
+                data_dir: first.clone(),
+                signed_asset_transaction_json: String::from_utf8(wire).unwrap(),
+            },
+        )
+        .unwrap();
+        owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
+        let batch_file = first.join("room.json");
+        let select = || {
+            create_mempool_batch_with_max_bytes_retaining_pending(
+                MempoolBatchOptions {
+                    data_dir: first.clone(),
+                    batch_file: batch_file.clone(),
+                    max_transactions: 1,
+                },
+                None,
+            )
+        };
+        let error = select().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert_eq!(
+            store.read_mempool().unwrap().pending_asset_transactions,
+            std::slice::from_ref(&pending)
+        );
+        let commit = || {
+            let certificate = certify(&first, &batch_file, BATCH_KIND_TRANSPARENT);
+            apply_batch(ApplyBatchOptions {
+                data_dir: first.clone(),
+                batch_file: batch_file.clone(),
+                certificate_file: Some(certificate),
+            })
+            .unwrap()
+        };
+        let heartbeat =
+            postfiat_mempool_dag::build_heartbeat_batch(&mempool_batch_domain(&genesis), tip + 1)
+                .unwrap()
+                .batch;
+        write_batch_file(&batch_file, &heartbeat).unwrap();
+        commit();
+        assert!(fastpay_pre_state_effects_for_next_block(
+            &store,
+            &read_fastpay_ledger(&store).unwrap()
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(select().unwrap().asset_transactions, [pending.transaction]);
+        assert!(commit()
+            .iter()
+            .any(|r| r.accepted && r.tx_id == pending.tx_id));
+        assert_eq!(store.read_chain_tip().unwrap().height, tip + 2);
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
     if let Some(fee) = keyed_fee {
         let fresh = root_dir.join("keyed-fresh");
         copy_fastpay_node_dir(&first, &fresh);
@@ -5521,3 +5679,18 @@ mod switch_replay {
 
 #[path = "policy_upgrade.rs"]
 mod policy_upgrade;
+
+#[test]
+fn waits_for_room() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::WaitsForRoom));
+}
+
+#[test]
+fn removed_while_running() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::RecoveryFit(false)));
+}
+
+#[test]
+fn too_large_is_refused() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::RecoveryFit(true)));
+}

@@ -16,7 +16,7 @@ struct AtomicNodeFixture {
     transaction: SignedAtomicSwapTransaction,
 }
 
-fn atomic_node_balance_row(account: &str, asset: &AssetDefinition, balance: u64) -> TrustLine {
+pub(super) fn atomic_node_balance_row(account: &str, asset: &AssetDefinition, balance: u64) -> TrustLine {
     let mut row = TrustLine::new(
         account,
         &asset.issuer,
@@ -100,7 +100,7 @@ fn atomic_node_usd_e8(amount: u128) -> u128 {
     amount * 100_000_000
 }
 
-fn atomic_node_market_ops_operation(
+pub(super) fn atomic_node_market_ops_operation(
     issuer: &str,
     asset_id: &str,
     reserve_packet_hash: &str,

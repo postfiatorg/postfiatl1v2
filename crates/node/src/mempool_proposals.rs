@@ -278,6 +278,110 @@ pub(super) fn admission_genesis_for_destinations(
     Ok(genesis)
 }
 
+macro_rules! singleton {
+    ($field:ident, $tx:expr) => {{
+        let mut batch = TransactionBatch::new("0".repeat(96), vec![]);
+        batch.$field.push($tx.clone());
+        batch
+    }};
+}
+
+// Admission, restart, pruning and singleton retries use the same block budgets.
+// A possible protected edit gets a provisional count before reading its account.
+fn fits_block(
+    domain: &MempoolBatchDomain,
+    tx: &TransactionBatch,
+    eligible: bool,
+) -> io::Result<()> {
+    check_block_limits(domain, tx, |_| eligible, 0)
+}
+
+fn over_limit() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "exceeds_block_limits")
+}
+
+fn check_block_limits(
+    domain: &MempoolBatchDomain,
+    tx: &TransactionBatch,
+    eligible: impl Fn(usize) -> bool,
+    external: u64,
+) -> io::Result<()> {
+    use postfiat_mempool_dag as dag;
+    dag::check_pre_execution_budget(tx)
+        .and_then(|()| dag::check_account_budget_with_external_work(domain, tx, eligible, external))
+        .map_err(|_| over_limit())?;
+    // Selection bounds both forms of every further entry itself. Only the first
+    // one bypasses those caps, so only a single entry is measured here.
+    if tx.transaction_count() != 1 {
+        return Ok(());
+    }
+    if !domain.root_accounts {
+        let tracker = CompactBatchPayloadTracker::new(domain)?;
+        macro_rules! cap {
+            ($($field:ident: $family:ident),*) => {$(
+                if let Some(entry) = tx.$field.first() {
+                    if tracker.projected_bytes(BatchPayloadFamily::$family, compact_json_bytes(entry)?) > dag::MAX_BATCH_PAYLOAD_BYTES {
+                        return Err(over_limit());
+                    }
+                }
+            )*};
+        }
+        cap!(transactions: Transfer, payments_v2: PaymentV2, asset_transactions: Asset,
+            atomic_swap_transactions: AtomicSwap, fastlane_primary_transactions: FastLanePrimary,
+            escrow_transactions: Escrow, nft_transactions: Nft, offer_transactions: Offer);
+    }
+    if consensus_artifacts::written_batch_bytes(tx, MAX_VALIDATOR_LOOP_BLOCK_BYTES)?
+        > MAX_VALIDATOR_LOOP_BLOCK_BYTES
+    {
+        return Err(over_limit());
+    }
+    Ok(())
+}
+
+fn retain_fitting_entries(
+    pool: &mut MempoolState,
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    terminal: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let domain = mempool_batch_domain(genesis);
+    let mut removed = BTreeSet::new();
+    macro_rules! filter {
+        ($pending:ident, $field:ident) => {
+            filter!($pending, $field, transaction)
+        };
+        ($pending:ident, $field:ident, $tx:ident) => {
+            pool.$pending.retain(|entry| {
+                if terminal.contains(&entry.tx_id) {
+                    return false;
+                }
+                let batch = singleton!($field, entry.$tx);
+                let eligible = batch.asset_transactions.first().is_some_and(|tx| {
+                    let tx = &tx.unsigned;
+                    tx.operation.is_key_edit()
+                        && ledger
+                            .account(&tx.source)
+                            .is_some_and(|a| tx.operation.can_use_prepaid_edit(a))
+                });
+                if fits_block(&domain, &batch, eligible).is_ok() {
+                    return true;
+                }
+                removed.insert(entry.tx_id.clone());
+                false
+            });
+        };
+    }
+    filter!(pending, transactions, transfer);
+    filter!(pending_payment_v2, payments_v2, payment);
+    filter!(pending_asset_transactions, asset_transactions);
+    filter!(pending_atomic_swaps, atomic_swap_transactions);
+    filter!(pending_fastlane_primary, fastlane_primary_transactions);
+    filter!(pending_escrow_transactions, escrow_transactions);
+    filter!(pending_nft_transactions, nft_transactions);
+    filter!(pending_offer_transactions, offer_transactions);
+    removed
+}
+
 fn admit_signed_transfer_to_mempool(
     data_dir: &Path,
     signed: SignedTransfer,
@@ -288,8 +392,10 @@ fn admit_signed_transfer_to_mempool(
     let store = NodeStore::new(data_dir);
     let genesis =
         admission_genesis_for_destinations(&store, &transfer_destination_addresses(&signed))?;
+    let domain = mempool_batch_domain(&genesis);
+    fits_block(&domain, &singleton!(transactions, signed), true)?;
     if signed.unsigned.chain_id != genesis.chain_id
-        || signed.unsigned.genesis_hash != genesis_hash(&genesis)
+        || signed.unsigned.genesis_hash != domain.genesis_hash
         || signed.unsigned.protocol_version != genesis.protocol_version
     {
         return Err(io::Error::new(
@@ -430,8 +536,10 @@ fn admit_signed_payment_v2_to_mempool(
     let store = NodeStore::new(data_dir);
     let genesis =
         admission_genesis_for_destinations(&store, &payment_v2_destination_addresses(&signed))?;
+    let domain = mempool_batch_domain(&genesis);
+    fits_block(&domain, &singleton!(payments_v2, signed), true)?;
     if signed.unsigned.chain_id != genesis.chain_id
-        || signed.unsigned.genesis_hash != genesis_hash(&genesis)
+        || signed.unsigned.genesis_hash != domain.genesis_hash
         || signed.unsigned.protocol_version != genesis.protocol_version
     {
         return Err(io::Error::new(
@@ -558,6 +666,8 @@ fn admit_signed_asset_transaction_to_mempool(
 ) -> io::Result<MempoolAssetTransactionEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    let domain = mempool_batch_domain(&genesis);
+    fits_block(&domain, &singleton!(asset_transactions, signed), true)?;
     let governance = store.read_governance()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility =
@@ -572,7 +682,7 @@ fn admit_signed_asset_transaction_to_mempool(
         &asset_transaction_destination_addresses(&signed),
     )?;
     if signed.unsigned.chain_id != genesis.chain_id
-        || signed.unsigned.genesis_hash != genesis_hash(&genesis)
+        || signed.unsigned.genesis_hash != domain.genesis_hash
         || signed.unsigned.protocol_version != genesis.protocol_version
     {
         return Err(io::Error::new(
@@ -599,6 +709,18 @@ fn admit_signed_asset_transaction_to_mempool(
         }
     }
     let ledger = admission_base_ledger(&store)?;
+    if signed.unsigned.operation.is_key_edit() {
+        let eligible = ledger
+            .account(&signed.unsigned.source)
+            .is_some_and(|a| signed.unsigned.operation.can_use_prepaid_edit(a));
+        postfiat_mempool_dag::check_account_budget_with_external_work(
+            &domain,
+            &singleton!(asset_transactions, signed),
+            |_| eligible,
+            0,
+        )
+        .map_err(|_| over_limit())?;
+    }
     let shielded = store.read_shielded()?;
     let orchard_balances = shielded
         .orchard
@@ -912,8 +1034,10 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
 
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    let domain = mempool_batch_domain(&genesis);
+    fits_block(&domain, &singleton!(atomic_swap_transactions, signed), true)?;
     if signed.unsigned.chain_id != genesis.chain_id
-        || signed.unsigned.genesis_hash != genesis_hash(&genesis)
+        || signed.unsigned.genesis_hash != domain.genesis_hash
         || signed.unsigned.protocol_version != genesis.protocol_version
         || signed.unsigned.address_namespace != ADDRESS_NAMESPACE
     {
@@ -1121,6 +1245,7 @@ pub fn admit_fastlane_primary_to_mempool(
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    let domain = mempool_batch_domain(&genesis);
     // The cheap form check first: an inactive compact filing is refused
     // before it is decoded. Only a chain that can switch reads the next height
     // for it; a chain that cannot has one form and reads it once, as main.
@@ -1148,6 +1273,11 @@ pub fn admit_fastlane_primary_to_mempool(
             )
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
     }
+    fits_block(
+        &domain,
+        &singleton!(fastlane_primary_transactions, transaction),
+        true,
+    )?;
     // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
@@ -1302,8 +1432,10 @@ fn admit_signed_escrow_transaction_to_mempool(
         &store,
         &escrow_transaction_destination_addresses(&signed),
     )?;
+    let domain = mempool_batch_domain(&genesis);
+    fits_block(&domain, &singleton!(escrow_transactions, signed), true)?;
     if signed.unsigned.chain_id != genesis.chain_id
-        || signed.unsigned.genesis_hash != genesis_hash(&genesis)
+        || signed.unsigned.genesis_hash != domain.genesis_hash
         || signed.unsigned.protocol_version != genesis.protocol_version
     {
         return Err(io::Error::new(
@@ -1451,8 +1583,10 @@ fn admit_signed_nft_transaction_to_mempool(
         &store,
         &nft_transaction_destination_addresses(&signed),
     )?;
+    let domain = mempool_batch_domain(&genesis);
+    fits_block(&domain, &singleton!(nft_transactions, signed), true)?;
     if signed.unsigned.chain_id != genesis.chain_id
-        || signed.unsigned.genesis_hash != genesis_hash(&genesis)
+        || signed.unsigned.genesis_hash != domain.genesis_hash
         || signed.unsigned.protocol_version != genesis.protocol_version
     {
         return Err(io::Error::new(
@@ -1554,8 +1688,10 @@ fn admit_signed_offer_transaction_to_mempool(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    let domain = mempool_batch_domain(&genesis);
+    fits_block(&domain, &singleton!(offer_transactions, signed), true)?;
     if signed.unsigned.chain_id != genesis.chain_id
-        || signed.unsigned.genesis_hash != genesis_hash(&genesis)
+        || signed.unsigned.genesis_hash != domain.genesis_hash
         || signed.unsigned.protocol_version != genesis.protocol_version
     {
         return Err(io::Error::new(
@@ -2656,54 +2792,38 @@ pub fn mempool_state(options: NodeOptions) -> io::Result<MempoolState> {
     store.read_mempool()
 }
 
-/// Remove only mempool entries that already have a terminal on-chain receipt.
+/// Remove terminal entries and entries that cannot fit an empty block on restart.
 ///
 /// A non-proposer may have admitted a transaction before another proposer
 /// commits the same transaction. Consensus commit is authoritative; retaining
 /// that local entry would permanently block the sender sequence after restart.
 pub fn reconcile_terminal_mempool_entries(data_dir: &Path) -> io::Result<usize> {
     let store = NodeStore::new(data_dir);
-    let terminal_tx_ids: BTreeSet<String> = store
+    let mut pool = store.read_mempool()?;
+    let pending = mempool_state_tx_ids(&pool);
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let terminal: BTreeSet<String> = store
         .read_receipts()?
         .into_iter()
         .map(|receipt| receipt.tx_id)
-        .filter(|tx_id| !tx_id.is_empty())
+        .filter(|id| !id.is_empty() && pending.contains(id))
         .collect();
-    if terminal_tx_ids.is_empty() {
+    let unfit = retain_fitting_entries(
+        &mut pool,
+        &store.read_genesis()?,
+        &admission_base_ledger(&store)?,
+        &terminal,
+    );
+    if terminal.is_empty() && unfit.is_empty() {
         return Ok(0);
     }
-
-    let mut mempool = store.read_mempool()?;
-    let before = mempool.len();
-    mempool
-        .pending
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    mempool
-        .pending_payment_v2
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    mempool
-        .pending_asset_transactions
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    mempool
-        .pending_atomic_swaps
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    mempool
-        .pending_fastlane_primary
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    mempool
-        .pending_escrow_transactions
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    mempool
-        .pending_nft_transactions
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    mempool
-        .pending_offer_transactions
-        .retain(|entry| !terminal_tx_ids.contains(&entry.tx_id));
-    let removed = before.saturating_sub(mempool.len());
-    if removed > 0 {
-        store.write_mempool(&mempool)?;
+    let count = store.retain_mempool_tx_ids(|id| !terminal.contains(id) && !unfit.contains(id))?;
+    for id in unfit {
+        eprintln!("mempool removed {id}: exceeds_block_limits");
     }
-    Ok(removed)
+    Ok(count)
 }
 
 pub fn verify_mempool(options: NodeOptions) -> io::Result<MempoolVerificationReport> {
@@ -4194,6 +4314,8 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
     let before = mempool.len();
+    let mut unfit = BTreeSet::new();
+    let domain = mempool_batch_domain(&genesis);
     let reordered = sort_mempool_families_by_sender_sequence(&mut mempool);
 
     let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
@@ -4207,16 +4329,34 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         if edit && owners.contains(&entry.transaction.unsigned.source) {
             continue;
         }
-        if !is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)?
-            && execute_asset_transaction_with_compatibility_and_orchard(
-                &genesis,
-                &mut dry_run_ledger,
-                &entry.transaction,
-                block_height,
-                asset_execution_compatibility,
-                &[],
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        if edit {
+            let tx = &entry.transaction.unsigned;
+            let eligible = dry_run_ledger
+                .account(&tx.source)
+                .is_some_and(|a| tx.operation.can_use_prepaid_edit(a));
+            if fits_block(
+                &domain,
+                &singleton!(asset_transactions, entry.transaction),
+                eligible,
             )
-            .accepted
+            .is_err()
+            {
+                unfit.insert(entry.tx_id);
+                continue;
+            }
+        }
+        if execute_asset_transaction_with_compatibility_and_orchard(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+            &[],
+        )
+        .accepted
         {
             if edit {
                 owners.insert(entry.transaction.unsigned.source.clone());
@@ -4382,6 +4522,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
     if removed > 0 || reordered {
         store.write_mempool_unlocked(&mempool)?;
     }
+    for id in unfit {
+        eprintln!("mempool removed {id}: exceeds_block_limits");
+    }
     Ok(removed)
 }
 
@@ -4424,6 +4567,21 @@ fn create_mempool_batch_with_max_bytes_inner(
     max_batch_bytes: Option<usize>,
     remove_selected: bool,
 ) -> io::Result<TransactionBatch> {
+    // Restart at the original width without growing the stack per discarded entry.
+    loop {
+        if let Some(batch) =
+            select_mempool_batch(options.clone(), max_batch_bytes, remove_selected)?
+        {
+            return Ok(batch);
+        }
+    }
+}
+
+fn select_mempool_batch(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+    remove_selected: bool,
+) -> io::Result<Option<TransactionBatch>> {
     if options.max_transactions == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -5027,7 +5185,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         if selected_count >= 2 {
             // Nothing has been removed from the queue. A smaller prefix may
             // fit, or hold only transactions that release state.
-            return create_mempool_batch_with_max_bytes_inner(
+            return select_mempool_batch(
                 MempoolBatchOptions {
                     max_transactions: selected_count / 2,
                     ..options
@@ -5066,7 +5224,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         offer_transactions,
         heartbeat_height: None,
     };
-    if let Err(error) = postfiat_mempool_dag::check_account_budget_with_external_work(
+    if let Err(error) = check_block_limits(
         &batch_domain,
         &candidate,
         |index| {
@@ -5075,12 +5233,28 @@ fn create_mempool_batch_with_max_bytes_inner(
         },
         external_work,
     ) {
+        if error.kind() != io::ErrorKind::InvalidInput {
+            return Err(error);
+        }
         if selected_count < 2 {
+            if fits_block(&batch_domain, &candidate, !reserved_edits.is_empty()).is_err() {
+                store.retain_mempool_tx_ids(|id| !selected_tx_ids.contains(id))?;
+                for id in selected_tx_ids {
+                    eprintln!("mempool removed {id}: exceeds_block_limits");
+                }
+                return Ok(None);
+            }
+            if !remove_selected && external_work > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "payment work fills this batch",
+                ));
+            }
             return Err(invalid_data(error));
         }
         // Nothing has been removed from the queue. Reconsider a smaller prefix so
         // an otherwise valid combination exceeding the budget remains available.
-        return create_mempool_batch_with_max_bytes_inner(
+        return select_mempool_batch(
             MempoolBatchOptions {
                 max_transactions: selected_count / 2,
                 ..options
@@ -5123,7 +5297,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         &mempool,
         (!remove_selected).then_some(&selected_tx_ids),
     )?;
-    Ok(batch)
+    Ok(Some(batch))
 }
 
 fn mempool_state_tx_ids(mempool: &MempoolState) -> BTreeSet<String> {

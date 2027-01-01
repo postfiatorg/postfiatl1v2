@@ -442,6 +442,78 @@ mod session {
         }
     }
 
+    #[test]
+    fn too_large_is_refused() {
+        if std::env::var_os("FIT_PEER_CHILD").is_none() {
+            let name = thread::current().name().unwrap().to_owned();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("FIT_PEER_CHILD", "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8(out.stderr).unwrap();
+            eprintln!("{log}");
+            assert!(out.status.success());
+            let id = log
+                .lines()
+                .find_map(|line| line.strip_prefix("expected peer "))
+                .unwrap();
+            assert_eq!(
+                log.matches(&format!("mempool refused {id}: exceeds_block_limits"))
+                    .count(),
+                1
+            );
+            return;
+        }
+        use postfiat_types::{MempoolAssetTransactionEntry, SignedAssetTransaction};
+        let mut net = ProfileNet::create("fits-peer", 2);
+        let day = EverydayBackup::generate().unwrap();
+        let domain = Domain {
+            chain_id: net.genesis.chain_id.clone(),
+            chain_hash: ChainHash::Sha3_384,
+            genesis: hex_to_bytes(&postfiat_execution::genesis_hash(&net.genesis))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            protocol_version: net.genesis.protocol_version,
+        };
+        let consent = day.consent(&domain, net.payer.0.address, 2).unwrap();
+        let raw = sign_control(
+            &net.payer.0,
+            &domain,
+            Operation::Replace(consent),
+            3,
+            2,
+            5000,
+        )
+        .unwrap();
+        let valid: SignedAssetTransaction = serde_json::from_slice(&raw).unwrap();
+        let mut large = valid.clone();
+        large.signature_hex = "a".repeat(postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES);
+        let id = postfiat_execution::asset_transaction_tx_id(&large);
+        let mut shared = entries_of(&[net.payment()]);
+        for tx in [large, valid] {
+            shared
+                .pending_asset_transactions
+                .push(MempoolAssetTransactionEntry::new(
+                    postfiat_execution::asset_transaction_tx_id(&tx),
+                    tx,
+                ));
+        }
+        let store = NodeStore::new(&net.data_dirs[1]);
+        let mut tip = store.read_chain_tip().unwrap();
+        tip.height = 2;
+        store.write_chain_tip(&tip).unwrap();
+        let mut ack = ValidatorLoopAck::default();
+        admit_shared_entries(&net.data_dirs[1], &shared, &mut ack);
+        assert_eq!(ack.refused, 1, "{:?}", ack.detail);
+        assert_eq!(ack.detail, [format!("{id}: exceeds_block_limits")]);
+        assert_eq!(ack.admitted, 2);
+        eprintln!("expected peer {id}");
+        admit_shared_entries(&net.data_dirs[1], &shared, &mut ack);
+        assert_eq!(ack.refused, 2);
+    }
+
     fn entries_of(
         payments: &[(String, postfiat_types::SignedTransfer)],
     ) -> postfiat_types::MempoolState {

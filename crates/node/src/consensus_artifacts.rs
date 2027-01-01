@@ -2036,8 +2036,40 @@ pub(super) fn verify_hotstuff_timeout_certificate(
 }
 
 pub(super) fn write_batch_file(path: &Path, batch: &TransactionBatch) -> io::Result<()> {
-    let json = serde_json::to_string_pretty(batch).map_err(invalid_data)?;
-    atomic_write(path, format!("{json}\n"))
+    let mut json = Vec::new();
+    write_batch_json(&mut json, batch)?;
+    atomic_write(path, json)
+}
+
+fn write_batch_json(mut out: impl io::Write, batch: &TransactionBatch) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut out, batch).map_err(invalid_data)?;
+    out.write_all(b"\n")
+}
+
+/// Count the batch file as one JSON string, including its quotes and final LF.
+/// Pretty JSON never contains raw controls other than line breaks.
+pub(super) fn written_batch_bytes(batch: &TransactionBatch, limit: usize) -> io::Result<usize> {
+    struct Counter(usize, usize);
+    impl io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            for byte in buf {
+                self.0 += 1 + usize::from(matches!(byte, b'"' | b'\\' | b'\n'));
+                if self.0 > self.1 {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Counter(2, limit);
+    let result = write_batch_json(&mut count, batch);
+    if count.0 <= limit {
+        result?;
+    }
+    Ok(count.0)
 }
 
 pub(super) fn read_batch_file(path: &Path) -> io::Result<TransactionBatch> {
