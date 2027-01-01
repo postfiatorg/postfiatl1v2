@@ -186,7 +186,7 @@ pub(in crate::v2) fn proves(body: &MessageBody, winner: Value, r: u32) -> bool {
 pub const DEFAULT_GET_MESSAGES_PORTION_BYTES: usize = MAX_MESSAGE_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Position {
+pub(crate) enum Position {
     Slot(u64, Digest),
     Check(u64, Digest),
 }
@@ -198,7 +198,7 @@ pub enum PortionFrame {
     StoredCheck { sender: ValidatorId, time: u64 },
 }
 
-fn stored_frame_position(
+pub(crate) fn stored_frame_position(
     request: &Message,
     answerer: ValidatorId,
     chain: &[u8],
@@ -214,6 +214,13 @@ fn stored_frame_position(
     else {
         return Err(Error::UnsupportedType(request.body.type_code()));
     };
+    let Some(prefix) = frame.get(..4) else {
+        return Err(Error::Length);
+    };
+    let declared = u32::from_be_bytes(prefix.try_into().unwrap()) as usize;
+    if declared > MAX_MESSAGE_BYTES || declared != frame.len() - 4 {
+        return Err(Error::Length);
+    }
     let Some(payload) = frame.get(4..).and_then(|b| {
         b.len()
             .checked_sub(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES)
@@ -260,7 +267,7 @@ fn stored_frame_position(
 
 // Both ends apply the same ordered range. A mark need not still be present
 // in the answerer's log after a prune or a restart.
-fn position(
+pub(crate) fn position(
     request: &Message,
     answerer: ValidatorId,
     m: &Message,

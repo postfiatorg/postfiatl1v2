@@ -256,9 +256,8 @@ fn slow_maximum_frame_resets_both_timers_and_stalled_partial_read_expires() {
     let start = Instant::now();
     let mut now = start;
     loop {
-        // Advance the synthetic clock enough per poll that a 64 MiB transfer
-        // spans well past the 10 s idle timers under the 4 MiB/poll budget.
-        now += Duration::from_millis(1_500);
+        let before_written = a.peers[&remote].written;
+        let before_incoming = b.peers[&other].incoming.len();
         a.poll_at(now).unwrap();
         let received = b.poll_at(now).unwrap();
         assert!(a.peers.contains_key(&remote) && b.peers.contains_key(&other));
@@ -266,6 +265,16 @@ fn slow_maximum_frame_resets_both_timers_and_stalled_partial_read_expires() {
             assert_eq!(event.frame, data);
             break;
         }
+        let moved = a.peers[&remote].written.saturating_sub(before_written).max(
+            b.peers[&other]
+                .incoming
+                .len()
+                .saturating_sub(before_incoming),
+        );
+        // Advance synthetic clock proportionally to bytes moved (~35 s across 64 MiB)
+        // so both fast and slow loopbacks exercise the > 20 s timer-reset window reliably.
+        let step_ms = ((moved as u128 * 35_000) / COBALT_V2_MAX_FRAME_BYTES as u128) as u64;
+        now += Duration::from_millis(step_ms.max(1));
         assert!(now.duration_since(start) < Duration::from_secs(120));
         std::thread::yield_now();
     }
@@ -1125,11 +1134,12 @@ fn opposite_dial_after_reply_but_before_first_frame_keeps_lower_id() {
         for i in 0..2 {
             let request = confirmation(&nodes[i]);
             nodes[i].try_send(addresses[1 - i], &request).unwrap();
+            let mut write_budget = PEER_IO_BUDGET_PER_POLL;
             nodes[i]
                 .peers
                 .get_mut(&addresses[1 - i])
                 .unwrap()
-                .write_once(Instant::now())
+                .write_once(Instant::now(), &mut write_budget)
                 .unwrap();
         }
         until(|| {
@@ -3302,6 +3312,43 @@ fn large_repeated_live_duplicates_drop_proportionally_to_frame_size() {
         "two small live frames (first + 1 repeat) must stay at most 1 + 1 + 16 = 18 pts"
     );
 
+    // 1b. First-time valid 3.50 MiB live CHECKs cost 1 point each (no extra_live_bytes),
+    // so a returning honest member sending 64 missed large CHECKs is never false-dropped.
+    let mut returning_receiver = server(0, cfg);
+    let mut returning_member = server(1, TransportConfig::default());
+    returning_receiver.set_view_members(BTreeSet::from([id(1)]));
+    let (ret_remote, ret_other) = connect(&mut returning_receiver, &mut returning_member);
+    answer_confirmation(&mut returning_receiver, &mut returning_member, ret_other);
+    let mut returning_cfg = cfg;
+    returning_cfg.charges.decay_per_sec = 0;
+    returning_receiver
+        .peers
+        .get_mut(&ret_remote)
+        .unwrap()
+        .charges
+        .update_config(returning_cfg.charges, 0);
+    // Deliver 4 distinct 3.50 MiB valid CHECKs and assert exact 1 point each (not 14+ each).
+    for k in 1..=4u64 {
+        let chk = large_check_frame(1, k * 15_000, 65_535);
+        let ev = deliver_at(
+            &mut returning_receiver,
+            &mut returning_member,
+            ret_other,
+            &chk,
+            Instant::now(),
+        );
+        assert_eq!(
+            returning_receiver.charge(&ev, PeerCharge::Valid).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(
+        returning_receiver.peers[&ret_remote].charges.score, 4_000,
+        "four distinct 3.50 MiB valid CHECKs must cost exactly 4 points (1 pt each)"
+    );
+    assert_eq!(returning_receiver.charge_drops(), 0);
+    drop((returning_receiver, returning_member));
+
     // 2. Repeated 3.50 MiB live CHECK duplicates must drop within <= 3 repeats
     // under K = 6 instead of letting a liar sustain 28+ MiB/s at 17 pts/frame.
     let max_check = large_check_frame(1, 15_000, 65_535);
@@ -3340,4 +3387,254 @@ fn large_repeated_live_duplicates_drop_proportionally_to_frame_size() {
         "repeated 3.50 MiB live CHECK duplicates must exceed drop_threshold within 3 repeats"
     );
     assert_eq!(receiver.charge_drops(), 1);
+}
+
+#[test]
+fn poll_caps_aggregate_bytes_serves_members_before_strangers_and_rotates_start_peer() {
+    // 6 fast members + 2 fast strangers all sending 3.50 MiB frames simultaneously.
+    // Total queued inbound exceeds POLL_IO_BUDGET (16 MiB) and POLL_RECEIVED_BYTES_BUDGET (16 MiB).
+    let peer_keys: Vec<SignatureKeyPair> = (0u8..8)
+        .map(|i| signature::keygen_from_seed(MlDsa87, &[20 + i; 32]).unwrap())
+        .collect();
+    let peer_ids: Vec<ValidatorId> = peer_keys
+        .iter()
+        .map(|k| sha3_256_bytes(&k.public_key))
+        .collect();
+    let mut hub = server(0, TransportConfig::default());
+    hub.set_view_members(peer_ids[..6].iter().copied().collect());
+
+    let make_check_for = |k: &SignatureKeyPair, vid: ValidatorId| -> Vec<u8> {
+        let pairs: Vec<(u64, Digest)> = (0..65_535usize)
+            .map(|i| {
+                let mut d = [0u8; 48];
+                d[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                d[8] = vid[0];
+                (1u64, Digest(d))
+            })
+            .collect();
+        Message {
+            chain: Chain::decode(&[0; 53]).unwrap(),
+            sender: Id(vid),
+            slot: 0,
+            body: MessageBody::Check {
+                time: 15_000,
+                pairs,
+            },
+        }
+        .encode(Some(k))
+        .unwrap()
+    };
+
+    // Connect strangers BEFORE members so strangers occupy lower SocketAddrs
+    // in hub.peers's BTreeMap; removing member-first prioritization would
+    // therefore serve strangers before members.
+    let mut strangers: Vec<(CobaltV2Transport<'_>, SocketAddr, Vec<u8>)> = (6..8)
+        .map(|i| {
+            let mut peer = CobaltV2Transport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                TransportConfig::default(),
+                vec![0; 53],
+                &peer_keys[i],
+                BTreeSet::<ValidatorId>::new(),
+            )
+            .unwrap();
+            let (remote, _hub_addr) = connect(&mut peer, &mut hub);
+            let chk = make_check_for(&peer_keys[i], peer_ids[i]);
+            (peer, remote, chk)
+        })
+        .collect();
+    let mut members: Vec<(CobaltV2Transport<'_>, SocketAddr, Vec<u8>)> = (0..6)
+        .map(|i| {
+            let mut peer = CobaltV2Transport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                TransportConfig::default(),
+                vec![0; 53],
+                &peer_keys[i],
+                BTreeSet::<ValidatorId>::new(),
+            )
+            .unwrap();
+            let (remote, _hub_addr) = connect(&mut peer, &mut hub);
+            let chk = make_check_for(&peer_keys[i], peer_ids[i]);
+            (peer, remote, chk)
+        })
+        .collect();
+
+    // Queue 2 x 3.50 MiB frames from every peer (16 frames = ~58.8 MiB total) and flush senders.
+    for (peer, remote, chk) in strangers.iter_mut().chain(members.iter_mut()) {
+        peer.try_send(*remote, chk).unwrap();
+        peer.try_send(*remote, chk).unwrap();
+    }
+    for _ in 0..8 {
+        for (peer, _, _) in strangers.iter_mut().chain(members.iter_mut()) {
+            let _ = peer.poll();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Reset both cursors so the contested loop starts deterministically at
+    // index 0 of each class.
+    hub.member_poll_cursor = 0;
+    hub.stranger_poll_cursor = 0;
+
+    // Track per-poll max received bytes, whether members arrive before strangers under load,
+    // whether zero-service keeps stranger_poll_cursor stationary, and whether cursor rotation
+    // delivers the highest-address member's 1st frame before the lowest-address member's 2nd.
+    let mut member_addrs_sorted: Vec<SocketAddr> = hub
+        .peers
+        .iter()
+        .filter(|(_, p)| hub.view_members.contains(&p.id))
+        .map(|(&a, _)| a)
+        .collect();
+    member_addrs_sorted.sort();
+    let first_member_id = hub.peers[member_addrs_sorted.first().unwrap()].id;
+    let last_member_id = hub.peers[member_addrs_sorted.last().unwrap()].id;
+
+    let mut max_received_bytes_per_poll = 0usize;
+    let mut first_batch_member_count = 0usize;
+    let mut first_batch_stranger_count = 0usize;
+    let mut member_cursor_after_first_batch = 0usize;
+    let mut stranger_cursor_after_first_batch = usize::MAX;
+    let mut first_member_count_when_last_member_first_arrived: Option<usize> = None;
+    let mut delivered_by_peer: BTreeMap<ValidatorId, usize> = BTreeMap::new();
+    let mut polls = 0usize;
+    while delivered_by_peer.values().sum::<usize>() < 16 && polls < 64 {
+        for (peer, _, _) in strangers.iter_mut().chain(members.iter_mut()) {
+            let _ = peer.poll();
+        }
+        let batch = hub.poll().unwrap();
+        let batch_bytes: usize = batch.iter().map(|e| e.frame.len()).sum();
+        max_received_bytes_per_poll = max_received_bytes_per_poll.max(batch_bytes);
+        if first_batch_member_count == 0 && first_batch_stranger_count == 0 && !batch.is_empty() {
+            member_cursor_after_first_batch = hub.member_poll_cursor;
+            stranger_cursor_after_first_batch = hub.stranger_poll_cursor;
+            for ev in &batch {
+                if hub.view_members.contains(&ev.peer_id) {
+                    first_batch_member_count += 1;
+                } else {
+                    first_batch_stranger_count += 1;
+                }
+            }
+        }
+        for ev in batch {
+            *delivered_by_peer.entry(ev.peer_id).or_default() += 1;
+            if ev.peer_id == last_member_id
+                && first_member_count_when_last_member_first_arrived.is_none()
+            {
+                first_member_count_when_last_member_first_arrived = Some(
+                    delivered_by_peer
+                        .get(&first_member_id)
+                        .copied()
+                        .unwrap_or(0),
+                );
+            }
+        }
+        polls += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 1. Aggregate received bytes in any single poll is strictly bounded (cannot exceed
+    // POLL_RECEIVED_BYTES_BUDGET + 1 completing frame).
+    let max_frame = members[0].2.len();
+    assert!(
+        max_received_bytes_per_poll <= POLL_RECEIVED_BYTES_BUDGET + max_frame,
+        "single poll received {max_received_bytes_per_poll} B, exceeding cap {}",
+        POLL_RECEIVED_BYTES_BUDGET + max_frame
+    );
+    // 2. Members were prioritized ahead of strangers even though strangers hold lower SocketAddrs.
+    assert!(
+        first_batch_member_count > 0 && first_batch_stranger_count == 0,
+        "members must be served before strangers when poll budget is contested (members={first_batch_member_count}, strangers={first_batch_stranger_count})"
+    );
+    // 3. Zero-service does not advance stranger_poll_cursor.
+    assert_eq!(
+        stranger_cursor_after_first_batch, 0,
+        "stranger_poll_cursor must stay at 0 when no stranger was served"
+    );
+    // 4. Cursor rotation advanced off 0 and served last_member_id's 1st frame before
+    // first_member_id's 2nd frame (impossible with a static cursor at 0).
+    assert_ne!(
+        member_cursor_after_first_batch, 0,
+        "member_poll_cursor must advance after a contested member poll"
+    );
+    assert!(
+        first_member_count_when_last_member_first_arrived.is_some_and(|c| c < 2),
+        "last member must deliver its 1st frame before first member delivers its 2nd (first_member_count={first_member_count_when_last_member_first_arrived:?})"
+    );
+    assert_eq!(
+        delivered_by_peer.get(&last_member_id).copied().unwrap_or(0),
+        2,
+        "last member in address order must receive all its frames (counts={delivered_by_peer:?})"
+    );
+}
+
+#[test]
+fn read_with_budget_bills_bytes_before_returning_frame_error() {
+    use super::session::{FrameReader, Session};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut writer = TcpStream::connect(addr).unwrap();
+    let (mut reader_stream, _) = listener.accept().unwrap();
+    reader_stream.set_nonblocking(true).unwrap();
+
+    // Case 1: oversized length prefix (> max_frame_bytes) must still charge the 4 bytes read.
+    let mut session = Session::new(&[0x11; 32], &[0x22; 48], false).unwrap();
+    let mut reader = FrameReader::default();
+    let mut scratch = [0u8; QUANTUM];
+    let oversized_len = (COBALT_V2_MAX_FRAME_BYTES as u32) + 1;
+    writer.write_all(&oversized_len.to_be_bytes()).unwrap();
+    let mut budget = 1024usize;
+    let err = reader
+        .read_with_budget(
+            &mut reader_stream,
+            &mut session,
+            &mut scratch,
+            COBALT_V2_MAX_FRAME_BYTES,
+            &mut budget,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        budget,
+        1024 - 4,
+        "oversized prefix bytes must be billed before returning Err"
+    );
+
+    // Case 2: corrupted AEAD frame must charge all payload+tag bytes read before session.open fails.
+    let mut reader2 = FrameReader::default();
+    let mut session2 = Session::new(&[0x11; 32], &[0x22; 48], false).unwrap();
+    let mut bad_frame = Vec::with_capacity(4 + 16 + 16);
+    bad_frame.extend_from_slice(&16u32.to_be_bytes());
+    bad_frame.extend_from_slice(&[0xaa; 32]); // 16 body + 16 bad tag
+    writer.write_all(&bad_frame).unwrap();
+    let mut budget2 = 1024usize;
+    // First call reads the 4-byte prefix.
+    assert!(reader2
+        .read_with_budget(
+            &mut reader_stream,
+            &mut session2,
+            &mut scratch,
+            COBALT_V2_MAX_FRAME_BYTES,
+            &mut budget2,
+        )
+        .unwrap()
+        .is_none());
+    // Second call reads the 32-byte body+tag and fails in session.open.
+    let err2 = reader2
+        .read_with_budget(
+            &mut reader_stream,
+            &mut session2,
+            &mut scratch,
+            COBALT_V2_MAX_FRAME_BYTES,
+            &mut budget2,
+        )
+        .unwrap_err();
+    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        budget2,
+        1024 - bad_frame.len(),
+        "corrupted frame bytes must be billed before returning Err"
+    );
 }

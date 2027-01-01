@@ -39,21 +39,15 @@ fn invalid(_: impl std::fmt::Debug) -> io::Error {
 }
 
 const QUANTUM: usize = 64 * 1024;
-const IO_BUDGET_PER_POLL: usize = 4 * 1024 * 1024;
+const PEER_IO_BUDGET_PER_POLL: usize = 4 * 1024 * 1024;
+const POLL_IO_BUDGET: usize = 16 * 1024 * 1024;
+const POLL_RECEIVED_BYTES_BUDGET: usize = 16 * 1024 * 1024;
 
 /// COB-5 (1): once a frame begins, allow at least timeout (10s) plus 1 second
 /// per 65,536 bytes of declared plaintext length to finish it.
 fn frame_total_timeout(base: Duration, declared_len: usize) -> Duration {
     let extra_secs = (declared_len as u64).div_ceil(65_536);
     base.saturating_add(Duration::from_secs(extra_secs))
-}
-
-fn extra_live_bytes(frame: &[u8], chain: &[u8], requested: bool, cfg: PeerChargeConfig) -> usize {
-    if requested || matches!(requests::kind(frame, chain), Some(20 | 22 | 24 | 26)) {
-        return 0;
-    }
-    let threshold = usize::try_from(cfg.bytes_per_point.max(1)).unwrap_or(usize::MAX);
-    frame.len().saturating_sub(threshold)
 }
 
 fn check_len(n: usize) -> io::Result<usize> {
@@ -459,9 +453,8 @@ impl Peer {
         }
     }
 
-    fn write_once(&mut self, now: Instant) -> io::Result<()> {
-        let mut budget = IO_BUDGET_PER_POLL;
-        while budget > 0 {
+    fn write_once(&mut self, now: Instant, write_budget: &mut usize) -> io::Result<()> {
+        while *write_budget > 0 {
             let Some(queued) = self.outgoing.front() else {
                 break;
             };
@@ -470,12 +463,12 @@ impl Peer {
             }
             self.write_started.get_or_insert(now);
             let frame = &queued.wire;
-            let end = frame.len().min(self.written + budget);
+            let end = frame.len().min(self.written + *write_budget);
             let n = write_some(&mut self.stream, &frame[self.written..end])?;
             if n == 0 {
                 break;
             }
-            budget -= n;
+            *write_budget -= n;
             self.written += n;
             self.last_write = Some(now);
             // An ongoing write keeps an idle connection alive, but
@@ -497,39 +490,38 @@ impl Peer {
         Ok(())
     }
 
-    fn read_once(&mut self, now: Instant, buf: &mut [u8; QUANTUM]) -> io::Result<Option<Vec<u8>>> {
+    fn read_once(
+        &mut self,
+        now: Instant,
+        buf: &mut [u8; QUANTUM],
+        read_budget: &mut usize,
+    ) -> io::Result<Option<Vec<u8>>> {
         if let Some(frame) = self.first.take() {
             self.last_read = now;
             self.frame_started = None;
             return Ok(Some(frame));
         }
-        let mut read_budget = IO_BUDGET_PER_POLL;
-        loop {
-            let before = self.incoming.len();
-            let frame = self.incoming.read_with_limit(
+        while *read_budget > 0 {
+            let before = *read_budget;
+            let frame = self.incoming.read_with_budget(
                 &mut self.stream,
                 &mut self.session,
                 buf,
                 COBALT_V2_MAX_FRAME_BYTES,
+                read_budget,
             )?;
-            let after = self.incoming.len();
-            if frame.is_some() || after != before {
-                self.last_read = now;
-                if frame.is_some() {
-                    self.frame_started = None;
-                    return Ok(frame);
-                }
-                self.requests.note_peer_activity(now);
-                self.frame_started.get_or_insert(now);
-                let advanced = after.saturating_sub(before);
-                if advanced == 0 || read_budget <= advanced {
-                    return Ok(None);
-                }
-                read_budget -= advanced;
-            } else {
+            if *read_budget == before {
                 return Ok(None);
             }
+            self.last_read = now;
+            if frame.is_some() {
+                self.frame_started = None;
+                return Ok(frame);
+            }
+            self.requests.note_peer_activity(now);
+            self.frame_started.get_or_insert(now);
         }
+        Ok(None)
     }
 }
 
@@ -559,6 +551,8 @@ pub struct CobaltV2Transport<'a> {
     active_coin_keys: usize,
     start: Instant,
     scratch: Box<[u8; QUANTUM]>,
+    member_poll_cursor: usize,
+    stranger_poll_cursor: usize,
     charge_drops: u64,
     stranger_charges: StrangerCharges,
     identity_mismatches: Vec<(SocketAddr, ValidatorId)>,
@@ -602,6 +596,8 @@ impl<'a> CobaltV2Transport<'a> {
             peers: BTreeMap::new(),
             start: Instant::now(),
             scratch: Box::new([0; QUANTUM]),
+            member_poll_cursor: 0,
+            stranger_poll_cursor: 0,
             charge_drops: 0,
             stranger_charges: BTreeMap::new(),
             identity_mismatches: Vec::new(),
@@ -1165,37 +1161,15 @@ impl<'a> CobaltV2Transport<'a> {
             other => other,
         };
         let stranger = !self.view_members.contains(&peer.id);
-        let now = Instant::now();
-        let extra_bytes = if matches!(event, PeerCharge::Valid) {
-            extra_live_bytes(
-                &received.frame,
-                &self.local.chain,
-                received.requested,
-                peer.charges.config(),
-            )
-        } else {
-            0
-        };
-        let mut result = peer.meter(
+        let result = peer.meter(
             event,
-            now,
+            Instant::now(),
             self.start,
             stranger.then_some((
                 &mut self.stranger_charges,
                 received.addr.ip().to_canonical(),
             )),
         );
-        if result == ChargeResult::Keep && extra_bytes > 0 {
-            result = peer.meter(
-                PeerCharge::AnswerBytes(extra_bytes),
-                now,
-                self.start,
-                stranger.then_some((
-                    &mut self.stranger_charges,
-                    received.addr.ip().to_canonical(),
-                )),
-            );
-        }
         if result == ChargeResult::ShouldDrop {
             self.peers.remove(&received.addr);
             self.charge_drops += 1;
@@ -1240,7 +1214,34 @@ impl<'a> CobaltV2Transport<'a> {
         let ms = now.duration_since(self.start).as_millis() as u64;
         let mut received = Vec::new();
         let mut disconnected = Vec::new();
-        for (&addr, p) in &mut self.peers {
+        let mut member_addrs = Vec::new();
+        let mut stranger_addrs = Vec::new();
+        for (&addr, p) in &self.peers {
+            if self.view_members.contains(&p.id) {
+                member_addrs.push(addr);
+            } else {
+                stranger_addrs.push(addr);
+            }
+        }
+        if !member_addrs.is_empty() {
+            let start = self.member_poll_cursor % member_addrs.len();
+            member_addrs.rotate_left(start);
+        }
+        if !stranger_addrs.is_empty() {
+            let start = self.stranger_poll_cursor % stranger_addrs.len();
+            stranger_addrs.rotate_left(start);
+        }
+        let mut poll_budget = POLL_IO_BUDGET;
+        let mut received_bytes = 0usize;
+        let mut members_served = 0usize;
+        let mut strangers_served = 0usize;
+        let ordered = member_addrs
+            .iter()
+            .copied()
+            .map(|addr| (addr, true))
+            .chain(stranger_addrs.iter().copied().map(|addr| (addr, false)));
+        for (addr, member) in ordered {
+            let p = self.peers.get_mut(&addr).unwrap();
             let in_frame = p.incoming.len() > 0;
             let read_limit = if in_frame {
                 self.config.timeout
@@ -1268,17 +1269,47 @@ impl<'a> CobaltV2Transport<'a> {
                 || write_total_expired
                 || p.last_write
                     .is_some_and(|t| now.duration_since(t) >= self.config.timeout)
-                || p.write_once(now).is_err()
             {
                 disconnected.push(addr);
                 continue;
             }
+            if poll_budget == 0 {
+                continue;
+            }
+            let can_read = received_bytes < POLL_RECEIVED_BYTES_BUDGET;
+            if can_read {
+                if member {
+                    members_served += 1;
+                } else {
+                    strangers_served += 1;
+                }
+            }
+            let mut peer_write_budget = PEER_IO_BUDGET_PER_POLL.min(poll_budget);
+            let before_write = peer_write_budget;
+            let write_res = p.write_once(now, &mut peer_write_budget);
+            poll_budget = poll_budget.saturating_sub(before_write - peer_write_budget);
+            if write_res.is_err() {
+                disconnected.push(addr);
+                continue;
+            }
+            if !can_read {
+                continue;
+            }
             // Drain a bounded burst of small votes when a validator is
-            // consuming them as one atomic batch. Leave headers, requests
-            // and large frames as individual turns for fairness.
+            // consuming them as one atomic batch. Share one read budget across
+            // the inner loop and cap total bytes queued in `received`.
+            let mut peer_read_budget = PEER_IO_BUDGET_PER_POLL.min(poll_budget);
             let mut budget = QUANTUM;
             for _ in 0..8 {
-                let read = p.read_once(now, &mut self.scratch);
+                if received_bytes >= POLL_RECEIVED_BYTES_BUDGET {
+                    break;
+                }
+                if peer_read_budget == 0 && p.first.is_none() {
+                    break;
+                }
+                let before_read = peer_read_budget;
+                let read = p.read_once(now, &mut self.scratch, &mut peer_read_budget);
+                poll_budget = poll_budget.saturating_sub(before_read - peer_read_budget);
                 match read {
                     Ok(Some(frame)) => {
                         p.first_received.get_or_insert(now);
@@ -1324,7 +1355,6 @@ impl<'a> CobaltV2Transport<'a> {
                             Reply::Coin(checked) => (None, false, None, Some(checked)),
                             Reply::Other => (None, false, None, None),
                         };
-                        let member = self.view_members.contains(&p.id);
                         let live_vote = !requested
                             && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
                         if member && live_vote {
@@ -1359,43 +1389,24 @@ impl<'a> CobaltV2Transport<'a> {
                         } else {
                             PeerCharge::Valid
                         };
-                        let extra_bytes = if matches!(charge, PeerCharge::Valid) {
-                            extra_live_bytes(
-                                &frame,
-                                &self.local.chain,
-                                requested,
-                                p.charges.config(),
-                            )
-                        } else {
-                            0
-                        };
-                        let mut meter_res = p.meter(
+                        if p.meter(
                             charge,
                             now,
                             self.start,
                             (!member)
                                 .then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
-                        );
-                        if meter_res == ChargeResult::Keep && extra_bytes > 0 {
-                            meter_res = p.meter(
-                                PeerCharge::AnswerBytes(extra_bytes),
-                                now,
-                                self.start,
-                                (!member).then_some((
-                                    &mut self.stranger_charges,
-                                    addr.ip().to_canonical(),
-                                )),
-                            );
-                        }
-                        if meter_res == ChargeResult::ShouldDrop {
+                        ) == ChargeResult::ShouldDrop
+                        {
                             self.charge_drops += 1;
                             disconnected.push(addr);
                             break;
                         }
+                        received_bytes = received_bytes.saturating_add(frame.len());
                         budget = budget.saturating_sub(frame.len());
                         let drain = engine.is_some()
                             && !portion_complete
                             && budget > 0
+                            && received_bytes < POLL_RECEIVED_BYTES_BUDGET
                             && matches!(
                                 requests::kind(&frame, &self.local.chain),
                                 Some(1..=13 | 15 | 16)
@@ -1426,6 +1437,24 @@ impl<'a> CobaltV2Transport<'a> {
                     }
                 }
             }
+        }
+        if !member_addrs.is_empty() && members_served > 0 {
+            let step = if members_served == member_addrs.len() {
+                1
+            } else {
+                members_served
+            };
+            self.member_poll_cursor =
+                (self.member_poll_cursor.wrapping_add(step)) % member_addrs.len();
+        }
+        if !stranger_addrs.is_empty() && strangers_served > 0 {
+            let step = if strangers_served == stranger_addrs.len() {
+                1
+            } else {
+                strangers_served
+            };
+            self.stranger_poll_cursor =
+                (self.stranger_poll_cursor.wrapping_add(step)) % stranger_addrs.len();
         }
         for addr in disconnected {
             self.remove_peer(addr, now);
