@@ -159,12 +159,12 @@ A slower result is a failed release check. When a measurement selects a faster s
 
 | Layout | Payment | Best median | Source |
 |---|---|---:|---|
-| Six validators, New Jersey proxy, client on the proxy host | Normal (L1) | 2.96 s (five samples) | §1, December 16 |
-| Same | FastPay (APPLY) | 0.29 s (five samples) | §1, December 16 |
+| Six validators, New Jersey proxy, client on the proxy host | Normal (L1) | 1.44 s (52 samples) | [December 28](../handoffs/2026-12-28___goodalexander__release_17_1_live_payment_speed_floor_and_the_overnight_test.md) |
+| Same | FastPay (APPLY) | 0.44 s (52 samples) | [December 28](../handoffs/2026-12-28___goodalexander__release_17_1_live_payment_speed_floor_and_the_overnight_test.md) |
 | 25 validators, one per machine, three continents | Normal (L1) | 4.45 s (50 samples) | [December 22](../status/payment-speed-25-validators-20261222.md) |
 | 25 validators on six hosts, client beside the proxy | FastPay (APPLY) | 1.36 s (ten samples) | [December 18](../status/payment-performance-gate-20261218.md) |
 
-The five-sample rows are provisional floors. Replace each with the first 50-payment run on the same layout.
+The December 28 rows replace the five-sample floors of December 16.
 
 | Process | Required setting |
 |---|---|
