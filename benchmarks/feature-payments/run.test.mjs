@@ -300,6 +300,8 @@ test('restart after FastPay apply requires matching block evidence without anoth
   }
   assert.equal(reads, 2);
   assert.equal(JSON.parse(readFileSync(join(dir, 'samples.jsonl'))).anchor_height_bound, 10);
+  // Routes are never pooled, so a proxy run cannot continue through the browser.
+  await assert.rejects(measure({ ...options, port: 9222 }, call, wallets, domain, 6), /Run settings/);
 });
 
 test('CLI traces all calls and splits normal confirmation without logging payloads', async t => {

@@ -251,6 +251,7 @@ export async function measure(options, call, wallets, domain, validators) {
   ] : [step];
   const identity = { domain, addresses: wallets.map(w => w.address), count, series, amount, wrap, maxFee, maxTotal };
   if (options.cert) identity.cert = true;
+  if (options.port) identity.browser = true;
   const log = dryRun ? null : results(dir, identity, meta);
   let previewSpent = 0;
   const ctx = { ...options, call, wallets, domain, validators, log, previewKeys: new Set(), preview: [],
