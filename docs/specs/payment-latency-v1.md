@@ -177,7 +177,7 @@ Enable `POSTFIAT_VALIDATOR_TX_SHARE=session` only after every active validator a
 
 | Rules | Code or evidence | Named test and pass condition |
 |---|---|---|
-| R4 | running process environments, `benchmarks/feature-payments/run` | release_speed_floor (to be written; until then the operator runs both series and keeps the output) compares 50 normal and 50 FastPay payments with the R4 table and fails above 120% of the best median |
+| R4 | running process environments, `benchmarks/feature-payments/run`, `benchmarks/feature-payments/release-speed-floor.mjs` | release_speed_floor compares 50 normal and 50 FastPay payments with the R4 table and fails above 120% of the best median |
 | C1–C3, W3 | `benchmarks/feature-payments/run.test.mjs`, `wallet-proxy/rpc-routing.js` | durable_certificate_clock separates CERT, APPLY and accepted L1 |
 | C4, P1–P2, W7 | placement manifest and retained per-hop trace | fixed_placement_matrix accounts for ≥90% of each median |
 | W1 | `wallet-proxy/fastpay-rpc-v2-client.js` | order_not_cached sends exactly one full retry |

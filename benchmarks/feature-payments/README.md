@@ -1,6 +1,6 @@
 # Payment timings
 
-Use Node 22 and two dedicated Option D test wallets. Install the existing proxy dependencies with `npm ci --prefix wallet-proxy`. Run the offline suite with `node --test benchmarks/feature-payments/run.test.mjs`.
+Use Node 22 and two dedicated Option D test wallets. Install the existing proxy dependencies with `npm ci --prefix wallet-proxy`. Run the offline suite with `node --test benchmarks/feature-payments/*.test.mjs`.
 
 Each pair of root and everyday JSON backups must belong to the network being measured. Keep them outside the checkout. Fund wallet 1 first. Start with an empty wallet 2 and no other activity on these accounts. The default cycle sends 2,000 atoms to wallet 2, moves 20,000 atoms from wallet 1 into FastPay, sends 2,000 there and withdraws **all** of wallet 2's FastPay PFT to its ordinary balance. Wallet 1 keeps its FastPay change. Each account gets its everyday key appointed once when needed.
 
@@ -29,6 +29,18 @@ Each sample's `client_proxy` counts UTF-8 bytes in the original WebSocket messag
 For the other hop, start the proxy with `FASTPAY_TRAFFIC_LOG=1` (off by default). Sum `fastpay_traffic` log lines by `lock_id` matching the FastPay sample's `id`, after replication finishes. Each line counts one sign or apply attempt, including retries. JSON includes the newline, V2 includes the five-byte header before TLS. V2 codes 1, 2 and 3 mean sign, votes-only apply and full-order fallback. An unanswered write has zero exchanges. Keep logs private because the lock ID links requests. Background reads and convergence checks are outside these totals.
 
 The clock starts at submission and stops at a matching accepted receipt. FastPay starts at the first vote request and ends at a verified quorum of distinct signed apply acknowledgements. Balance visibility is checked afterwards. The proxy's later committee reports give an upper bound on the block height of inclusion. Before spending a FastPay output, the runner waits separately for a quorum to report it in a block. Run a block producer on private chains. Resume after a timeout with the same command. Recovery by later block inclusion carries no FastPay latency.
+
+## Release speed check
+
+`release-speed-floor.mjs` checks the payment series that rule R4 of the [payment speed spec](../../docs/specs/payment-latency-v1.md) asks for. Measure both payment types in one run. Four cycles of 13 give 52 of each and keep wallet 2 within 16 objects. Use the arguments above without `--dry-run`, set `--source live --machines separate` and the deployed release and revision, add `--count 4 --payments-per-cycle 13 --wrap-atoms 50000` and use `--max-total-atoms 710000`, which covers every fee up to the 1,800 cap. Then pass the output directory:
+
+```bash
+node benchmarks/feature-payments/release-speed-floor.mjs --layout "client on the proxy host" "$RUN_DIR"
+```
+
+It exits with 1 unless both types have 50 different payments, every step is confirmed and timed, the run finished, and each median is within 120% of the R4 table. For normal payments alone, run `--step normal-payment --count 50`. The check prints that result and still exits with 1, because R4 needs both. `--layout` is part of one layout name in that table, because the run files don't record where the client was.
+
+It only sees the run you pass. Report every run you made for the release, including a failed one. It does not check the settings in R4.
 
 ## Call timings
 
