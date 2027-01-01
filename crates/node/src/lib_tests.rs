@@ -37,6 +37,8 @@ mod tests {
     mod external_lane_amendment_tests;
     #[cfg(feature = "new-devnet-accounts")]
     pub(crate) mod fastpay_account_epoch;
+    #[cfg(feature = "new-devnet-accounts")]
+    mod fits_block;
     mod fastpay_commitment_versions;
     mod fastpay_committee_any_size;
     mod fastpay_committee_rules_v1;

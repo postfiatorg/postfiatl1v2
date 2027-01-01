@@ -1460,6 +1460,35 @@ fn admit_one<T: serde::Serialize>(
     })
 }
 
+// Bound both the lifetime and memory cost of peer refusal records. If full,
+// suppress new IDs until space expires instead of evicting unexpired IDs.
+fn log_block_refusal(id: &str) {
+    static SEEN: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    if id.len() > 96 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let interval = Duration::from_secs(10 * 60);
+    if seen
+        .get(id)
+        .is_some_and(|at| now.duration_since(*at) < interval)
+    {
+        return;
+    }
+    if seen.len() >= MAX_RECEIVED_TX_IDS {
+        seen.retain(|_, at| now.duration_since(*at) < interval);
+        if seen.len() >= MAX_RECEIVED_TX_IDS {
+            return;
+        }
+    }
+    seen.insert(id.to_owned(), now);
+    eprintln!("mempool refused {id}: exceeds_block_limits");
+}
+
 /// Admits each entry in order. Refusals are counted, not fatal: the sender
 /// keeps its copy and the transaction can still reach a proposer from there.
 fn admit_shared_entries(
@@ -1473,6 +1502,9 @@ fn admit_shared_entries(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ack.already_known += 1,
         Err(error) => {
             ack.refused += 1;
+            if error.to_string() == "exceeds_block_limits" {
+                log_block_refusal(tx_id);
+            }
             if ack.detail.len() < 4 {
                 ack.detail.push(format!("{tx_id}: {error}"));
             }
@@ -2381,6 +2413,10 @@ pub(crate) fn run_validator_loop(
     validate_status_matches_topology(&local_status, &topology)?;
     postfiat_node::reconcile_transactional_tip_sidecar(&config.data_dir)
         .map_err(|error| format!("validator loop sidecar reconcile failed: {error}"))?;
+    // The list never keeps a validator from voting: a failed check leaves every entry.
+    if let Err(error) = postfiat_node::reconcile_terminal_mempool_entries(&config.data_dir) {
+        eprintln!("WARN mempool startup check failed, no entry removed: {error}");
+    }
     let loop_dir = validator_loop_dir(&config.data_dir);
     std::fs::create_dir_all(loop_dir.join("rounds"))
         .map_err(|error| format!("validator loop directory create failed: {error}"))?;
