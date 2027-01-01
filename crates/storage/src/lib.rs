@@ -949,7 +949,7 @@ impl NodeStore {
     }
 
     pub fn read_chain_tip(&self) -> io::Result<ChainTipState> {
-        if self.transactional_storage_active()? {
+        if let Some(meta) = self.active_transactional_meta()? {
             let legacy_schema =
                 match self.read_json::<ChainTipState>(self.data_dir.join(CHAIN_TIP_FILE)) {
                     Ok(tip) => tip.schema,
@@ -958,6 +958,11 @@ impl NodeStore {
                     }
                     Err(error) => return Err(error),
                 };
+            // A read-only lookup cannot reuse the shared writer handle.
+            // Use the same snapshot for activation and the finalized tip.
+            if self.read_only {
+                return Ok(meta.chain_tip(legacy_schema));
+            }
             return Ok(self.transactional_store()?.meta()?.chain_tip(legacy_schema));
         }
         self.read_json(self.data_dir.join(CHAIN_TIP_FILE))

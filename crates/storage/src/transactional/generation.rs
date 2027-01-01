@@ -474,23 +474,27 @@ impl NodeStore {
     }
 
     pub fn transactional_storage_active(&self) -> io::Result<bool> {
+        Ok(self.active_transactional_meta()?.is_some())
+    }
+
+    pub(crate) fn active_transactional_meta(&self) -> io::Result<Option<TransactionalStoreMetaV1>> {
         if !self.storage_backend_mode()?.is_transactional() {
-            return Ok(false);
+            return Ok(None);
         }
         let meta = match self.live_transactional_store() {
             Some(store) => store.meta()?,
             None => {
                 let directory = self.transactional_database_directory()?;
                 if !directory.join(TRANSACTIONAL_DATABASE_FILE).exists() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 self.transactional_store()?.meta()?
             }
         };
         let Some(activation_height) = meta.scheduled_activation_height else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(meta.finalized_height >= activation_height)
+        Ok((meta.finalized_height >= activation_height).then_some(meta))
     }
 
     fn transactional_database_directory(&self) -> io::Result<PathBuf> {

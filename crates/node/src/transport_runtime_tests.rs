@@ -2543,7 +2543,7 @@ mod frame_limit_tests {
                 transport_source: None,
             };
             let reply =
-                rpc_catch_up_call::<String>(&options, "blocks", serde_json::json!({}), "blocks");
+                rpc_catch_up_call::<String>(&options, "blocks", serde_json::json!({}), "blocks", None);
             server.join().unwrap();
             if profile {
                 assert_eq!(reply.unwrap().len(), MAX_TRANSPORT_FRAME_BYTES as usize);

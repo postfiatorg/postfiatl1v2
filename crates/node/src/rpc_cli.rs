@@ -5270,6 +5270,7 @@ fn archive_window_backfill(
         "status",
         serde_json::json!({}),
         "archive-window-backfill-source-status",
+        None,
     )?;
     let profile = has_validator_profile(&options.data_dir);
     validate_rpc_catch_up_domain(&local_before, &source_status, profile)?;
@@ -5286,6 +5287,7 @@ fn archive_window_backfill(
         "archive_window",
         params,
         "archive-window-backfill-window",
+        None,
     )?;
     if bundle.schema != "postfiat-history-archive-window-v1" {
         return Err(format!(
@@ -5403,18 +5405,64 @@ fn rpc_catch_up_with_audit(
         ));
     }
     rpc_catch_up_validate_work_dir(&options.work_dir)?;
-    let local_before = status(NodeOptions {
-        data_dir: options.data_dir.clone(),
-    })
-    .map_err(|error| format!("rpc catch-up local status failed: {error}"))?;
+    let snapshot = || {
+        status(NodeOptions {
+            data_dir: options.data_dir.clone(),
+        })
+        .map_err(|error| {
+            if let Some(source) = options.transport_source.as_deref() {
+                source.local_error(&error);
+            }
+            format!("rpc catch-up local status failed: {error}")
+        })
+    };
+    let mut local_before = snapshot()?;
     let source_status: StatusReport = rpc_catch_up_call(
         &options,
         "status",
         serde_json::json!({}),
         "rpc-catch-up-source-status",
+        None,
     )?;
     let profile = has_validator_profile(&options.data_dir);
-    validate_rpc_catch_up_domain(&local_before, &source_status, profile)?;
+    let transport = options.transport_source.as_deref();
+    // A normal delivery can overtake the signed status call. Rebase only
+    // the validator pull. A command-line audit keeps its original snapshot.
+    loop {
+        if let Some(source) = transport {
+            let tip = validator_catch_up::local_tip(&options.data_dir)
+                .map_err(|e| source.local_error(e))?;
+            if source.finished(tip) {
+                return Ok(serde_json::json!({"applied_count":0,"more_available":false}));
+            }
+            if tip != local_before.block_height {
+                local_before = snapshot()?;
+            }
+        }
+        match rpc_catch_up_from_status(
+            &options,
+            &audit_mode,
+            &local_before,
+            &source_status,
+            profile,
+        ) {
+            // A window or archive became obsolete before send. Keep the peer
+            // tip and request only the remaining suffix, if any.
+            Err(_) if transport.is_some_and(|s| s.take_superseded()) => continue,
+            result => return result,
+        }
+    }
+}
+
+fn rpc_catch_up_from_status(
+    options: &RpcCatchUpOptions,
+    audit_mode: &RpcCatchUpAuditMode,
+    local_before: &StatusReport,
+    source_status: &StatusReport,
+    profile: bool,
+) -> Result<serde_json::Value, String> {
+    let transport = options.transport_source.as_deref();
+    validate_rpc_catch_up_domain(local_before, source_status, profile)?;
 
     let local_height = local_before.block_height;
     let source_height = source_status.block_height;
@@ -5428,13 +5476,15 @@ fn rpc_catch_up_with_audit(
         // the source's tip must be a block this node has.
         let data_dir = options.data_dir.clone();
         let no_work_status =
-            rpc_catch_up_source_not_ahead(&local_before, &source_status, |height| {
+            rpc_catch_up_source_not_ahead(local_before, source_status, |height| {
                 let window = blocks(BlockQueryOptions {
                     data_dir: data_dir.clone(),
                     from_height: Some(height),
                     limit: Some(1),
                 })
-                .map_err(|error| format!("rpc catch-up local block {height} read failed: {error}"))?;
+                .map_err(|error| {
+                    format!("rpc catch-up local block {height} read failed: {error}")
+                })?;
                 Ok(window
                     .into_iter()
                     .find(|block| block.header.height == height)
@@ -5473,9 +5523,10 @@ fn rpc_catch_up_with_audit(
     let max_catch_up_height = local_height
         .checked_add(options.max_blocks as u64)
         .ok_or_else(|| "rpc catch-up max height overflow".to_string())?;
-    let catch_up_to = match &audit_mode {
+    let catch_up_to = match audit_mode {
         RpcCatchUpAuditMode::Full | RpcCatchUpAuditMode::Follow => {
-            std::cmp::min(source_height, max_catch_up_height)
+            let end = source_height.min(max_catch_up_height);
+            transport.map_or(end, |s| s.window_end(end))
         }
         RpcCatchUpAuditMode::CertifiedDelta {
             expected_height, ..
@@ -5499,7 +5550,7 @@ fn rpc_catch_up_with_audit(
         }
     };
     let prepared =
-        rpc_catch_up_preflight_blocks(&options, &local_before, &source_status, catch_up_to)?;
+        rpc_catch_up_preflight_blocks(options, local_before, source_status, catch_up_to)?;
     let preflight_file = options.work_dir.join("rpc-catch-up-preflight.json");
     let preflight_report = serde_json::json!({
         "schema": "postfiat-rpc-catch-up-preflight-v1",
@@ -5533,7 +5584,31 @@ fn rpc_catch_up_with_audit(
     let mut expected_parent = local_before.block_tip_hash.clone();
     let mut applied = Vec::with_capacity(prepared.len());
     for prepared_block in prepared {
+        #[cfg(test)]
+        catch_up_step(&options.data_dir, "before_apply");
+        // Reuse the transactional handle for this block's local work only.
+        // Both tip reads still see fresh metadata. No lease spans a peer read.
+        let _block_lease = transport
+            .map(|source| {
+                postfiat_storage::NodeStore::new(&options.data_dir)
+                    .transactional_store_lease()
+                    .map_err(|e| source.local_error(e))
+            })
+            .transpose()?;
         let block = prepared_block.block;
+        let delivered = || -> Result<bool, String> {
+            let Some(source) = transport else {
+                return Ok(false);
+            };
+            let tip = postfiat_storage::NodeStore::new(&options.data_dir)
+                .read_chain_tip()
+                .map_err(|e| source.local_error(e))?;
+            Ok(source.finished(tip.height) || tip.height >= block.header.height)
+        };
+        if delivered()? {
+            expected_parent = block.header.block_hash;
+            continue;
+        }
         if block.header.parent_hash != expected_parent {
             return Err(format!(
                 "rpc catch-up block {} parent hash mismatch",
@@ -5557,31 +5632,57 @@ fn rpc_catch_up_with_audit(
                 "rpc catch-up certificate reconstruction failed for block {}: {error}",
                 block.header.height
             )
-        })?;
+        });
+        if delivered()? {
+            expected_parent = block.header.block_hash;
+            continue;
+        }
+        let certificate = certificate?;
         let receipts = apply_transport_batch(
             &options.data_dir,
             &block.header.batch_kind,
             prepared_block.batch_file,
             Some(prepared_block.certificate_file),
             Some(prepared_block.block_file),
-        )?;
+        );
+        let receipts = match receipts {
+            Err(_) if delivered()? => {
+                expected_parent = block.header.block_hash;
+                continue;
+            }
+            other => other?,
+        };
+        #[cfg(test)]
+        catch_up_step(&options.data_dir, "applied");
         let status_after = status(NodeOptions {
             data_dir: options.data_dir.clone(),
         })
         .map_err(|error| format!("rpc catch-up post-apply status failed: {error}"))?;
-        if status_after.block_height != block.header.height {
+        // A push can commit the successor after our apply. Verify our
+        // block against its own durable record in that case.
+        let (hash, root) = if let Some(source) = transport.filter(|_| status_after.block_height > block.header.height) {
+            let record = postfiat_storage::NodeStore::new(&options.data_dir)
+                .read_blocks_window(Some(block.header.height), 1)
+                .map_err(|e| source.local_error(e))?
+                .into_iter()
+                .find(|r| r.header.height == block.header.height)
+                .ok_or_else(|| format!("rpc catch-up missing applied block {}", block.header.height))?;
+            (record.header.block_hash, record.header.state_root)
+        } else if status_after.block_height == block.header.height {
+            (status_after.block_tip_hash, status_after.state_root)
+        } else {
             return Err(format!(
                 "rpc catch-up local height {} does not match applied block {}",
                 status_after.block_height, block.header.height
             ));
-        }
-        if status_after.block_tip_hash != block.header.block_hash {
+        };
+        if hash != block.header.block_hash {
             return Err(format!(
                 "rpc catch-up local tip does not match block {} hash",
                 block.header.height
             ));
         }
-        if status_after.state_root != block.header.state_root {
+        if root != block.header.state_root {
             return Err(format!(
                 "rpc catch-up local state root does not match block {}",
                 block.header.height
@@ -5602,7 +5703,7 @@ fn rpc_catch_up_with_audit(
             "accepted_receipts": accepted_receipts,
             "rejected_receipts": rejected_receipts,
         }));
-        expected_parent = status_after.block_tip_hash;
+        expected_parent = hash;
     }
 
     let local_after = status(NodeOptions {
@@ -5610,9 +5711,9 @@ fn rpc_catch_up_with_audit(
     })
     .map_err(|error| format!("rpc catch-up final status failed: {error}"))?;
     if profile && local_after.block_height == source_height {
-        validate_rpc_catch_up_domain(&local_after, &source_status, profile)?;
+        validate_rpc_catch_up_domain(&local_after, source_status, profile)?;
     }
-    let (audit_mode_label, full_verification_count, verification) = match &audit_mode {
+    let (audit_mode_label, full_verification_count, verification) = match audit_mode {
         RpcCatchUpAuditMode::Full => (
             "full",
             1usize,
@@ -5814,6 +5915,7 @@ fn rpc_catch_up_preflight_blocks(
                     "limit": limit,
                 }),
                 "rpc-catch-up-blocks",
+                None,
             )
         },
     )?;
@@ -5839,6 +5941,7 @@ fn rpc_catch_up_preflight_blocks(
                 "limit": 1,
             }),
             &format!("rpc-catch-up-archive-{height}"),
+            Some(height),
         )?;
         if archives.len() != 1 {
             return Err(format!(
@@ -5914,10 +6017,11 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
     method: &str,
     params: serde_json::Value,
     id: &str,
+    archive_height: Option<u64>,
 ) -> Result<T, String> {
     if let Some(source) = options.transport_source.as_ref() {
         let result =
-            transport_catch_up_call(&options.data_dir, source, method, params, options.timeout_ms)
+            transport_catch_up_call_at(&options.data_dir, source, method, params, options.timeout_ms, archive_height)
                 .map_err(|error| format!("rpc catch-up {method} failed: {error}"))?;
         return serde_json::from_value(result)
             .map_err(|error| format!("rpc catch-up {method} failed: {error}"));
