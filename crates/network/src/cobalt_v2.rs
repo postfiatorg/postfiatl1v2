@@ -27,7 +27,12 @@ use std::time::{Duration, Instant};
 pub const COBALT_V2_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const COBALT_V2_MAX_CONFIRM_FRAME_BYTES: usize = 1024 * 1024;
 const STRANGER_MEMORY: Duration = Duration::from_secs(60);
+const CARRYOVER_MEMORY: Duration = Duration::from_secs(60);
 const MAX_STRANGER_IPS: usize = 4096;
+// COB-20 (3): cap over-limit point excess so a member is never locked out for
+// good (4 seconds of decay matches the default 512 / 128 burst-to-decay ratio
+// across every active coin-key count K).
+const MAX_EXCESS_DECAY_SECS: u64 = 4;
 // Per connection, for accounting only. Keep lookups independent of history size.
 const RECENT_LIVE_VOTES: usize = 4096;
 type VoteDigest = [u8; 16];
@@ -341,6 +346,36 @@ impl PeerChargeTracker {
             .saturating_sub(u128::from(elapsed) * u128::from(self.config.decay_per_sec));
     }
 
+    fn threshold_milli(&self) -> u128 {
+        u128::from(self.config.drop_threshold) * 1000
+    }
+
+    fn max_score_milli(&self) -> u128 {
+        let cfg = self.config;
+        let max_excess = if cfg.decay_per_sec > 0 {
+            cfg.drop_threshold.max(1).min(
+                cfg.decay_per_sec
+                    .saturating_mul(MAX_EXCESS_DECAY_SECS)
+                    .max(1),
+            )
+        } else {
+            cfg.drop_threshold.max(1)
+        };
+        self.threshold_milli()
+            .saturating_add(u128::from(max_excess) * 1000)
+    }
+
+    fn clamp_excess(&mut self) {
+        let max_score = self.max_score_milli();
+        if self.score > max_score {
+            self.score = max_score;
+        }
+    }
+
+    fn is_over_limit(&self) -> bool {
+        self.score > self.threshold_milli()
+    }
+
     /// Switch to a newly scaled allowance at `now_ms` without resetting prior
     /// penalty history: decay elapsed time up to `now_ms` at the previous rate,
     /// then apply the new allowance for all subsequent time and events. When
@@ -361,15 +396,12 @@ impl PeerChargeTracker {
                 .saturating_add(r.saturating_mul(new_t).div_ceil(old_t));
         }
         self.config = config;
+        self.clamp_excess();
     }
 
     /// Transfer a remembered IP penalty across peers with different point
-    /// allowances (e.g. a non-view coin participant at a K-scaled threshold vs
-    /// an unrelated stranger at base 512 on the same IP). Preserves fractional
-    /// budget usage symmetrically in both directions (`div_ceil`) so neither a
-    /// banned stranger nor an abusive coin holder can launder penalty debt
-    /// across an allowance mismatch, while leaving same-threshold transfers
-    /// untouched.
+    /// allowances. Preserves fractional budget usage symmetrically in both
+    /// directions (`div_ceil`) while leaving same-threshold transfers untouched.
     fn rescale_for_config(&mut self, config: PeerChargeConfig, now_ms: u64) {
         self.decay_to(now_ms);
         let old_t = u128::from(self.config.drop_threshold);
@@ -382,10 +414,10 @@ impl PeerChargeTracker {
                 .saturating_add(r.saturating_mul(new_t).div_ceil(old_t));
         }
         self.config = config;
+        self.clamp_excess();
     }
 
-    pub fn charge(&mut self, event: PeerCharge, now_ms: u64) -> ChargeResult {
-        self.decay_to(now_ms);
+    fn add_event(&mut self, event: PeerCharge) {
         let cfg = self.config;
         let points = match event {
             PeerCharge::Valid => cfg.valid,
@@ -405,7 +437,31 @@ impl PeerChargeTracker {
             }
         };
         self.score = self.score.saturating_add(u128::from(points) * 1000);
-        if self.score > u128::from(cfg.drop_threshold) * 1000 {
+    }
+
+    pub fn charge(&mut self, event: PeerCharge, now_ms: u64) -> ChargeResult {
+        self.decay_to(now_ms);
+        // COB-20 (3): close while the balance exceeds the limit without adding
+        // points on an existing excess, and cap the excess so a member is never
+        // locked out for good.
+        if self.is_over_limit() {
+            return ChargeResult::ShouldDrop;
+        }
+        self.add_event(event);
+        self.clamp_excess();
+        if self.is_over_limit() {
+            ChargeResult::ShouldDrop
+        } else {
+            ChargeResult::Keep
+        }
+    }
+
+    // Portion-resume pacer for trust-view members: slows down answers without
+    // closing the connection, so excess continues to accumulate pacing delay.
+    fn charge_pacer(&mut self, event: PeerCharge, now_ms: u64) -> ChargeResult {
+        self.decay_to(now_ms);
+        self.add_event(event);
+        if self.is_over_limit() {
             ChargeResult::ShouldDrop
         } else {
             ChargeResult::Keep
@@ -496,11 +552,219 @@ struct Queued {
     answer_end: Option<u8>,
 }
 
-type StrangerCharges = BTreeMap<IpAddr, (PeerChargeTracker, Instant)>;
+struct StrangerEntry {
+    charges: PeerChargeTracker,
+    seen: Instant,
+    decay_key: u128,
+}
 
-// Keep the IP's current score across disconnects, including when multiple
-// non-view IDs (strangers or non-view coin participants) share an IP. Preserve
-// each connection's active allowance config when carrying prior penalty debt.
+/// Bounded stranger-IP penalty table (COB-20 (3)).
+///
+/// Zero-score entries are never stored (and removed once decayed to zero).
+/// Because every entry shares `base_charges` (constant decay rate `D`),
+/// `decay_key = score + last_ms * D` preserves exact ordering by current
+/// decayed score over time without scanning the table: expired entries sit at
+/// the front of `by_seen`, faded-to-0 entries sit at the front of `by_key`
+/// (`decay_key <= ms * D`), and the lowest-score live entry is `by_key.first()`.
+struct StrangerCharges {
+    base_charges: PeerChargeConfig,
+    entries: BTreeMap<IpAddr, StrangerEntry>,
+    by_key: BTreeSet<(u128, Instant, IpAddr)>,
+    by_seen: BTreeSet<(Instant, IpAddr)>,
+}
+
+impl StrangerCharges {
+    fn new(base_charges: PeerChargeConfig) -> Self {
+        Self {
+            base_charges,
+            entries: BTreeMap::new(),
+            by_key: BTreeSet::new(),
+            by_seen: BTreeSet::new(),
+        }
+    }
+
+    fn decay_key(&self, charges: &PeerChargeTracker) -> u128 {
+        debug_assert_eq!(charges.config, self.base_charges);
+        charges.score.saturating_add(
+            u128::from(charges.last_ms).saturating_mul(u128::from(self.base_charges.decay_per_sec)),
+        )
+    }
+
+    fn faded_cutoff(&self, ms: u64) -> u128 {
+        u128::from(ms).saturating_mul(u128::from(self.base_charges.decay_per_sec))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.by_key.clear();
+        self.by_seen.clear();
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, ip: &IpAddr) -> bool {
+        self.entries.contains_key(ip)
+    }
+
+    #[cfg(test)]
+    fn get_raw(&self, ip: &IpAddr) -> Option<(PeerChargeTracker, Instant)> {
+        self.entries.get(ip).map(|e| (e.charges, e.seen))
+    }
+
+    #[cfg(test)]
+    fn debug_check_invariants(&self) {
+        assert_eq!(self.entries.len(), self.by_key.len());
+        assert_eq!(self.entries.len(), self.by_seen.len());
+        for (&ip, entry) in &self.entries {
+            assert_eq!(entry.charges.config, self.base_charges);
+            assert!(entry.charges.score > 0);
+            assert_eq!(entry.decay_key, self.decay_key(&entry.charges));
+            assert!(self.by_key.contains(&(entry.decay_key, entry.seen, ip)));
+            assert!(self.by_seen.contains(&(entry.seen, ip)));
+        }
+    }
+
+    fn remove(&mut self, ip: IpAddr) -> Option<StrangerEntry> {
+        let old = self.entries.remove(&ip)?;
+        let removed_key = self.by_key.remove(&(old.decay_key, old.seen, ip));
+        let removed_seen = self.by_seen.remove(&(old.seen, ip));
+        debug_assert!(removed_key && removed_seen);
+        Some(old)
+    }
+
+    fn prune(&mut self, now: Instant, ms: u64) {
+        while let Some(&(seen, ip)) = self.by_seen.first() {
+            if now.duration_since(seen) < STRANGER_MEMORY {
+                break;
+            }
+            self.remove(ip);
+        }
+        let cutoff = self.faded_cutoff(ms);
+        while let Some(&(key, _, ip)) = self.by_key.first() {
+            if key > cutoff {
+                break;
+            }
+            self.remove(ip);
+        }
+    }
+
+    fn get_decayed(
+        &mut self,
+        ip: IpAddr,
+        now: Instant,
+        ms: u64,
+    ) -> Option<(PeerChargeTracker, Instant)> {
+        let (mut charges, seen) = {
+            let entry = self.entries.get(&ip)?;
+            (entry.charges, entry.seen)
+        };
+        if now.duration_since(seen) >= STRANGER_MEMORY {
+            self.remove(ip);
+            return None;
+        }
+        charges.decay_to(ms);
+        if charges.score == 0 {
+            self.remove(ip);
+            return None;
+        }
+        Some((charges, seen))
+    }
+
+    fn insert_or_replace(
+        &mut self,
+        ip: IpAddr,
+        mut charges: PeerChargeTracker,
+        seen: Instant,
+        now: Instant,
+        ms: u64,
+    ) {
+        if charges.config != self.base_charges {
+            charges.rescale_for_config(self.base_charges, ms);
+        } else {
+            charges.decay_to(ms);
+        }
+        if now.duration_since(seen) >= STRANGER_MEMORY || charges.score == 0 {
+            self.remove(ip);
+            return;
+        }
+        if self.entries.contains_key(&ip) {
+            self.remove(ip);
+        } else if self.entries.len() >= MAX_STRANGER_IPS {
+            // Drop expired and faded-to-0 entries first (O(log N) amortized).
+            self.prune(now, ms);
+            if self.entries.len() >= MAX_STRANGER_IPS {
+                let &(min_key, _, min_ip) = self.by_key.first().unwrap();
+                let cutoff = self.faded_cutoff(ms);
+                let min_score = min_key.saturating_sub(cutoff);
+                // Drop the lowest live score only when strictly below the new
+                // entry's score; never evict an entry with a higher (or equal)
+                // score to make room for a lower-score IP.
+                if min_score >= charges.score {
+                    return;
+                }
+                self.remove(min_ip);
+            }
+        }
+        let decay_key = self.decay_key(&charges);
+        self.entries.insert(
+            ip,
+            StrangerEntry {
+                charges,
+                seen,
+                decay_key,
+            },
+        );
+        self.by_key.insert((decay_key, seen, ip));
+        self.by_seen.insert((seen, ip));
+    }
+
+    fn merge_retired(
+        &mut self,
+        ip: IpAddr,
+        mut charges: PeerChargeTracker,
+        carried_seen: Instant,
+        now: Instant,
+        ms: u64,
+    ) {
+        if charges.score == 0 || now.duration_since(carried_seen) >= STRANGER_MEMORY {
+            return;
+        }
+        let mut seen = carried_seen.min(now);
+        if let Some((existing, existing_seen)) = self.get_decayed(ip, now, ms) {
+            if existing.score > charges.score {
+                charges.score = existing.score;
+            }
+            seen = seen.max(existing_seen);
+        }
+        self.insert_or_replace(ip, charges, seen, now, ms);
+    }
+}
+
+/// COB-20 (3): per-confirmed-ID carryover for members of local trust views and
+/// active coin participants, preserving both the fading point balance and the
+/// bounded recent live history across disconnects and COB-5 (1) replacements.
+struct IdCarryover {
+    ip: IpAddr,
+    charges: PeerChargeTracker,
+    live_votes: VecDeque<VoteDigest>,
+    live_vote_set: HashSet<VoteDigest>,
+    seen: Instant,
+}
+
+type IdCarryovers = BTreeMap<ValidatorId, IdCarryover>;
+
+// Keep the IP's current score across disconnects for non-tracked strangers
+// (bounded IP table, no per-IP digest list, never storing zero scores).
 fn meter_stranger(
     memory: &mut StrangerCharges,
     ip: IpAddr,
@@ -509,23 +773,24 @@ fn meter_stranger(
     now: Instant,
     ms: u64,
 ) -> ChargeResult {
-    if let Some((previous, seen)) = memory.get_mut(&ip) {
-        if now.duration_since(*seen) < STRANGER_MEMORY {
-            previous.charge(PeerCharge::Requested, ms);
-            charges.charge(PeerCharge::Requested, ms);
-            let mut carried = *previous;
-            carried.rescale_for_config(charges.config, ms);
-            if carried.score > charges.score {
-                charges.score = carried.score;
-            }
+    let mut existing_seen = None;
+    if let Some((previous, seen)) = memory.get_decayed(ip, now, ms) {
+        charges.decay_to(ms);
+        let mut carried = previous;
+        carried.rescale_for_config(charges.config, ms);
+        if carried.score > charges.score {
+            charges.score = carried.score;
         }
-    } else if memory.len() >= MAX_STRANGER_IPS {
-        if let Some((&oldest, _)) = memory.iter().min_by_key(|(_, (_, seen))| *seen) {
-            memory.remove(&oldest);
-        }
+        existing_seen = Some(seen);
     }
+    let was_over_limit = charges.is_over_limit();
     let result = charges.charge(event, ms);
-    memory.insert(ip, (*charges, now));
+    let seen = if was_over_limit {
+        existing_seen.unwrap_or(now)
+    } else {
+        now
+    };
+    memory.insert_or_replace(ip, *charges, seen, now, ms);
     result
 }
 
@@ -694,6 +959,7 @@ pub struct CobaltV2Transport<'a> {
     stranger_write_queue: VecDeque<SocketAddr>,
     stranger_read_queue: VecDeque<SocketAddr>,
     charge_drops: u64,
+    id_carryover: IdCarryovers,
     stranger_charges: StrangerCharges,
     identity_mismatches: Vec<(SocketAddr, ValidatorId)>,
 }
@@ -742,7 +1008,8 @@ impl<'a> CobaltV2Transport<'a> {
             stranger_write_queue: VecDeque::new(),
             stranger_read_queue: VecDeque::new(),
             charge_drops: 0,
-            stranger_charges: BTreeMap::new(),
+            id_carryover: BTreeMap::new(),
+            stranger_charges: StrangerCharges::new(base_charges),
             identity_mismatches: Vec::new(),
         })
     }
@@ -751,40 +1018,68 @@ impl<'a> CobaltV2Transport<'a> {
         self.view_members.contains(id) || self.coin_participants.contains(id)
     }
 
+    fn retire_untracked_carryovers(&mut self, now: Instant) {
+        let ms = now.duration_since(self.start).as_millis() as u64;
+        let retired: Vec<ValidatorId> = self
+            .id_carryover
+            .keys()
+            .copied()
+            .filter(|id| !self.view_members.contains(id) && !self.coin_participants.contains(id))
+            .collect();
+        for id in retired {
+            if let Some(mut carried) = self.id_carryover.remove(&id) {
+                if now.duration_since(carried.seen) >= CARRYOVER_MEMORY {
+                    continue;
+                }
+                carried.charges.update_config(self.base_charges, ms);
+                if carried.charges.score > 0 {
+                    self.stranger_charges.merge_retired(
+                        carried.ip,
+                        carried.charges,
+                        carried.seen,
+                        now,
+                        ms,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn set_view_members(&mut self, members: BTreeSet<impl Into<ValidatorId>>) {
         self.view_members = members.into_iter().map(Into::into).collect();
-        let mut remaining = self.config.max_strangers;
         let now = Instant::now();
+        self.retire_untracked_carryovers(now);
+        let mut remaining = self.config.max_strangers;
         let ms = now.duration_since(self.start).as_millis() as u64;
         let member_cfg = self.config.charges;
         let base_cfg = self.base_charges;
-        self.peers.retain(|addr, p| {
+        let mut evicted = Vec::new();
+        for (&addr, p) in &mut self.peers {
             let scaled =
                 self.view_members.contains(&p.id) || self.coin_participants.contains(&p.id);
             let target = if scaled { member_cfg } else { base_cfg };
             p.charges.update_config(target, ms);
             if self.view_members.contains(&p.id) {
-                return true;
+                continue;
             }
             if remaining == 0 {
-                p.meter(
-                    PeerCharge::Requested,
-                    now,
-                    self.start,
-                    Some((&mut self.stranger_charges, addr.ip().to_canonical())),
-                );
-                return false;
+                evicted.push(addr);
+            } else {
+                remaining -= 1;
             }
-            remaining -= 1;
-            true
-        });
+        }
+        for addr in evicted {
+            self.remove_peer(addr, now);
+        }
     }
 
     /// COB-9 (c)-(d) / COB-20 (3): dealers and named holders of active coin
     /// keys keep the K-scaled point allowance even when outside `view_members`.
     pub fn set_coin_participants(&mut self, participants: BTreeSet<impl Into<ValidatorId>>) {
         self.coin_participants = participants.into_iter().map(Into::into).collect();
-        let ms = Instant::now().duration_since(self.start).as_millis() as u64;
+        let now = Instant::now();
+        self.retire_untracked_carryovers(now);
+        let ms = now.duration_since(self.start).as_millis() as u64;
         let scaled = self.config.charges;
         let base = self.base_charges;
         for peer in self.peers.values_mut() {
@@ -823,6 +1118,9 @@ impl<'a> CobaltV2Transport<'a> {
             if self.view_members.contains(&peer.id) || self.coin_participants.contains(&peer.id) {
                 peer.charges.update_config(scaled, ms);
             }
+        }
+        for carried in self.id_carryover.values_mut() {
+            carried.charges.update_config(scaled, ms);
         }
     }
 
@@ -1008,6 +1306,12 @@ impl<'a> CobaltV2Transport<'a> {
         self.view_members.contains(&id)
     }
 
+    /// True for members of local trust views and active coin participants,
+    /// whose COB-20 (3) balance and live history are keyed by confirmed ID.
+    pub fn is_tracked_peer(&self, id: ValidatorId) -> bool {
+        self.gets_scaled_charges(&id)
+    }
+
     fn forget_peer_from_queues(&mut self, addr: SocketAddr) {
         self.priority_write_queue.retain(|&a| a != addr);
         self.priority_read_queue.retain(|&a| a != addr);
@@ -1018,7 +1322,20 @@ impl<'a> CobaltV2Transport<'a> {
     fn remove_peer(&mut self, addr: SocketAddr, now: Instant) {
         self.forget_peer_from_queues(addr);
         if let Some(mut peer) = self.peers.remove(&addr) {
-            if !self.view_members.contains(&peer.id) {
+            let ms = now.duration_since(self.start).as_millis() as u64;
+            if self.gets_scaled_charges(&peer.id) {
+                peer.charges.decay_to(ms);
+                self.id_carryover.insert(
+                    peer.id,
+                    IdCarryover {
+                        ip: addr.ip().to_canonical(),
+                        charges: peer.charges,
+                        live_votes: peer.live_votes,
+                        live_vote_set: peer.live_vote_set,
+                        seen: now,
+                    },
+                );
+            } else {
                 peer.meter(
                     PeerCharge::Requested,
                     now,
@@ -1116,41 +1433,59 @@ impl<'a> CobaltV2Transport<'a> {
             let h = self.pending.remove(&addr).unwrap();
             let id = peer.id;
             let member = self.view_members.contains(&id);
-            let scaled = self.gets_scaled_charges(&id);
-            let target_cfg = if scaled {
+            let tracked = self.gets_scaled_charges(&id);
+            let target_cfg = if tracked {
                 self.config.charges
             } else {
                 self.base_charges
             };
-            let mut charges = PeerChargeTracker::new(target_cfg);
-            if !member {
-                if let Some(&(previous, seen)) =
-                    self.stranger_charges.get(&addr.ip().to_canonical())
-                {
-                    if now.duration_since(seen) < STRANGER_MEMORY {
-                        charges = previous;
-                        let ms = now.duration_since(self.start).as_millis() as u64;
-                        charges.rescale_for_config(target_cfg, ms);
-                        if charges.charge(PeerCharge::Requested, ms) == ChargeResult::ShouldDrop {
+            let ip = addr.ip().to_canonical();
+            let ms = now.duration_since(self.start).as_millis() as u64;
+
+            let existing = self
+                .peers
+                .iter()
+                .find(|(_, p)| p.id == id)
+                .map(|(&old_addr, old)| (old_addr, old.client, old.confirmed, old.first_received));
+            if let Some((_, old_client, old_confirmed, old_first_received)) = existing {
+                // COB-5 (1): our outbound handshake has no protected
+                // confirmation yet. Only a confirmed inbound may replace.
+                if h.client {
+                    continue;
+                }
+                let simultaneous = old_client
+                    && (h.start <= old_confirmed || old_first_received.is_none_or(|t| h.start < t));
+                if simultaneous && self.local.id < id {
+                    continue;
+                }
+            }
+
+            // COB-20 (3): reject while balance exceeds the limit without adding
+            // points or mutating `seen`, keyed by confirmed ID for view members
+            // and active coin participants and by IP for everyone else.
+            if !tracked {
+                if let Some((previous, _)) = self.stranger_charges.get_decayed(ip, now, ms) {
+                    let mut check = previous;
+                    check.rescale_for_config(target_cfg, ms);
+                    if check.is_over_limit() {
+                        self.charge_drops += 1;
+                        continue;
+                    }
+                }
+            } else if existing.is_none() {
+                if let Some(carried) = self.id_carryover.get_mut(&id) {
+                    if now.duration_since(carried.seen) < CARRYOVER_MEMORY {
+                        carried.charges.update_config(target_cfg, ms);
+                        if carried.charges.is_over_limit() {
                             self.charge_drops += 1;
                             continue;
                         }
                     }
                 }
             }
-            if let Some((&old_addr, old)) = self.peers.iter().find(|(_, p)| p.id == id) {
-                // COB-5 (1): our outbound handshake has no protected
-                // confirmation yet. Only a confirmed inbound may replace.
-                if h.client {
-                    continue;
-                }
-                let simultaneous = old.client
-                    && (h.start <= old.confirmed || old.first_received.is_none_or(|t| h.start < t));
-                if simultaneous && self.local.id < id {
-                    continue;
-                }
-                self.remove_peer(old_addr, now);
-            } else if !member
+
+            if existing.is_none()
+                && !member
                 && self
                     .peers
                     .values()
@@ -1160,6 +1495,37 @@ impl<'a> CobaltV2Transport<'a> {
             {
                 continue;
             }
+
+            if let Some((old_addr, ..)) = existing {
+                self.remove_peer(old_addr, now);
+            }
+
+            let mut charges = PeerChargeTracker::new(target_cfg);
+            let mut live_votes = VecDeque::new();
+            let mut live_vote_set = HashSet::new();
+            if tracked {
+                if let Some(mut carried) = self.id_carryover.remove(&id) {
+                    if now.duration_since(carried.seen) < CARRYOVER_MEMORY {
+                        carried.charges.update_config(target_cfg, ms);
+                        if carried.charges.is_over_limit() {
+                            self.id_carryover.insert(id, carried);
+                            self.charge_drops += 1;
+                            continue;
+                        }
+                        charges = carried.charges;
+                        live_votes = carried.live_votes;
+                        live_vote_set = carried.live_vote_set;
+                    }
+                }
+            } else if let Some((previous, _)) = self.stranger_charges.get_decayed(ip, now, ms) {
+                charges = previous;
+                charges.rescale_for_config(target_cfg, ms);
+                if charges.is_over_limit() {
+                    self.charge_drops += 1;
+                    continue;
+                }
+            }
+
             self.forget_peer_from_queues(addr);
             self.peers.insert(
                 addr,
@@ -1176,8 +1542,8 @@ impl<'a> CobaltV2Transport<'a> {
                     member_answers: PeerChargeTracker::new(self.base_charges),
                     connection: Arc::new(()),
                     charges,
-                    live_votes: VecDeque::new(),
-                    live_vote_set: HashSet::new(),
+                    live_votes,
+                    live_vote_set,
                     requests: Requests::default(),
                     incoming: FrameReader::default(),
                     frame_started: None,
@@ -1254,11 +1620,12 @@ impl<'a> CobaltV2Transport<'a> {
         if let Some(a) = answer {
             let cost = PeerCharge::AnswerBytes(size);
             let member = self.view_members.contains(&peer.id);
+            let tracked = member || self.coin_participants.contains(&peer.id);
             if member && requests::is_portion_resume(&a.frame, &self.local.chain) {
                 // Pace members' catch-up separately from invalid traffic.
                 // Each queued answer waits for its excess points to decay.
                 let meter = &mut peer.member_answers;
-                if meter.charge(cost, ms) == ChargeResult::ShouldDrop {
+                if meter.charge_pacer(cost, ms) == ChargeResult::ShouldDrop {
                     let excess = meter.score - u128::from(meter.config.drop_threshold) * 1000;
                     let delay = excess.div_ceil(u128::from(meter.config.decay_per_sec.max(1)));
                     not_before += Duration::from_millis(delay.min(u128::from(u64::MAX)) as u64)
@@ -1268,11 +1635,10 @@ impl<'a> CobaltV2Transport<'a> {
                 cost,
                 now,
                 self.start,
-                (!member).then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
+                (!tracked).then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
             ) == ChargeResult::ShouldDrop
             {
-                self.peers.remove(&addr);
-                self.forget_peer_from_queues(addr);
+                self.remove_peer(addr, now);
                 self.charge_drops += 1;
                 return Err(ErrorKind::ConnectionAborted.into());
             }
@@ -1316,29 +1682,32 @@ impl<'a> CobaltV2Transport<'a> {
             .get_mut(&received.addr)
             .filter(|p| Arc::ptr_eq(&p.connection, &received.connection))
             .ok_or(ErrorKind::NotConnected)?;
+        let tracked =
+            self.view_members.contains(&peer.id) || self.coin_participants.contains(&peer.id);
         let event = match event {
             PeerCharge::Valid if !received.deferred_charge => PeerCharge::Requested,
-            // The first live copy already paid Valid, even if another
-            // connection or a requested portion delivered it first.
-            PeerCharge::Duplicate if !received.repeated_live => PeerCharge::Requested,
-            PeerCharge::Duplicate if received.repeated_live => {
-                PeerCharge::DuplicateBytes(received.frame.len())
-            }
+            PeerCharge::Duplicate if received.requested => PeerCharge::Requested,
+            // COB-20 (3): tracked IDs carry recent live history across
+            // disconnects and replacements, so only repeated live sends incur
+            // DuplicateBytes (first live copy already paid Valid). Everyone
+            // else has no per-IP digest list and is charged directly on any
+            // unsolicited duplicate of a stored frame.
+            PeerCharge::Duplicate if tracked && !received.repeated_live => PeerCharge::Requested,
+            PeerCharge::Duplicate => PeerCharge::DuplicateBytes(received.frame.len()),
             other => other,
         };
-        let stranger = !self.view_members.contains(&peer.id);
+        let now = Instant::now();
         let result = peer.meter(
             event,
-            Instant::now(),
+            now,
             self.start,
-            stranger.then_some((
+            (!tracked).then_some((
                 &mut self.stranger_charges,
                 received.addr.ip().to_canonical(),
             )),
         );
         if result == ChargeResult::ShouldDrop {
-            self.peers.remove(&received.addr);
-            self.forget_peer_from_queues(received.addr);
+            self.remove_peer(received.addr, now);
             self.charge_drops += 1;
         }
         Ok(result)
@@ -1375,10 +1744,11 @@ impl<'a> CobaltV2Transport<'a> {
         engine: Option<&SlotsEngine<'_>>,
         observe: &mut dyn FnMut(ValidatorId, u64),
     ) -> io::Result<Vec<ReceivedFrame>> {
-        self.stranger_charges
-            .retain(|_, (_, seen)| now.duration_since(*seen) < STRANGER_MEMORY);
-        self.accept(now)?;
         let ms = now.duration_since(self.start).as_millis() as u64;
+        self.stranger_charges.prune(now, ms);
+        self.id_carryover
+            .retain(|_, carried| now.duration_since(carried.seen) < CARRYOVER_MEMORY);
+        self.accept(now)?;
         let mut received = Vec::new();
         let mut disconnected = BTreeSet::new();
         let mut priority_addrs = Vec::new();
@@ -1493,6 +1863,7 @@ impl<'a> CobaltV2Transport<'a> {
                     return TurnResult::Exhausted;
                 }
                 let member = self.view_members.contains(&p.id);
+                let tracked = member || self.coin_participants.contains(&p.id);
                 // Drain a bounded burst of small votes when a validator is
                 // consuming them as one atomic batch. Share one read budget across
                 // the inner loop and cap total bytes queued in `received`.
@@ -1581,7 +1952,7 @@ impl<'a> CobaltV2Transport<'a> {
                             let resuming =
                                 member && requests::is_portion_resume(&frame, &self.local.chain);
                             if resuming {
-                                p.member_answers.charge(PeerCharge::Valid, ms);
+                                p.member_answers.charge_pacer(PeerCharge::Valid, ms);
                             }
                             // The engine is immutable for this whole poll. Another
                             // connection (or a portion) can fill the same signer's
@@ -1597,7 +1968,7 @@ impl<'a> CobaltV2Transport<'a> {
                                 charge,
                                 now,
                                 self.start,
-                                (!member).then_some((
+                                (!tracked).then_some((
                                     &mut self.stranger_charges,
                                     addr.ip().to_canonical(),
                                 )),

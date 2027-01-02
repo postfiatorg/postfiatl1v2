@@ -505,6 +505,82 @@ impl ConfiguredPeer {
     }
 }
 
+fn stored_payload_hash(frame: &[u8]) -> [u8; 32] {
+    let sig_len = postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES;
+    sha3_256_bytes(&frame[..frame.len().saturating_sub(sig_len)])
+}
+
+#[derive(Default)]
+struct StoredFrameIndex {
+    // Map exact stored frame hash -> optional unsigned payload hash.
+    // CHECK (code 4) frames already have cached Appendix A digests and payload
+    // matching in `SlotsEngine` (`check_frames` / `take_verified_check_digest`),
+    // so they are never hashed a second time here. Only small non-CHECK
+    // agreement frames (codes 1..=3, 5..=13) populate `payloads` for O(log N)
+    // re-signed stored-duplicate detection on strangers.
+    frames: BTreeMap<[u8; 32], Option<[u8; 32]>>,
+    payloads: BTreeMap<[u8; 32], usize>,
+}
+
+impl StoredFrameIndex {
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.payloads.clear();
+    }
+
+    fn contains_frame(&self, frame_hash: &[u8; 32]) -> bool {
+        self.frames.contains_key(frame_hash)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[cfg(test)]
+    fn payload_len(&self) -> usize {
+        self.payloads.len()
+    }
+
+    fn contains_payload(&self, frame: &[u8]) -> bool {
+        self.payloads.contains_key(&stored_payload_hash(frame))
+    }
+
+    fn insert(&mut self, frame: &[u8], chain_len: usize) {
+        let code = kind(frame, chain_len);
+        // CHECK (code 4) frames already have cached Appendix A digests and
+        // exact/payload matching in `SlotsEngine` (`stored_check_digest` /
+        // `take_verified_check_digest`), so skip hashing them here altogether.
+        if code == 4 {
+            return;
+        }
+        let fh = sha3_256_bytes(frame);
+        let ph = matches!(code, 1..=3 | 5..=13).then(|| stored_payload_hash(frame));
+        if self.frames.insert(fh, ph).is_none() {
+            if let Some(ph) = ph {
+                *self.payloads.entry(ph).or_default() += 1;
+            }
+        }
+    }
+
+    fn extend<'f>(&mut self, frames: impl IntoIterator<Item = &'f Vec<u8>>, chain_len: usize) {
+        for frame in frames {
+            self.insert(frame, chain_len);
+        }
+    }
+
+    fn remove_frame_hash(&mut self, frame_hash: &[u8; 32]) {
+        if let Some(Some(ph)) = self.frames.remove(frame_hash) {
+            if let Some(count) = self.payloads.get_mut(&ph) {
+                *count -= 1;
+                if *count == 0 {
+                    self.payloads.remove(&ph);
+                }
+            }
+        }
+    }
+}
+
 pub struct CobaltV2Node<'a> {
     engine: SlotsEngine<'a>,
     peer_marks: PeerMarks,
@@ -530,7 +606,7 @@ pub struct CobaltV2Node<'a> {
     last_sync: Instant,
     halted: bool,
     // Only frames already authenticated and stored are safe to skip.
-    stored: BTreeSet<[u8; 32]>,
+    stored: StoredFrameIndex,
     indexed_revision: u64,
     missing_keys: BTreeSet<ValidatorId>,
     in_flight_texts: BTreeMap<Digest, SocketAddr>,
@@ -700,7 +776,7 @@ impl<'a> CobaltV2Node<'a> {
             interval: config.sync_interval,
             last_sync: Instant::now(),
             halted: false,
-            stored: BTreeSet::new(),
+            stored: StoredFrameIndex::default(),
             indexed_revision: 0,
             missing_keys: BTreeSet::new(),
             in_flight_texts: BTreeMap::new(),
@@ -720,12 +796,8 @@ impl<'a> CobaltV2Node<'a> {
             node.transport
                 .set_known_keys(keys.values().map(Box::as_ref))?;
             node.key_count = keys.len();
-            node.stored.extend(
-                node.engine
-                    .stored_messages()
-                    .iter()
-                    .map(|b| sha3_256_bytes(b)),
-            );
+            node.stored
+                .extend(node.engine.stored_messages(), node.chain.len());
             node.fill_text_window()?;
         }
         if fresh {
@@ -814,7 +886,7 @@ impl<'a> CobaltV2Node<'a> {
         }
         let start = self.index_start(start);
         self.stored
-            .extend(snapshot.frames[start..].iter().map(|b| sha3_256_bytes(b)));
+            .extend(&snapshot.frames[start..], self.chain.len());
         // The engine's directed outputs are text hints. Only the fetch
         // window below may turn them into requests on a live connection.
         for send in sends {
@@ -870,11 +942,10 @@ impl<'a> CobaltV2Node<'a> {
                 if outcome == PruneOutcome::Compacted {
                     self.stored.clear();
                     self.indexed_revision = self.engine.log_revision();
-                    self.stored
-                        .extend(snapshot.frames.iter().map(|b| sha3_256_bytes(b)));
+                    self.stored.extend(&snapshot.frames, self.chain.len());
                 } else if !dropped_hashes.is_empty() && self.indexed_revision == prev_rev {
                     for hash in dropped_hashes {
-                        self.stored.remove(&hash);
+                        self.stored.remove_frame_hash(&hash);
                     }
                 }
                 if matches!(
@@ -1715,8 +1786,19 @@ impl<'a> CobaltV2Node<'a> {
         }
         // Exact repeats, including SHARE and COIN, already passed authentication.
         // Check before re-evaluating the budget for this batch's deferred gossip.
-        let duplicate =
-            matches!(code, 1..=13 | 15 | 16 | 23) && self.stored.contains(&sha3_256_bytes(frame));
+        // CHECK (code 4) reuses `SlotsEngine::stored_check_digest` instead of
+        // hashing the full frame on receive.
+        let exact_check_digest = if code == 4 {
+            self.engine.stored_check_digest(frame)
+        } else {
+            None
+        };
+        let duplicate = if code == 4 {
+            exact_check_digest.is_some()
+        } else {
+            matches!(code, 1..=3 | 5..=13 | 15 | 16 | 23)
+                && self.stored.contains_frame(&sha3_256_bytes(frame))
+        };
         if received.deferred_charge {
             if !duplicate {
                 if let Some(msg) = self
@@ -1739,12 +1821,9 @@ impl<'a> CobaltV2Node<'a> {
         }
         if duplicate {
             self.charge(&received, PeerCharge::Duplicate)?;
-            if code == 4 && self.peers.contains_key(&addr) {
-                if let Some(digest) = self.engine.stored_check_digest(&received.frame) {
-                    self.peers
-                        .get_mut(&addr)
-                        .unwrap()
-                        .remember_check(digest, Instant::now());
+            if let Some(digest) = exact_check_digest {
+                if let Some(peer) = self.peers.get_mut(&addr) {
+                    peer.remember_check(digest, Instant::now());
                 }
             }
             return Ok(false);
@@ -1869,7 +1948,21 @@ impl<'a> CobaltV2Node<'a> {
         let verified_check_digest = self.engine.take_verified_check_digest();
         // A fresh signature changes the stored-frame hash. Let the engine
         // process it normally before applying the same live repeat charge.
-        if received.repeated_live() {
+        let start = self.index_start(start);
+        let added_empty = self.engine.stored_messages()[start..].is_empty();
+        let stranger_resigned_stored_duplicate = !received.requested
+            && !received.repeated_live()
+            && added_empty
+            && !self.transport.is_tracked_peer(received.peer_id)
+            && match code {
+                4 => {
+                    verified_check_digest.is_some()
+                        || self.engine.has_stored_check_payload(&received.frame)
+                }
+                1..=3 | 5..=13 => self.stored.contains_payload(&received.frame),
+                _ => false,
+            };
+        if received.repeated_live() || stranger_resigned_stored_duplicate {
             self.charge(&received, PeerCharge::Duplicate)?;
         }
         if code == 4 && self.peers.contains_key(&addr) {
@@ -1891,14 +1984,18 @@ impl<'a> CobaltV2Node<'a> {
         if view_changed {
             self.expand_frontier();
         }
-        let start = self.index_start(start);
-        let added = &self.engine.stored_messages()[start..];
-        let dirty = !added.is_empty() || keys_changed || view_changed;
-        if !dirty && out.is_empty() && code != 25 && !received.repeated_live() {
+        let dirty = !added_empty || keys_changed || view_changed;
+        if !dirty
+            && out.is_empty()
+            && code != 25
+            && !received.repeated_live()
+            && !stranger_resigned_stored_duplicate
+        {
             self.traffic.unsolicited += 1;
         }
         // Include newly authenticated frames in duplicate checks in this batch.
-        self.stored.extend(added.iter().map(|f| sha3_256_bytes(f)));
+        self.stored
+            .extend(&self.engine.stored_messages()[start..], self.chain.len());
         sends.extend(out);
         Ok(dirty)
     }
@@ -3339,7 +3436,7 @@ mod tests {
         drive_until(|| {
             client.poll().unwrap();
             node.poll().unwrap();
-            node.stored.contains(&sha3_256_bytes(&first))
+            node.engine.stored_check_digest(&first).is_some()
         });
         assert_eq!(node.traffic.charge_drops, 0);
         let ignored = node.traffic.unsolicited;
@@ -8014,5 +8111,298 @@ mod tests {
             "replace_log must clear pruned CHECKs from recent_checks"
         );
         let _ = client;
+    }
+
+    #[test]
+    fn cob20_carryover_runtime_member_live_history_and_stranger_direct_duplicate_charge() {
+        let owner = signer(161);
+        let member = signer(162);
+        let stranger = signer(163);
+        let member_id = id(&member);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&owner);
+        cfg.transport.charges.decay_per_sec = 0;
+        let mut ids = vec![id(&owner), member_id];
+        ids.sort();
+        cfg.view = TrustView::new(
+            cfg.view.chain,
+            cfg.view.owner,
+            1,
+            1,
+            vec![EssentialSubset::new(ids, 0, 2).unwrap()],
+        )
+        .unwrap();
+        cfg.known_keys = vec![member.public_key.as_slice().try_into().unwrap()];
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        // Build a large 3.50 MiB CHECK signed by `member` (65,535 pairs -> ~3.50 MiB -> 240 pts/dup).
+        let pairs: Vec<(u64, Digest)> = (0..65_535u64)
+            .map(|i| {
+                let mut d = [0u8; 48];
+                d[..8].copy_from_slice(&i.to_be_bytes());
+                (1u64, Digest(d))
+            })
+            .collect();
+        let big_check = Message {
+            chain: chain.clone(),
+            sender: member_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs: pairs.clone(),
+            },
+        }
+        .encode(Some(&member))
+        .unwrap();
+        let resigned_big_check = Message {
+            chain: chain.clone(),
+            sender: member_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs,
+            },
+        }
+        .encode(Some(&member))
+        .unwrap();
+        assert_ne!(
+            resigned_big_check, big_check,
+            "hedged ML-DSA-87 re-signing must produce distinct wire bytes"
+        );
+
+        // 1. View member sends big_check once (1 pt), then repeats it twice (+240 +240 = 481 pts),
+        //    then disconnects before crossing 512.
+        let (mut m1, m1_req) = peer(&mut node, &member);
+        m1.try_send(m1_req.addr, &big_check).unwrap();
+        drive_until(|| {
+            m1.poll().unwrap();
+            node.poll().unwrap();
+            node.engine()
+                .stored_messages()
+                .iter()
+                .any(|f| f == &big_check)
+        });
+        for _ in 0..2 {
+            let before = node.traffic.duplicates;
+            m1.try_send(m1_req.addr, &big_check).unwrap();
+            drive_until(|| {
+                m1.poll().unwrap();
+                node.poll().unwrap();
+                node.traffic.duplicates > before
+            });
+        }
+        assert_eq!(node.traffic.charge_drops, 0);
+        drop(m1);
+        drive_until(|| {
+            node.poll().unwrap();
+            node.peers.is_empty()
+        });
+
+        // 2. Member reconnects and immediately sends a RE-SIGNED copy of the same CHECK:
+        //    carried balance (~481 pts) + carried live history (+240 pts) MUST drop it on frame #1!
+        let (mut m2, m2_req) = peer(&mut node, &member);
+        m2.try_send(m2_req.addr, &resigned_big_check).unwrap();
+        drive_until(|| {
+            let _ = m2.poll();
+            node.poll().unwrap();
+            node.traffic.charge_drops == 1
+        });
+        assert!(node.peers.is_empty());
+        drop(m2);
+
+        // 3. Stranger connects on a fresh connection and sends a RE-SIGNED unsolicited duplicate
+        //    of the already-stored 3.50 MiB CHECK as its VERY FIRST frame (duplicate == false,
+        //    repeated_live == false), followed by exact stored duplicates: charged DuplicateBytes
+        //    directly on every frame (240 pts each), dropping on the 3rd frame without any per-IP
+        //    digest list!
+        let (mut s1, s1_req) = peer(&mut node, &stranger);
+        s1.try_send(s1_req.addr, &resigned_big_check).unwrap();
+        s1.try_send(s1_req.addr, &big_check).unwrap();
+        s1.try_send(s1_req.addr, &big_check).unwrap();
+        drive_until(|| {
+            let _ = s1.poll();
+            node.poll().unwrap();
+            node.traffic.charge_drops == 2
+        });
+        assert!(node.peers.is_empty());
+        // CHECK (code 4) reuses `SlotsEngine`'s cached digest (`stored_check_digest` /
+        // `take_verified_check_digest`) and is never hashed into `StoredFrameIndex` at all.
+        assert_eq!(
+            node.stored.len(),
+            0,
+            "CHECK frames must not be hashed into StoredFrameIndex::frames"
+        );
+        assert_eq!(
+            node.stored.payload_len(),
+            0,
+            "CHECK frames must not be hashed a second time into StoredFrameIndex::payloads"
+        );
+    }
+
+    #[test]
+    fn stranger_changed_own_check_charges_duplicate_bytes_without_remembering() {
+        let owner = signer(171);
+        let stranger = signer(172);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&owner);
+        cfg.transport.charges.drop_threshold = 32;
+        cfg.transport.charges.decay_per_sec = 0;
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        node.tick(2 * STEP).unwrap();
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let mut mutated_own = own_check.clone();
+        *mutated_own.last_mut().unwrap() ^= 1;
+        assert_ne!(mutated_own, own_check);
+
+        let (mut s, s_req) = peer(&mut node, &stranger);
+        // Frame #1: 1 (Valid) + 16 (DuplicateBytes) = 17 <= 32, and unverified copy
+        // must NOT be recorded in `recent_checks`.
+        s.try_send(s_req.addr, &mutated_own).unwrap();
+        drive_until(|| {
+            let _ = s.poll();
+            node.poll().unwrap();
+            node.traffic.duplicates == 1
+        });
+        assert_eq!(node.traffic.charge_drops, 0);
+        assert!(
+            node.peers.values().next().unwrap().recent_checks.is_empty(),
+            "unverified mutated own CHECK must not be remembered in recent_checks"
+        );
+        // Frame #2: +17 -> 34 > 32 -> drops!
+        s.try_send(s_req.addr, &mutated_own).unwrap();
+        drive_until(|| {
+            let _ = s.poll();
+            node.poll().unwrap();
+            node.traffic.duplicates == 2 && node.traffic.charge_drops == 1
+        });
+        assert!(node.peers.is_empty());
+    }
+
+    #[test]
+    fn stranger_resigned_former_member_check_charges_duplicate_bytes() {
+        let owner = signer(173);
+        let former = signer(174);
+        let stranger = signer(175);
+        let owner_id = id(&owner);
+        let former_id = id(&former);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = remote_config(&owner, &former);
+        cfg.genesis.catalog.switches.insert("flag".into(), false);
+        cfg.transport.charges.drop_threshold = 32;
+        cfg.transport.charges.decay_per_sec = 0;
+        let chain = cfg.view.chain.clone();
+        let genesis = cfg.genesis.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        // Have `former` ratify slot 1 (including its CHECK at 2 * STEP) under view 1 (`[former]`).
+        let former_view = TrustView::new(
+            chain.clone(),
+            former_id,
+            1,
+            1,
+            vec![EssentialSubset::new(vec![former_id], 0, 1).unwrap()],
+        )
+        .unwrap();
+        let mut former_engine =
+            SlotsEngine::new(former_view, &former, &[], genesis, &check).unwrap();
+        let a = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::RuleSwitch {
+                name: "flag".into(),
+                enabled: true,
+            },
+        };
+        former_engine.propose(a.clone()).unwrap();
+        former_engine.operator_yes(a).unwrap();
+        former_engine.tick(2 * STEP).unwrap();
+        former_engine.deliver_binary_coin(1, 0, 0, true).unwrap();
+        former_engine.tick(3 * STEP).unwrap();
+        assert_eq!(former_engine.lowest_unratified_slot(), 2);
+
+        // Install view 2 at first_slot = 2 trusting ONLY `owner` (removing `former`), then
+        // deliver `former`'s slot-1 frames + CHECKs so slot 1 ratifies and `former`'s 3*STEP CHECK is stored.
+        let view2 = TrustView::new(
+            chain.clone(),
+            owner_id,
+            2,
+            2,
+            vec![EssentialSubset::new(vec![owner_id], 0, 1).unwrap()],
+        )
+        .unwrap();
+        node.install_view(view2).unwrap();
+        let (mut f_conn, f_req) = peer(&mut node, &former);
+        for frame in former_engine.stored_messages() {
+            f_conn.try_send(f_req.addr, frame).unwrap();
+        }
+        drive_until(|| {
+            let _ = f_conn.poll();
+            node.poll().unwrap();
+            node.engine().lowest_unratified_slot() == 2
+                && node
+                    .engine()
+                    .stored_messages()
+                    .iter()
+                    .filter(|f| kind(f, node.chain.len()) == 4)
+                    .count()
+                    >= 2
+        });
+        node.disconnect_id(former_id);
+        drop(f_conn);
+        assert!(node.peers.is_empty());
+
+        // Finalize and prune slot 1 (at 2 * STEP) so slot 1 is no longer active (`listens` for
+        // `former` becomes false under view 2), while `former`'s 3 * STEP CHECK stays stored.
+        let v1 = *node.engine().ratified().get(&1).unwrap();
+        node.mark_block_final_and_prune(2 * STEP, [(1, v1)])
+            .unwrap();
+
+        let former_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let former_msg = Message::decode(&former_check, Some(&former.public_key), &check).unwrap();
+        assert!(matches!(former_msg.body, MessageBody::Check { time, .. } if time == 3 * STEP));
+        let resigned_former_check = former_msg.encode(Some(&former)).unwrap();
+        assert_ne!(former_check, resigned_former_check);
+        assert!(node.engine().stored_check_digest(&former_check).is_some());
+
+        // Now `former` is no longer in view 2 and slot 1 is ratified/inactive, so `receive_parsed`
+        // returns early at `!self.listens(msg)` without setting `last_verified_check`. A stranger
+        // sending the re-signed former-member CHECK must still be charged DuplicateBytes (not 1 pt)
+        // and must not populate `recent_checks`.
+        let drops_before = node.traffic.charge_drops;
+        let dups_before = node.traffic.duplicates;
+        let (mut s, s_req) = peer(&mut node, &stranger);
+        s.try_send(s_req.addr, &resigned_former_check).unwrap();
+        drive_until(|| {
+            let _ = s.poll();
+            node.poll().unwrap();
+            node.traffic.duplicates == dups_before + 1
+        });
+        assert_eq!(node.traffic.charge_drops, drops_before);
+        assert!(
+            node.peers.values().next().unwrap().recent_checks.is_empty(),
+            "unverified former-member CHECK must not be remembered in recent_checks"
+        );
+        s.try_send(s_req.addr, &resigned_former_check).unwrap();
+        drive_until(|| {
+            let _ = s.poll();
+            node.poll().unwrap();
+            node.traffic.duplicates == dups_before + 2
+                && node.traffic.charge_drops == drops_before + 1
+        });
+        assert!(node.peers.is_empty());
     }
 }

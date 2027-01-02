@@ -746,17 +746,23 @@ fn flood(signer: &SignatureKeyPair, targets: Vec<SocketAddr>) {
     malformed[4 + chain().encode().len() + 40] = 0xff;
     let mut bad = init.clone();
     *bad.last_mut().unwrap() ^= 1;
-    // Only one connection per identity is allowed. Wait for each drop
-    // before reconnecting with the same signer for the next classifier.
-    for addr in targets {
-        // The transport rejects oversized lengths before encryption.
-        // Its bounded_writes_and_oversized_disconnect test covers the wire case.
-        for (frame, count) in [
-            (malformed.clone(), 12),
-            (bad.clone(), 8),
-            (init.clone(), 96),
-        ] {
-            send_frames(signer, addr, std::iter::repeat_n(frame, count), true);
+    // Only one connection per identity is allowed. Wait for each drop and for
+    // the carried COB-20 (3) excess to fade before reconnecting with the same
+    // signer for the next classifier wave.
+    for (wave, (frame, count)) in [(malformed, 12), (bad, 8), (init, 96)]
+        .into_iter()
+        .enumerate()
+    {
+        if wave > 0 {
+            thread::sleep(Duration::from_millis(4100));
+        }
+        for &addr in &targets {
+            send_frames(
+                signer,
+                addr,
+                std::iter::repeat_n(frame.clone(), count),
+                true,
+            );
         }
     }
 }
@@ -2493,6 +2499,10 @@ fn six_process_quorum_combines_different_shares_and_recovers_coin_commits() {
                 .unwrap();
             c.processes[j].recv().unwrap();
         }
+        // COB-20 (3) carries the member's fading balance across disconnects
+        // (excess capped at 4 s of decay). Wait for the prior bad-share excess
+        // to fade so the next bad-share delivery reaches BLS verification.
+        thread::sleep(Duration::from_millis(4100));
         lie_to_holders(&mut c, &others, question, round);
         for &j in &others {
             let s = c.call(j, Control::Status(0));

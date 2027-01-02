@@ -1966,6 +1966,27 @@ impl<'a> SlotsEngine<'a> {
             .then_some(stored_digest)
     }
 
+    /// Return true if `frame` is a `CHECK` whose unsigned payload bytes match
+    /// the stored `CHECK` for its `(time, sender)` without hashing or verifying
+    /// the signature. Used for stranger duplicate charging when `receive_parsed`
+    /// returns early without a verified digest; never used to remember digests
+    /// for `GET-MESSAGES` omission.
+    pub fn has_stored_check_payload(&self, frame: &[u8]) -> bool {
+        let chain = self.state.views[0].chain.encode();
+        let Some((time, sender, incoming_payload)) =
+            super::sync::check_frame_header_and_payload(&chain, frame)
+        else {
+            return false;
+        };
+        let Some(&(idx, _)) = self.check_frames.get(&(time, sender)) else {
+            return false;
+        };
+        self.frames.get(idx).is_some_and(|stored| {
+            super::sync::check_frame_header_and_payload(&chain, stored)
+                .is_some_and(|(_, _, stored_payload)| stored_payload == incoming_payload)
+        })
+    }
+
     /// Take the cached Appendix A message digest of a stored `CHECK` whose
     /// signature was verified by the most recent `receive`/`receive_checked`
     /// call (including valid re-signed duplicates from other signers without a
@@ -4331,6 +4352,7 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
+        self.last_verified_check = None;
         if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
             if self.exceeds_budget(cont.slot, cont.sender, frame)
                 && self.speculative_values(cont.slot, cont.round, cont.values())
@@ -4350,6 +4372,7 @@ impl<'a> SlotsEngine<'a> {
         frame: &[u8],
         checked: CheckedFrame,
     ) -> Result<Vec<Outbound>, Error> {
+        self.last_verified_check = None;
         self.receive_parsed(frame, checked.bind(frame)?)
     }
 
@@ -4490,6 +4513,13 @@ impl<'a> SlotsEngine<'a> {
                 self.advance_prefix(&mut out)?;
             }
             Check { time, pairs } => {
+                if self
+                    .checks
+                    .get(time)
+                    .is_some_and(|senders| senders.contains_key(&sender))
+                {
+                    return Ok(out);
+                }
                 let chain = self.state.views[0].chain.encode();
                 let digest = super::sync::check_frame_digest(&chain, frame).ok_or(Error::Length)?;
                 let frame_index = self.frames.len();
