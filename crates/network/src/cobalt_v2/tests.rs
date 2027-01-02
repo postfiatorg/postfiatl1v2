@@ -3401,6 +3401,15 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
         HalfIdleHalfHeavy,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChurnMode {
+        Fixed,
+        /// Served churning peers reconnect with a monotonically HIGHER key
+        /// every poll (which starves honest peers under an address cursor),
+        /// while one peer also breaks off mid-pass (`TurnResult::Disconnected`).
+        HighKeyReconnectAndMidPassDrop,
+    }
+
     let load_for = |mix: Mix, idx: usize, n: usize| -> (usize, usize) {
         let heavy = PEER_IO_BUDGET_PER_POLL;
         let light = 64 * 1024;
@@ -3450,9 +3459,10 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
         Mix::HalfIdleHalfHeavy,
     ];
 
-    // Drive the EXACT shared `run_two_class_budgeted_pass` function used by
-    // `poll_inner` across 1..=32 persistent peers, priority/stranger splits,
-    // 6 load mixes, and both fixed peer sets and churning low-address peers.
+    // Drive the EXACT shared `run_two_class_budgeted_pass` FIFO scheduler used
+    // by `poll_inner` across 1..=32 persistent peers, priority/stranger splits,
+    // 6 load mixes, and both fixed sets and adversarial high-key reconnect +
+    // mid-pass disconnect churn (including 7 faulty members out of 24).
     for total in 1..=32usize {
         let splits: Vec<(usize, usize)> = if total == 1 {
             vec![(1, 0), (0, 1)]
@@ -3470,68 +3480,131 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
         };
         for (n_prio, n_other) in splits {
             for mix in mixes {
-                for churn in [false, true] {
-                    let mut pw_cursor: Option<u16> = None;
-                    let mut pr_cursor: Option<u16> = None;
-                    let mut sw_cursor: Option<u16> = None;
-                    let mut sr_cursor: Option<u16> = None;
+                for churn in [ChurnMode::Fixed, ChurnMode::HighKeyReconnectAndMidPassDrop] {
+                    let mut pw_queue: VecDeque<u32> = VecDeque::new();
+                    let mut pr_queue: VecDeque<u32> = VecDeque::new();
+                    let mut sw_queue: VecDeque<u32> = VecDeque::new();
+                    let mut sr_queue: VecDeque<u32> = VecDeque::new();
 
-                    // Persistent peers occupy keys 10..; churning peers occupy
-                    // lower keys (1 for priority, 2 for stranger) and connect
-                    // on every even poll to try to shift address-list indices.
-                    let prio_persistent: Vec<u16> = (0..n_prio).map(|i| 10 + i as u16).collect();
-                    let other_persistent: Vec<u16> = (0..n_other).map(|i| 100 + i as u16).collect();
-                    let prio_loads: BTreeMap<u16, (usize, usize)> = prio_persistent
+                    // Standing honest peers occupy low keys; reconnecting churn
+                    // peers always come back with strictly HIGHER keys.
+                    let prio_persistent: Vec<u32> = (0..n_prio).map(|i| 10 + i as u32).collect();
+                    let other_persistent: Vec<u32> = (0..n_other).map(|i| 100 + i as u32).collect();
+                    let prio_loads: BTreeMap<u32, (usize, usize)> = prio_persistent
                         .iter()
                         .enumerate()
                         .map(|(i, &k)| (k, load_for(mix, i, n_prio.max(1))))
                         .collect();
-                    let other_loads: BTreeMap<u16, (usize, usize)> = other_persistent
+                    let other_loads: BTreeMap<u32, (usize, usize)> = other_persistent
                         .iter()
                         .enumerate()
                         .map(|(i, &k)| (k, load_for(mix, i, n_other.max(1))))
                         .collect();
 
-                    let mut prio_last_w: BTreeMap<u16, usize> = BTreeMap::new();
-                    let mut prio_last_r: BTreeMap<u16, usize> = BTreeMap::new();
-                    let mut other_last_w: BTreeMap<u16, usize> = BTreeMap::new();
-                    let mut other_last_r: BTreeMap<u16, usize> = BTreeMap::new();
-                    let mut prio_max_gap_w: BTreeMap<u16, usize> = BTreeMap::new();
-                    let mut prio_max_gap_r: BTreeMap<u16, usize> = BTreeMap::new();
-                    let mut other_max_gap_w: BTreeMap<u16, usize> = BTreeMap::new();
-                    let mut other_max_gap_r: BTreeMap<u16, usize> = BTreeMap::new();
+                    let n_prio_faulty =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
+                            7.min(n_prio)
+                        } else {
+                            0
+                        };
+                    let n_other_faulty =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
+                            2
+                        } else {
+                            0
+                        };
+                    let mut next_high_key = 10_000u32;
+                    let mut prio_faulty: Vec<u32> = (0..n_prio_faulty)
+                        .map(|_| {
+                            next_high_key += 1;
+                            next_high_key
+                        })
+                        .collect();
+                    let mut other_faulty: Vec<u32> = (0..n_other_faulty)
+                        .map(|_| {
+                            next_high_key += 1;
+                            next_high_key
+                        })
+                        .collect();
 
-                    let prio_cap_n = n_prio + usize::from(churn && n_prio > 0);
-                    let other_cap_n = n_other + usize::from(churn && n_other > 0);
+                    let mut prio_last_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut prio_last_r: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_last_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_last_r: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut prio_max_gap_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut prio_max_gap_r: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_max_gap_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_max_gap_r: BTreeMap<u32, usize> = BTreeMap::new();
+
+                    // Active class size includes standing peers plus churning peers
+                    // (+1 for the mid-pass drop peer when churn is active).
+                    let prio_cap_n = n_prio
+                        + n_prio_faulty
+                        + usize::from(
+                            churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0,
+                        );
+                    let other_cap_n = n_other
+                        + n_other_faulty
+                        + usize::from(
+                            churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0,
+                        );
                     let prio_bound = prio_cap_n.div_ceil(3).max(1);
                     let other_bound = other_cap_n.max(1);
                     let polls = (prio_bound.max(other_bound) * 4).max(32);
 
                     for poll_idx in 1..=polls {
+                        // Optional transient peer that breaks off mid-pass after
+                        // consuming partial I/O, verifying Disconnected eviction.
+                        let prio_drop_key =
+                            if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
+                                next_high_key += 1;
+                                Some(next_high_key)
+                            } else {
+                                None
+                            };
+                        let other_drop_key =
+                            if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
+                                next_high_key += 1;
+                                Some(next_high_key)
+                            } else {
+                                None
+                            };
+
                         let mut prio_keys = prio_persistent.clone();
-                        let mut other_keys = other_persistent.clone();
-                        if churn && poll_idx.is_multiple_of(2) {
-                            if n_prio > 0 {
-                                prio_keys.insert(0, 1);
-                            }
-                            if n_other > 0 {
-                                other_keys.insert(0, 2);
-                            }
+                        prio_keys.extend_from_slice(&prio_faulty);
+                        if let Some(dk) = prio_drop_key {
+                            prio_keys.push(dk);
                         }
+                        let mut other_keys = other_persistent.clone();
+                        other_keys.extend_from_slice(&other_faulty);
+                        if let Some(dk) = other_drop_key {
+                            other_keys.push(dk);
+                        }
+
+                        let mut prio_served_this_poll: BTreeSet<u32> = BTreeSet::new();
+                        let mut other_served_this_poll: BTreeSet<u32> = BTreeSet::new();
 
                         // Separate write pass via shared production function
                         let mut total_written = 0usize;
                         run_two_class_budgeted_pass(
                             &prio_keys,
                             &other_keys,
-                            &mut pw_cursor,
-                            &mut sw_cursor,
+                            &mut pw_queue,
+                            &mut sw_queue,
                             POLL_WRITE_BUDGET,
                             None,
                             PEER_IO_BUDGET_PER_POLL,
                             |key, peer_cap, _recv_rem, is_priority| {
                                 if peer_cap == 0 {
                                     return TurnResult::Exhausted;
+                                }
+                                if Some(key) == prio_drop_key || Some(key) == other_drop_key {
+                                    let partial = (64 * 1024).min(peer_cap);
+                                    total_written += partial;
+                                    return TurnResult::Disconnected {
+                                        io_used: partial,
+                                        received_bytes: 0,
+                                    };
                                 }
                                 let demand = if is_priority {
                                     prio_loads
@@ -3544,6 +3617,11 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                                 };
                                 let moved = demand.min(peer_cap);
                                 total_written += moved;
+                                if is_priority {
+                                    prio_served_this_poll.insert(key);
+                                } else {
+                                    other_served_this_poll.insert(key);
+                                }
                                 if demand > 0 && moved > 0 {
                                     let (last_map, gap_map) = if is_priority {
                                         (&mut prio_last_w, &mut prio_max_gap_w)
@@ -3568,14 +3646,22 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                         run_two_class_budgeted_pass(
                             &prio_keys,
                             &other_keys,
-                            &mut pr_cursor,
-                            &mut sr_cursor,
+                            &mut pr_queue,
+                            &mut sr_queue,
                             POLL_READ_BUDGET,
                             Some(POLL_RECEIVED_BYTES_BUDGET),
                             PEER_IO_BUDGET_PER_POLL,
                             |key, peer_cap, _recv_rem, is_priority| {
                                 if peer_cap == 0 {
                                     return TurnResult::Exhausted;
+                                }
+                                if Some(key) == prio_drop_key || Some(key) == other_drop_key {
+                                    let partial = (64 * 1024).min(peer_cap);
+                                    total_read += partial;
+                                    return TurnResult::Disconnected {
+                                        io_used: partial,
+                                        received_bytes: 0,
+                                    };
                                 }
                                 let demand = if is_priority {
                                     prio_loads
@@ -3588,6 +3674,11 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                                 };
                                 let moved = demand.min(peer_cap);
                                 total_read += moved;
+                                if is_priority {
+                                    prio_served_this_poll.insert(key);
+                                } else {
+                                    other_served_this_poll.insert(key);
+                                }
                                 if demand > 0 && moved > 0 {
                                     let (last_map, gap_map) = if is_priority {
                                         (&mut prio_last_r, &mut prio_max_gap_r)
@@ -3606,6 +3697,21 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                             },
                         );
                         assert!(total_read <= POLL_READ_BUDGET);
+
+                        // Every faulty peer that was served reconnects with a
+                        // strictly higher key for the next poll.
+                        for fk in &mut prio_faulty {
+                            if prio_served_this_poll.contains(fk) {
+                                next_high_key += 1;
+                                *fk = next_high_key;
+                            }
+                        }
+                        for fk in &mut other_faulty {
+                            if other_served_this_poll.contains(fk) {
+                                next_high_key += 1;
+                                *fk = next_high_key;
+                            }
+                        }
                     }
 
                     for &key in &prio_persistent {
@@ -3615,7 +3721,7 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                             let gap = prio_max_gap_w.get(&key).copied().unwrap_or(usize::MAX);
                             assert!(
                                 last > 0 && gap <= prio_bound,
-                                "priority peer {key} (n={n_prio}, others={n_other}, churn={churn}) write starved: last={last} gap={gap} bound={prio_bound}"
+                                "priority peer {key} (n={n_prio}, others={n_other}) write starved: last={last} gap={gap} bound={prio_bound}"
                             );
                         }
                         if r_dem > 0 {
@@ -3623,7 +3729,7 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                             let gap = prio_max_gap_r.get(&key).copied().unwrap_or(usize::MAX);
                             assert!(
                                 last > 0 && gap <= prio_bound,
-                                "priority peer {key} (n={n_prio}, others={n_other}, churn={churn}) read starved: last={last} gap={gap} bound={prio_bound}"
+                                "priority peer {key} (n={n_prio}, others={n_other}) read starved: last={last} gap={gap} bound={prio_bound}"
                             );
                         }
                     }
@@ -3634,7 +3740,7 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                             let gap = other_max_gap_w.get(&key).copied().unwrap_or(usize::MAX);
                             assert!(
                                 last > 0 && gap <= other_bound,
-                                "stranger peer {key} (n={n_other}, prio={n_prio}, churn={churn}) write starved: last={last} gap={gap} bound={other_bound}"
+                                "stranger peer {key} (n={n_other}, prio={n_prio}) write starved: last={last} gap={gap} bound={other_bound}"
                             );
                         }
                         if r_dem > 0 {
@@ -3642,7 +3748,7 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                             let gap = other_max_gap_r.get(&key).copied().unwrap_or(usize::MAX);
                             assert!(
                                 last > 0 && gap <= other_bound,
-                                "stranger peer {key} (n={n_other}, prio={n_prio}, churn={churn}) read starved: last={last} gap={gap} bound={other_bound}"
+                                "stranger peer {key} (n={n_other}, prio={n_prio}) read starved: last={last} gap={gap} bound={other_bound}"
                             );
                         }
                     }
@@ -3724,24 +3830,23 @@ fn poll_prioritizes_scaled_coin_participants_and_reserves_budget_for_strangers()
         })
         .collect();
 
-    // Queue write-only traffic from hub to both strangers so stranger_write_cursor
-    // is verified to advance past the first stranger address when strangers are only written to.
+    // Saturate priority writes (15 MiB) AND queue write-only traffic to both
+    // strangers so stranger_write_queue uses the 1 MiB stranger reserve on
+    // strangers[0] and rotates strangers[1] to the front for the next poll.
     let hub_check = make_check_for(key(0), id(0));
-    let mut stranger_addrs_sorted: Vec<SocketAddr> = strangers.iter().map(|s| s.2).collect();
-    stranger_addrs_sorted.sort();
-    hub.stranger_write_cursor = Some(stranger_addrs_sorted[0]);
-    for (_, _, hub_addr, _) in &strangers {
+    hub.stranger_write_queue = VecDeque::from([strangers[0].2, strangers[1].2]);
+    for (_, _, hub_addr, _) in priority.iter().chain(strangers.iter()) {
         hub.try_send(*hub_addr, &hub_check).unwrap();
     }
     let _ = hub.poll().unwrap();
     assert_eq!(
-        hub.stranger_write_cursor,
-        Some(stranger_addrs_sorted[1]),
-        "stranger_write_cursor must advance to the second stranger when strangers are only written to"
+        hub.stranger_write_queue.front().copied(),
+        Some(strangers[1].2),
+        "stranger_write_queue must rotate when strangers are only written to under priority write load"
     );
-    for _ in 0..8 {
+    for _ in 0..16 {
         let _ = hub.poll();
-        for (peer, _, _, _) in &mut strangers {
+        for (peer, _, _, _) in priority.iter_mut().chain(strangers.iter_mut()) {
             let _ = peer.poll();
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -3760,12 +3865,11 @@ fn poll_prioritizes_scaled_coin_participants_and_reserves_budget_for_strangers()
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Point priority_read_cursor directly at coin_holder's SocketAddr so it MUST
-    // deliver in the very first contested batch (impossible if misclassified as
-    // a stranger on the 1 MiB stranger reserve).
-    let coin_holder_addr = priority[0].2;
-    hub.priority_read_cursor = Some(coin_holder_addr);
-    hub.stranger_read_cursor = None;
+    // Put coin_holder at the front of priority_read_queue so it MUST deliver
+    // in the very first contested batch (impossible if misclassified into
+    // stranger_read_queue on the 1 MiB stranger reserve).
+    hub.priority_read_queue = priority.iter().map(|p| p.2).collect();
+    hub.stranger_read_queue.clear();
     let mut delivered_by_peer: BTreeMap<ValidatorId, usize> = BTreeMap::new();
     let mut first_batch_priority = 0usize;
     let mut first_batch_has_coin_holder = false;
@@ -3862,18 +3966,19 @@ fn poll_for_shares_inner_read_budget_across_small_and_large_frames() {
 
     let mut a = server(0, TransportConfig::default());
     let mut b = server(1, TransportConfig::default());
+    // Use a 128 KiB per-peer poll limit so all test bytes (~134 KiB) sit fully
+    // inside the kernel loopback buffer before `b.poll_for` runs; resetting the
+    // inner loop's read budget per iteration would then complete all 4 frames in
+    // one poll and fail the assertion deterministically.
+    let small_peer_limit = 128 * 1024;
+    b.peer_io_budget_per_poll = small_peer_limit;
     b.set_view_members(BTreeSet::from([id(0)]));
     let (remote, other) = connect(&mut a, &mut b);
 
-    // Build 3 small valid slot votes (~14.3 KiB) followed by 1 valid ValueCont
-    // frame just under 4 MiB (~3.994 MiB) so:
-    // - big ALONE fits in PEER_IO_BUDGET_PER_POLL (4 MiB),
-    // - small + big TOGETHER exceed PEER_IO_BUDGET_PER_POLL (4 MiB).
-    // If the inner `for _ in 0..8` loop reset peer_read_budget per iteration,
-    // all 4 frames would complete in the first `poll_for`; with a shared budget,
-    // `big` must pause mid-frame on poll 1 and finish on a subsequent poll.
+    // 3 small valid slot votes (~14.3 KiB) + 1 valid ValueCont just under 128 KiB
+    // (~120 KiB) so big ALONE fits in 128 KiB while small + big > 128 KiB.
     let small_votes: Vec<Vec<u8>> = (1..=3).map(|slot| vote(0, slot)).collect();
-    let values: Vec<Value> = (0..74_700u64)
+    let values: Vec<Value> = (0..2_060u64)
         .map(|i| {
             let mut d = [0u8; 48];
             d[..8].copy_from_slice(&i.to_be_bytes());
@@ -3889,19 +3994,18 @@ fn poll_for_shares_inner_read_budget_across_small_and_large_frames() {
     let small_total: usize = small_votes.iter().map(Vec::len).sum();
     let big_len = big.len();
     assert!(
-        big_len + PREFIX + TAG_BYTES < PEER_IO_BUDGET_PER_POLL,
-        "large frame wire size ({}) must fit inside one 4 MiB budget on its own",
+        big_len + PREFIX + TAG_BYTES < small_peer_limit,
+        "large frame wire size ({}) must fit inside one 128 KiB budget on its own",
         big_len + PREFIX + TAG_BYTES
     );
     assert!(
-        small_total + big_len > PEER_IO_BUDGET_PER_POLL,
-        "small ({small_total} B) + large ({big_len} B) must exceed 4 MiB so shared inner read budget bites"
+        small_total + big_len > small_peer_limit,
+        "small ({small_total} B) + large ({big_len} B) must exceed 128 KiB so shared inner read budget bites"
     );
 
     for f in small_votes.iter().chain([&big]) {
         a.try_send(remote, f).unwrap();
     }
-    // Wait until sender has pushed all 4 frames into kernel buffers.
     for _ in 0..16 {
         let _ = a.poll();
         if a.peers.values().all(|p| p.outgoing.is_empty()) {
@@ -3909,40 +4013,37 @@ fn poll_for_shares_inner_read_budget_across_small_and_large_frames() {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    assert!(
+        a.peers.values().all(|p| p.outgoing.is_empty()),
+        "sender must have flushed all frames into loopback before b.poll_for runs"
+    );
+    // Let loopback deliver the flushed segments into b's receive buffer.
+    std::thread::sleep(Duration::from_millis(5));
 
-    // First `poll_for` drains the 3 small votes and spends the rest of the 4 MiB
-    // shared budget partially reading `big`, so `big` MUST NOT complete on poll 1.
+    // First `poll_for` drains the 3 small votes and spends the rest of the shared
+    // 128 KiB budget partially reading `big`, so `big` MUST NOT complete on poll 1.
     let first_batch = b.poll_for(&engine).unwrap();
     assert_eq!(b.charge_drops(), 0);
     assert_eq!(
         first_batch.len(),
         3,
-        "first poll_for must deliver the 3 small votes without completing the ~3.99 MiB frame"
+        "first poll_for must deliver the 3 small votes without completing the ~120 KiB frame"
     );
     assert!(
         first_batch.iter().all(|e| e.frame.len() != big_len),
-        "shared 4 MiB inner read budget must prevent completing small + ~3.99 MiB in one poll_for"
+        "shared 128 KiB inner read budget must prevent completing small + ~120 KiB in one poll_for"
     );
     assert!(
         b.peers[&other].incoming.len() > 0,
-        "large frame must be partially buffered after spending the remainder of the 4 MiB budget"
+        "large frame must be partially buffered after spending the remainder of the 128 KiB budget"
     );
 
-    // Subsequent `poll_for` finishes `big` cleanly.
-    let mut got_big = false;
-    for _ in 0..16 {
-        let _ = a.poll();
-        let batch = b.poll_for(&engine).unwrap();
-        assert_eq!(b.charge_drops(), 0);
-        if batch.iter().any(|e| e.frame.len() == big_len) {
-            got_big = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    // Next `poll_for` finishes `big` cleanly.
+    let second_batch = b.poll_for(&engine).unwrap();
+    assert_eq!(b.charge_drops(), 0);
     assert!(
-        got_big,
-        "partially read ~3.99 MiB frame must finish on subsequent poll_for"
+        second_batch.iter().any(|e| e.frame.len() == big_len),
+        "partially read ~120 KiB frame must finish on the second poll_for"
     );
 }
 

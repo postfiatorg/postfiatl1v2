@@ -74,43 +74,47 @@ fn class_poll_budgets(total_budget: usize, has_others: bool) -> (usize, usize) {
     (total_budget - reserve, reserve)
 }
 
+fn sync_class_queue<K: Ord + Copy>(queue: &mut VecDeque<K>, active: &[K]) {
+    let active_set: BTreeSet<K> = active.iter().copied().collect();
+    queue.retain(|k| active_set.contains(k));
+    let mut queued: BTreeSet<K> = queue.iter().copied().collect();
+    for &k in active {
+        if queued.insert(k) {
+            queue.push_back(k);
+        }
+    }
+}
+
 fn run_class_pass<K: Ord + Copy>(
-    keys: &[K],
-    cursor: &mut Option<K>,
+    active_keys: &[K],
+    queue: &mut VecDeque<K>,
     io_budget: &mut usize,
     received_cap: usize,
     peer_io_limit: usize,
     mut serve: impl FnMut(K, usize, usize) -> TurnResult,
 ) -> usize {
-    if keys.is_empty() {
-        return 0;
-    }
-    let start = cursor.map_or(0, |target| {
-        keys.partition_point(|k| *k < target) % keys.len()
-    });
+    sync_class_queue(queue, active_keys);
+    let turns = queue.len();
     let mut any_served = false;
     let mut received_used = 0usize;
-    let mut next_cursor = None;
-    for offset in 0..keys.len() {
-        let idx = (start + offset) % keys.len();
-        let key = keys[idx];
+    for _ in 0..turns {
+        let Some(&key) = queue.front() else {
+            break;
+        };
         if received_used >= received_cap {
-            next_cursor = Some(key);
             break;
         }
         let peer_cap = peer_io_limit.min(*io_budget);
         let received_rem = received_cap.saturating_sub(received_used);
         match serve(key, peer_cap, received_rem) {
-            TurnResult::Exhausted => {
-                next_cursor = Some(key);
-                break;
-            }
+            TurnResult::Exhausted => break,
             TurnResult::Disconnected {
                 io_used,
                 received_bytes,
             } => {
                 *io_budget = io_budget.saturating_sub(io_used);
                 received_used = received_used.saturating_add(received_bytes);
+                queue.pop_front();
             }
             TurnResult::Served {
                 io_used,
@@ -119,35 +123,37 @@ fn run_class_pass<K: Ord + Copy>(
                 *io_budget = io_budget.saturating_sub(io_used);
                 received_used = received_used.saturating_add(received_bytes);
                 if io_used >= peer_cap && peer_cap < peer_io_limit {
-                    // If the first live peer alone consumed a class budget smaller than
-                    // `peer_io_limit` (e.g. the 1 MiB stranger reserve), advance past
-                    // it so it cannot pin the cursor; otherwise retry this truncated
-                    // peer first on the next poll.
-                    next_cursor = Some(if !any_served {
-                        keys[(idx + 1) % keys.len()]
-                    } else {
-                        key
-                    });
+                    // Cut short by the remaining class budget: stay at the front
+                    // unless this first live peer alone consumed a class budget
+                    // smaller than `peer_io_limit` (e.g. the 1 MiB stranger
+                    // reserve), in which case rotate it to the back so it cannot
+                    // pin the front.
+                    if !any_served {
+                        queue.pop_front();
+                        queue.push_back(key);
+                    }
                     break;
                 }
+                queue.pop_front();
+                queue.push_back(key);
                 any_served = true;
             }
         }
     }
-    *cursor = Some(next_cursor.unwrap_or(keys[(start + 1) % keys.len()]));
     received_used
 }
 
-/// Shared two-class budgeted turn scheduler used by both `poll_inner` (for the
-/// separate write and read passes) and the 1..=32 peer fairness simulation.
-/// Stores each class's next start as an address/key (`Option<K>`) so peers
-/// joining or leaving at lower addresses cannot shift or starve standing peers.
+/// Shared two-class FIFO budgeted turn scheduler used by both `poll_inner`
+/// (for the separate write and read passes) and the 1..=32 peer fairness
+/// simulation. Newly connected or reconnecting peers enter at the back of
+/// their queue, so no peer can jump ahead of a waiting peer regardless of
+/// address.
 #[allow(clippy::too_many_arguments)]
 fn run_two_class_budgeted_pass<K: Ord + Copy>(
     priority_keys: &[K],
     other_keys: &[K],
-    priority_cursor: &mut Option<K>,
-    other_cursor: &mut Option<K>,
+    priority_queue: &mut VecDeque<K>,
+    other_queue: &mut VecDeque<K>,
     total_io_budget: usize,
     total_received_cap: Option<usize>,
     peer_io_limit: usize,
@@ -161,7 +167,7 @@ fn run_two_class_budgeted_pass<K: Ord + Copy>(
     };
     let prio_recv_used = run_class_pass(
         priority_keys,
-        priority_cursor,
+        priority_queue,
         &mut prio_io,
         prio_recv_cap,
         peer_io_limit,
@@ -174,7 +180,7 @@ fn run_two_class_budgeted_pass<K: Ord + Copy>(
     };
     run_class_pass(
         other_keys,
-        other_cursor,
+        other_queue,
         &mut other_io,
         other_recv_cap,
         peer_io_limit,
@@ -690,10 +696,11 @@ pub struct CobaltV2Transport<'a> {
     active_coin_keys: usize,
     start: Instant,
     scratch: Box<[u8; QUANTUM]>,
-    priority_write_cursor: Option<SocketAddr>,
-    priority_read_cursor: Option<SocketAddr>,
-    stranger_write_cursor: Option<SocketAddr>,
-    stranger_read_cursor: Option<SocketAddr>,
+    peer_io_budget_per_poll: usize,
+    priority_write_queue: VecDeque<SocketAddr>,
+    priority_read_queue: VecDeque<SocketAddr>,
+    stranger_write_queue: VecDeque<SocketAddr>,
+    stranger_read_queue: VecDeque<SocketAddr>,
     charge_drops: u64,
     stranger_charges: StrangerCharges,
     identity_mismatches: Vec<(SocketAddr, ValidatorId)>,
@@ -737,10 +744,11 @@ impl<'a> CobaltV2Transport<'a> {
             peers: BTreeMap::new(),
             start: Instant::now(),
             scratch: Box::new([0; QUANTUM]),
-            priority_write_cursor: None,
-            priority_read_cursor: None,
-            stranger_write_cursor: None,
-            stranger_read_cursor: None,
+            peer_io_budget_per_poll: PEER_IO_BUDGET_PER_POLL,
+            priority_write_queue: VecDeque::new(),
+            priority_read_queue: VecDeque::new(),
+            stranger_write_queue: VecDeque::new(),
+            stranger_read_queue: VecDeque::new(),
             charge_drops: 0,
             stranger_charges: BTreeMap::new(),
             identity_mismatches: Vec::new(),
@@ -995,7 +1003,15 @@ impl<'a> CobaltV2Transport<'a> {
         self.view_members.contains(&id)
     }
 
+    fn forget_peer_from_queues(&mut self, addr: SocketAddr) {
+        self.priority_write_queue.retain(|&a| a != addr);
+        self.priority_read_queue.retain(|&a| a != addr);
+        self.stranger_write_queue.retain(|&a| a != addr);
+        self.stranger_read_queue.retain(|&a| a != addr);
+    }
+
     fn remove_peer(&mut self, addr: SocketAddr, now: Instant) {
+        self.forget_peer_from_queues(addr);
         if let Some(mut peer) = self.peers.remove(&addr) {
             if !self.view_members.contains(&peer.id) {
                 peer.meter(
@@ -1139,6 +1155,7 @@ impl<'a> CobaltV2Transport<'a> {
             {
                 continue;
             }
+            self.forget_peer_from_queues(addr);
             self.peers.insert(
                 addr,
                 Peer {
@@ -1250,6 +1267,7 @@ impl<'a> CobaltV2Transport<'a> {
             ) == ChargeResult::ShouldDrop
             {
                 self.peers.remove(&addr);
+                self.forget_peer_from_queues(addr);
                 self.charge_drops += 1;
                 return Err(ErrorKind::ConnectionAborted.into());
             }
@@ -1315,6 +1333,7 @@ impl<'a> CobaltV2Transport<'a> {
         );
         if result == ChargeResult::ShouldDrop {
             self.peers.remove(&received.addr);
+            self.forget_peer_from_queues(received.addr);
             self.charge_drops += 1;
         }
         Ok(result)
@@ -1401,18 +1420,19 @@ impl<'a> CobaltV2Transport<'a> {
             }
         }
 
-        // 1. Write pass: separate write budget and address-keyed start cursor
-        // per class, reserving a slice for strangers so they can always progress.
-        let mut pw_cursor = self.priority_write_cursor;
-        let mut sw_cursor = self.stranger_write_cursor;
+        // 1. Write pass: separate write budget and FIFO queue per class,
+        // reserving a slice for strangers so they can always progress.
+        let peer_io_limit = self.peer_io_budget_per_poll;
+        let mut pw_queue = std::mem::take(&mut self.priority_write_queue);
+        let mut sw_queue = std::mem::take(&mut self.stranger_write_queue);
         run_two_class_budgeted_pass(
             &priority_addrs,
             &other_addrs,
-            &mut pw_cursor,
-            &mut sw_cursor,
+            &mut pw_queue,
+            &mut sw_queue,
             POLL_WRITE_BUDGET,
             None,
-            PEER_IO_BUDGET_PER_POLL,
+            peer_io_limit,
             |addr, peer_cap, _recv_rem, _is_priority| {
                 if disconnected.contains(&addr) {
                     return TurnResult::Disconnected {
@@ -1441,21 +1461,21 @@ impl<'a> CobaltV2Transport<'a> {
                 }
             },
         );
-        self.priority_write_cursor = pw_cursor;
-        self.stranger_write_cursor = sw_cursor;
+        self.priority_write_queue = pw_queue;
+        self.stranger_write_queue = sw_queue;
 
-        // 2. Read pass: separate read I/O and received-bytes budgets and
-        // address-keyed start cursors per class, independent of the write pass.
-        let mut pr_cursor = self.priority_read_cursor;
-        let mut sr_cursor = self.stranger_read_cursor;
+        // 2. Read pass: separate read I/O and received-bytes budgets and FIFO
+        // queues per class, independent of the write pass.
+        let mut pr_queue = std::mem::take(&mut self.priority_read_queue);
+        let mut sr_queue = std::mem::take(&mut self.stranger_read_queue);
         run_two_class_budgeted_pass(
             &priority_addrs,
             &other_addrs,
-            &mut pr_cursor,
-            &mut sr_cursor,
+            &mut pr_queue,
+            &mut sr_queue,
             POLL_READ_BUDGET,
             Some(POLL_RECEIVED_BYTES_BUDGET),
-            PEER_IO_BUDGET_PER_POLL,
+            peer_io_limit,
             |addr, peer_cap, recv_rem, _is_priority| {
                 if disconnected.contains(&addr) {
                     return TurnResult::Disconnected {
@@ -1633,8 +1653,8 @@ impl<'a> CobaltV2Transport<'a> {
                 }
             },
         );
-        self.priority_read_cursor = pr_cursor;
-        self.stranger_read_cursor = sr_cursor;
+        self.priority_read_queue = pr_queue;
+        self.stranger_read_queue = sr_queue;
         for addr in disconnected {
             self.remove_peer(addr, now);
         }
