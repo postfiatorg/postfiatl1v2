@@ -424,6 +424,9 @@ fn duplicate_charge_preserves_the_ordinary_coin_point_and_non_coin_penalty() {
     cfg.charges.decay_per_sec = 0;
     let mut a = server(0, cfg);
     let mut b = server(1, cfg);
+    // COB-20 (3): trust-view members carry recent live history, so the first
+    // live copy of each message pays only Valid (1 pt) and repeats pay DuplicateBytes.
+    a.set_view_members(BTreeSet::from([id(1)]));
     let (remote, other) = connect(&mut a, &mut b);
     let [share, coin] = coin_gossip().map(|body| message(1, 1, body).encode(Some(key(1))).unwrap());
     for (frame, total) in [(share, 1), (coin, 2), (vote(1, 1), 3), (vote(1, 1), 20)] {
@@ -1366,7 +1369,7 @@ fn stranger_points_follow_ip_until_sixty_seconds_but_members_are_independent() {
     let result = b.try_send_answer(&request.unwrap(), &frame(b"reply"));
     assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
     assert_eq!(b.charge_drops(), 1);
-    let (_, seen) = b.stranger_charges[&other.ip()];
+    let (_, seen) = b.stranger_charges.get_raw(&other.ip()).unwrap();
     // Different ID and TCP port, same IP.
     let mut retry = server(2, TransportConfig::default());
     retry.connect(remote).unwrap();
@@ -1386,7 +1389,7 @@ fn stranger_points_follow_ip_until_sixty_seconds_but_members_are_independent() {
     let mut member = server(3, TransportConfig::default());
     let (_, member_addr) = connect(&mut member, &mut b);
     b.disconnect(member_addr);
-    assert_eq!(b.stranger_charges[&other.ip()].1, seen);
+    assert_eq!(b.stranger_charges.get_raw(&other.ip()).unwrap().1, seen);
     b.poll_at(seen + Duration::from_secs(59)).unwrap();
     assert!(b.stranger_charges.contains_key(&other.ip()));
     b.poll_at(seen + Duration::from_secs(60)).unwrap();
@@ -1812,7 +1815,9 @@ fn single_behind_fifteen_second_portion_gets_ten_seconds_after_completion() {
 #[test]
 fn mapped_ipv4_and_ipv4_share_a_single_stranger_budget_for_sixty_seconds() {
     let mut a = server(0, TransportConfig::default());
-    let mut b = server(1, TransportConfig::default());
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut b = server(1, cfg);
     let (_, addr) = connect(&mut a, &mut b);
     let alias = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), addr.port());
     assert_eq!(addr.ip().to_string(), "127.0.0.1");
@@ -1821,7 +1826,7 @@ fn mapped_ipv4_and_ipv4_share_a_single_stranger_budget_for_sixty_seconds() {
     b.peers.insert(alias, peer);
     b.disconnect(alias);
     assert_eq!(b.stranger_charges.len(), 1);
-    let (score, seen) = b.stranger_charges[&addr.ip()];
+    let (score, seen) = b.stranger_charges.get_raw(&addr.ip()).unwrap();
     assert!(score.score > 0);
     b.poll_at(seen + Duration::from_secs(59)).unwrap();
     assert!(b.stranger_charges.contains_key(&addr.ip()));
@@ -2598,10 +2603,18 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
     assert_eq!(a.peers[&member_addr].charges.score, 1_000);
     assert_eq!(a.peers[&member_addr].member_answers.score, 1_000);
     assert_eq!(
-        a.stranger_charges[&stranger_ip].0.config().drop_threshold,
+        a.stranger_charges
+            .get_raw(&stranger_ip)
+            .unwrap()
+            .0
+            .config()
+            .drop_threshold,
         512
     );
-    assert_eq!(a.stranger_charges[&stranger_ip].0.score, 1_000);
+    assert_eq!(
+        a.stranger_charges.get_raw(&stranger_ip).unwrap().0.score,
+        1_000
+    );
 
     // Stranger reconnects at K = 300: `authenticate` restores its remembered score with the
     // unscaled 512 threshold intact!
@@ -2632,7 +2645,10 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
         ChargeResult::ShouldDrop
     );
     a.disconnect(reconn_addr);
-    assert_eq!(a.stranger_charges[&stranger_ip].0.score, 513_000);
+    assert_eq!(
+        a.stranger_charges.get_raw(&stranger_ip).unwrap().0.score,
+        513_000
+    );
 
     // Charge 600 points (one honest K=300 round, > 512 base limit!) on the live member -> Keep!
     for _ in 0..600 {
@@ -2655,7 +2671,12 @@ fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change()
     assert_eq!(a.peers[&member_addr].charges.config().drop_threshold, 512);
     assert_eq!(a.peers[&member_addr].member_answers.score, 1_000);
     assert_eq!(
-        a.stranger_charges[&stranger_ip].0.config().drop_threshold,
+        a.stranger_charges
+            .get_raw(&stranger_ip)
+            .unwrap()
+            .0
+            .config()
+            .drop_threshold,
         512
     );
     assert_eq!(a.peers[&member_addr].charges.score, 105_962);
@@ -2729,7 +2750,12 @@ fn followup_955_1_only_members_get_k_scaled_allowance() {
     );
     let stranger_ip = stranger_addr.ip().to_canonical();
     assert_eq!(
-        a.stranger_charges[&stranger_ip].0.config().drop_threshold,
+        a.stranger_charges
+            .get_raw(&stranger_ip)
+            .unwrap()
+            .0
+            .config()
+            .drop_threshold,
         512
     );
 
@@ -3116,8 +3142,9 @@ fn review_964_r2_point2a_shared_ip_prevents_penalty_laundering_and_unbanning() {
     );
     assert_eq!(recv1.charge_drops(), 1);
 
-    // Case 2: A banned stranger (score 769 > 512) MUST NOT be unbanned by a coin holder
-    // connecting from the same IP.
+    // Case 2: Under COB-20 (3), an active coin participant is keyed by confirmed
+    // Cobalt ID (not by IP), so a banned stranger on the same IP neither locks out
+    // the coin participant nor gets unbanned when the coin participant connects.
     let mut recv2 = server(0, cfg);
     recv2.set_view_members(BTreeSet::from([id(0)]));
     recv2.set_coin_participants(BTreeSet::from([id(1)]));
@@ -3147,21 +3174,25 @@ fn review_964_r2_point2a_shared_ip_prevents_penalty_laundering_and_unbanning() {
     assert_eq!(recv2.charge_drops(), 1);
     drop(bad_stranger);
 
-    // Coin holder on the same banned IP is also rejected at authenticate() (debt ratio > 1.0
-    // preserved across 512 -> 2_904), so the IP stays banned.
-    let mut holder_on_banned_ip = server(1, TransportConfig::default());
-    let remote_hb = holder_on_banned_ip
-        .connect(recv2.local_addr().unwrap())
-        .unwrap();
+    // Active coin participant (id(1)) on the same IP connects cleanly under its own ID.
+    let mut holder_on_same_ip = server(1, TransportConfig::default());
+    let (h_addr, _) = connect(&mut recv2, &mut holder_on_same_ip);
+    assert_eq!(recv2.peer_id(h_addr), Some(id(1)));
+    recv2.disconnect(h_addr);
+    drop(holder_on_same_ip);
+
+    // Another stranger (id(3)) on the same banned IP is STILL rejected immediately!
+    let mut other_stranger = server(3, TransportConfig::default());
+    let remote_s = other_stranger.connect(recv2.local_addr().unwrap()).unwrap();
     until(|| {
-        holder_on_banned_ip.poll().unwrap();
+        other_stranger.poll().unwrap();
         recv2.poll().unwrap();
-        holder_on_banned_ip.peer_id(remote_hb) == Some(id(0))
+        other_stranger.peer_id(remote_s) == Some(id(0))
     });
-    let confirm = confirmation(&holder_on_banned_ip);
-    holder_on_banned_ip.try_send(remote_hb, &confirm).unwrap();
+    let confirm = confirmation(&other_stranger);
+    other_stranger.try_send(remote_s, &confirm).unwrap();
     until(|| {
-        let _ = holder_on_banned_ip.poll();
+        let _ = other_stranger.poll();
         let _ = recv2.poll();
         recv2.charge_drops() >= 2
     });
@@ -4259,4 +4290,824 @@ fn read_with_budget_bills_bytes_before_returning_frame_error() {
         1024 - bad_frame.len(),
         "corrupted frame bytes must be billed before returning Err"
     );
+}
+
+#[test]
+fn carryover_member_and_coin_participant_balance_and_live_history_survive_disconnect_and_replacement(
+) {
+    // 1. Capped excess and zero points added on existing excess in PeerChargeTracker.
+    let mut cap_tracker = PeerChargeTracker::new(PeerChargeConfig::default());
+    // A 64 MiB duplicate would cost 256 * 16 = 4,096 pts; excess must cap at 512 (total 1,024).
+    assert_eq!(
+        cap_tracker.charge(PeerCharge::DuplicateBytes(COBALT_V2_MAX_FRAME_BYTES), 0),
+        ChargeResult::ShouldDrop
+    );
+    assert_eq!(cap_tracker.score, 1_024_000);
+    // Closing on an existing excess adds ZERO points (and decays over time).
+    assert_eq!(
+        cap_tracker.charge(PeerCharge::BadSignature, 1_000),
+        ChargeResult::ShouldDrop
+    );
+    assert_eq!(cap_tracker.score, 896_000);
+    // After 4 full seconds (512 pts of decay), excess has cleared cleanly to <= 512.
+    assert_eq!(
+        cap_tracker.charge(PeerCharge::Requested, 4_000),
+        ChargeResult::Keep
+    );
+    assert_eq!(cap_tracker.score, 512_000);
+
+    // 2. Trust-view member: balance + live history survive disconnect; over-limit reconnects
+    //    close immediately with ZERO points added until the balance fades, then frame #1 repeat
+    //    immediately hits DuplicateBytes via carried live_votes.
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 128;
+    let mut recv = server(0, cfg);
+    recv.set_view_members(BTreeSet::from([id(1)]));
+
+    let big_check = large_check_frame(1, 15_000, 65_535);
+    let mut m1 = server(1, TransportConfig::default());
+    let (m1_addr, m1_out) = connect(&mut recv, &mut m1);
+    answer_confirmation(&mut recv, &mut m1, m1_out);
+
+    // First send pays 1 pt (Valid) and records digest in live_votes.
+    let f1 = deliver_at(&mut recv, &mut m1, m1_out, &big_check, Instant::now());
+    assert!(!f1.repeated_live());
+    assert_eq!(
+        recv.charge(&f1, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::Keep
+    );
+    // Repeat until ShouldDrop (3 repeats of 3.50 MiB = +720 pts > 512).
+    let mut dropped = false;
+    for _ in 0..4 {
+        let f = deliver_at(&mut recv, &mut m1, m1_out, &big_check, Instant::now());
+        assert!(f.repeated_live());
+        if recv.charge(&f, PeerCharge::Duplicate).unwrap() == ChargeResult::ShouldDrop {
+            dropped = true;
+            break;
+        }
+    }
+    assert!(dropped);
+    assert_eq!(recv.charge_drops(), 1);
+    assert!(recv.stranger_charges.is_empty());
+    let carried_before = recv.id_carryover.get(&id(1)).unwrap();
+    let score_after_drop = carried_before.charges.score;
+    let seen_after_drop = carried_before.seen;
+    assert!(score_after_drop > 512_000);
+    assert_eq!(carried_before.live_votes.len(), 1);
+    drop(m1);
+
+    // Immediate reconnect while balance > 512 MUST close with zero points added and unchanged seen.
+    let mut m2 = server(1, TransportConfig::default());
+    let remote2 = m2.connect(recv.local_addr().unwrap()).unwrap();
+    until(|| {
+        m2.poll().unwrap();
+        recv.poll().unwrap();
+        m2.peer_id(remote2) == Some(id(0))
+    });
+    m2.try_send(remote2, &confirmation(&m2)).unwrap();
+    until(|| {
+        let _ = m2.poll();
+        let _ = recv.poll();
+        recv.charge_drops() == 2
+    });
+    assert!(recv.peers.is_empty());
+    let carried_after_reject = recv.id_carryover.get(&id(1)).unwrap();
+    assert!(
+        carried_after_reject.charges.score <= score_after_drop,
+        "closing on existing excess must add zero points"
+    );
+    assert_eq!(carried_after_reject.seen, seen_after_drop);
+    drop(m2);
+
+    // Age balance down to just under limit (400 pts) so member can reconnect with carried state.
+    recv.id_carryover.get_mut(&id(1)).unwrap().charges.score = 400_000;
+    let mut m3 = server(1, TransportConfig::default());
+    let (m3_addr, m3_out) = connect(&mut recv, &mut m3);
+    answer_confirmation(&mut recv, &mut m3, m3_out);
+    assert_eq!(recv.peers[&m3_addr].live_votes.len(), 1);
+    // Sending the SAME 3.50 MiB CHECK as frame #1 on the new connection hits carried live_votes
+    // -> repeated_live() == true -> +240 pts on top of ~400 pts -> ShouldDrop on frame #1!
+    let f_reconn = deliver_at(&mut recv, &mut m3, m3_out, &big_check, Instant::now());
+    assert!(
+        f_reconn.repeated_live(),
+        "recent live history must survive disconnect for view members"
+    );
+    assert_eq!(
+        recv.charge(&f_reconn, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::ShouldDrop
+    );
+    assert_eq!(recv.charge_drops(), 3);
+    drop(m3);
+
+    // 3. Active coin participant outside view_members: keyed by confirmed Cobalt ID (not IP).
+    let mut coin_recv = server(0, {
+        let mut c = TransportConfig::default();
+        c.charges.decay_per_sec = 0;
+        c
+    });
+    coin_recv.set_view_members(BTreeSet::from([id(0)]));
+    coin_recv.set_coin_participants(BTreeSet::from([id(2)]));
+    let mut c1 = server(2, TransportConfig::default());
+    let (c1_addr, c1_out) = connect(&mut coin_recv, &mut c1);
+    let cv = vote(2, 1);
+    let cf1 = deliver_at(&mut coin_recv, &mut c1, c1_out, &cv, Instant::now());
+    assert!(!cf1.repeated_live());
+    assert_eq!(
+        coin_recv.charge(&cf1, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    coin_recv.disconnect(c1_addr);
+    drop(c1);
+    assert!(
+        coin_recv.stranger_charges.is_empty(),
+        "active coin participant must be keyed by confirmed ID, not stranger IP table"
+    );
+    assert!(coin_recv.id_carryover.contains_key(&id(2)));
+    let mut c2 = server(2, TransportConfig::default());
+    let (c2_addr, c2_out) = connect(&mut coin_recv, &mut c2);
+    assert_eq!(coin_recv.peers[&c2_addr].charges.score, 257_000);
+    let cf2 = deliver_at(&mut coin_recv, &mut c2, c2_out, &cv, Instant::now());
+    assert!(
+        cf2.repeated_live(),
+        "active coin participant live history must survive disconnect"
+    );
+    drop(c2);
+
+    // 4. COB-5 (1) connection replacement: replacement inherits both balance AND live history!
+    let mut rep_recv = server(0, {
+        let mut c = TransportConfig::default();
+        c.charges.decay_per_sec = 0;
+        c
+    });
+    rep_recv.set_view_members(BTreeSet::from([id(1)]));
+    let mut r1 = server(1, TransportConfig::default());
+    let (r1_addr, r1_out) = connect(&mut rep_recv, &mut r1);
+    let rv = vote(1, 7);
+    let rf1 = deliver_at(&mut rep_recv, &mut r1, r1_out, &rv, Instant::now());
+    assert!(!rf1.repeated_live());
+    assert_eq!(
+        rep_recv.charge(&rf1, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(rep_recv.peers[&r1_addr].charges.score, 257_000);
+
+    // Confirmed inbound replacement connection from the same member id(1) replaces r1_addr.
+    let mut r2 = server(1, TransportConfig::default());
+    let r2_out = r2.connect(rep_recv.local_addr().unwrap()).unwrap();
+    until(|| {
+        r2.poll().unwrap();
+        rep_recv.poll().unwrap();
+        r2.peer_id(r2_out) == Some(id(0))
+    });
+    r2.try_send(r2_out, &confirmation(&r2)).unwrap();
+    let mut r2_addr = None;
+    until(|| {
+        r2.poll().unwrap();
+        let _ = rep_recv.poll().unwrap();
+        r2_addr = rep_recv.peers().find(|&a| a != r1_addr);
+        r2_addr.is_some()
+    });
+    let r2_addr = r2_addr.unwrap();
+    assert!(!rep_recv.peers.contains_key(&r1_addr));
+    // Replacement carries forward the 257 pts (before polling confirmation) AND live_votes!
+    assert_eq!(rep_recv.peers[&r2_addr].charges.score, 257_000);
+    // Drain the confirmation frame (+1 pt -> 258 pts).
+    let _ = rep_recv.poll().unwrap();
+    assert_eq!(rep_recv.peers[&r2_addr].charges.score, 258_000);
+    let rf2 = deliver_at(&mut rep_recv, &mut r2, r2_out, &rv, Instant::now());
+    assert!(
+        rf2.repeated_live(),
+        "COB-5 (1) replacement must inherit recent live history"
+    );
+    assert_eq!(
+        rep_recv.charge(&rf2, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::Keep
+    );
+    // 258 + 1 (Valid) + 16 (DuplicateBytes) = 275 pts!
+    assert_eq!(rep_recv.peers[&r2_addr].charges.score, 275_000);
+    let _ = (m1_addr, r1);
+}
+
+#[test]
+fn unauthenticated_peer_claiming_tracked_id_changes_nothing() {
+    use std::io::Write as _;
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut recv = server(0, cfg);
+    recv.set_view_members(BTreeSet::from([id(1)]));
+
+    // Give member id(1) a known carryover balance + live history, then disconnect.
+    let mut m = server(1, TransportConfig::default());
+    let (m_addr, m_out) = connect(&mut recv, &mut m);
+    let mv = vote(1, 1);
+    let mf = deliver_at(&mut recv, &mut m, m_out, &mv, Instant::now());
+    assert_eq!(
+        recv.charge(&mf, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    recv.disconnect(m_addr);
+    drop(m);
+
+    let snap_score = recv.id_carryover[&id(1)].charges.score;
+    let snap_votes = recv.id_carryover[&id(1)].live_votes.clone();
+    let snap_seen = recv.id_carryover[&id(1)].seen;
+    assert_eq!(snap_score, 257_000);
+    assert_eq!(snap_votes.len(), 1);
+
+    // Attacker connects over raw TCP, sends member id(1)'s real public key + forged signature.
+    let mut raw = TcpStream::connect(recv.local_addr().unwrap()).unwrap();
+    let mut forged_hello = Vec::with_capacity(handshake::HANDSHAKE_BYTES);
+    forged_hello.extend_from_slice(&key(1).public_key);
+    forged_hello.extend_from_slice(&[0x55; 32 + 1568]); // random + fake ML-KEM key
+    forged_hello.extend_from_slice(&[0xaa; postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES]);
+    assert_eq!(forged_hello.len(), handshake::HANDSHAKE_BYTES);
+    raw.write_all(&forged_hello).unwrap();
+    until(|| {
+        recv.poll().unwrap();
+        recv.pending.is_empty() && recv.peers.is_empty()
+    });
+
+    // Nothing kept under id(1) may change before its key is proven!
+    assert_eq!(recv.charge_drops(), 0);
+    assert_eq!(recv.id_carryover[&id(1)].charges.score, snap_score);
+    assert_eq!(recv.id_carryover[&id(1)].live_votes, snap_votes);
+    assert_eq!(recv.id_carryover[&id(1)].seen, snap_seen);
+}
+
+#[test]
+fn stranger_ip_table_bounded_no_digest_list_and_direct_charge_on_unsolicited_stored_duplicate() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut recv = server(0, cfg);
+    recv.set_view_members(BTreeSet::from([id(0)]));
+
+    // 1. Bounded IP table: inserting MAX_STRANGER_IPS + 10 distinct IPs stays capped at MAX_STRANGER_IPS.
+    let now = Instant::now();
+    for i in 0..(MAX_STRANGER_IPS + 10) {
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            ((i >> 16) & 0xff) as u8,
+            ((i >> 8) & 0xff) as u8,
+            (i & 0xff) as u8,
+        ));
+        let mut t = PeerChargeTracker::new(cfg.charges);
+        meter_stranger(
+            &mut recv.stranger_charges,
+            ip,
+            &mut t,
+            PeerCharge::Valid,
+            now,
+            0,
+        );
+    }
+    assert_eq!(recv.stranger_charges.len(), MAX_STRANGER_IPS);
+    recv.stranger_charges.clear();
+
+    // 2. Stranger (id(2), neither view member nor coin participant) sending an unsolicited
+    //    duplicate of an already-stored 3.50 MiB CHECK is charged DuplicateBytes DIRECTLY
+    //    on frame #1 (even with repeated_live == false, no per-IP digest list).
+    let mut stranger = server(2, TransportConfig::default());
+    let (s_addr, s_out) = connect(&mut recv, &mut stranger);
+    let big_check = large_check_frame(1, 15_000, 65_535);
+    let ev1 = deliver_at(&mut recv, &mut stranger, s_out, &big_check, Instant::now());
+    assert!(!ev1.requested);
+    assert!(!ev1.repeated_live());
+    // Frame #1: 1 (Valid) + 240 (DuplicateBytes for 3.50 MiB) = 241 pts!
+    assert_eq!(
+        recv.charge(&ev1, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(recv.peers[&s_addr].charges.score, 241_000);
+    // Disconnect and reconnect a DIFFERENT stranger ID (id(3)) from the same IP:
+    // IP balance (241 pts) survives with NO per-IP digest list, and two more unsolicited
+    // stored duplicates (+241 + +241 -> > 512) drop it!
+    recv.disconnect(s_addr);
+    drop(stranger);
+    assert!(recv.id_carryover.is_empty());
+
+    let mut stranger2 = server(3, TransportConfig::default());
+    let (s2_addr, s2_out) = connect(&mut recv, &mut stranger2);
+    assert!(recv.peers[&s2_addr].live_votes.is_empty());
+    let ev2 = deliver_at(
+        &mut recv,
+        &mut stranger2,
+        s2_out,
+        &big_check,
+        Instant::now(),
+    );
+    assert!(!ev2.repeated_live());
+    assert_eq!(
+        recv.charge(&ev2, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(recv.peers[&s2_addr].charges.score, 482_000);
+    let ev3 = deliver_at(
+        &mut recv,
+        &mut stranger2,
+        s2_out,
+        &big_check,
+        Instant::now(),
+    );
+    assert_eq!(
+        recv.charge(&ev3, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::ShouldDrop
+    );
+    assert_eq!(recv.charge_drops(), 1);
+    drop(stranger2);
+
+    // 3. Solicited duplicate (requested == true) remains free (0 extra pts) even for a stranger.
+    recv.stranger_charges.clear();
+    let mut s3 = server(4, TransportConfig::default());
+    let (s3_addr, _s3_out) = connect(&mut recv, &mut s3);
+    let req_msg = get_messages(0);
+    let req = req_msg.encode(Some(key(0))).unwrap();
+    recv.try_send(s3_addr, &req).unwrap();
+    let mut peer_req = None;
+    until(|| {
+        recv.poll().unwrap();
+        peer_req = s3.poll().unwrap().pop();
+        peer_req.is_some()
+    });
+    let peer_req = peer_req.unwrap();
+    let v = vote(4, 1);
+    s3.try_send_answer(&peer_req, &portion(4, &req_msg, 1))
+        .unwrap();
+    s3.try_send_answer(&peer_req, &v).unwrap();
+    let mut solicited = None;
+    until(|| {
+        s3.poll().unwrap();
+        for ev in recv.poll().unwrap() {
+            if ev.frame == v {
+                solicited = Some(ev);
+            }
+        }
+        solicited.is_some()
+    });
+    let solicited = solicited.unwrap();
+    assert!(solicited.requested);
+    let score_before = recv.peers[&s3_addr].charges.score;
+    assert_eq!(
+        recv.charge(&solicited, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(recv.peers[&s3_addr].charges.score, score_before);
+}
+
+#[test]
+fn stranger_table_omits_zero_drops_faded_then_lowest_and_never_evicts_higher() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.drop_threshold = 512;
+    cfg.charges.decay_per_sec = 10;
+    let mut recv = server(0, cfg);
+    recv.set_view_members(BTreeSet::from([id(0)]));
+
+    let ip_of = |i: usize| -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            ((i >> 16) & 0xff) as u8,
+            ((i >> 8) & 0xff) as u8,
+            (i & 0xff) as u8,
+        ))
+    };
+
+    // 1. Zero-score strangers are never stored (and removed when decayed to 0).
+    let t0 = Instant::now();
+    for i in 0..16 {
+        let mut zero = PeerChargeTracker::new(cfg.charges);
+        assert_eq!(
+            meter_stranger(
+                &mut recv.stranger_charges,
+                ip_of(i),
+                &mut zero,
+                PeerCharge::Requested,
+                t0,
+                0,
+            ),
+            ChargeResult::Keep
+        );
+    }
+    assert!(
+        recv.stranger_charges.is_empty(),
+        "score-0 stranger entries must never be stored"
+    );
+
+    // A non-zero entry that decays to 0 is removed on subsequent disconnect/meter.
+    let fade_ip = ip_of(99_999);
+    let mut t_fade = PeerChargeTracker::new(cfg.charges);
+    meter_stranger(
+        &mut recv.stranger_charges,
+        fade_ip,
+        &mut t_fade,
+        PeerCharge::Valid,
+        t0,
+        0,
+    );
+    assert!(recv.stranger_charges.contains_key(&fade_ip));
+    meter_stranger(
+        &mut recv.stranger_charges,
+        fade_ip,
+        &mut t_fade,
+        PeerCharge::Requested,
+        t0 + Duration::from_millis(200),
+        200,
+    );
+    assert!(
+        !recv.stranger_charges.contains_key(&fade_ip),
+        "entry decayed to 0 must be removed"
+    );
+    recv.stranger_charges.debug_check_invariants();
+
+    // 2. Fill the table to MAX_STRANGER_IPS:
+    //    - ip_over (oldest `seen`!) is over-limit (520 pts = 520_000 milli-pts).
+    //    - ip_fading and ip_fading2 have 5 pts (5_000 milli-pts) -> fade to 0 by t = 600ms.
+    //    - ip_low has 50 pts (50_000 milli-pts) -> 44_000 at t = 600ms.
+    //    - remaining MAX_STRANGER_IPS - 4 entries have 200 pts -> 194_000 at t = 600ms.
+    let ip_over = ip_of(1);
+    let ip_fading = ip_of(2);
+    let ip_fading2 = ip_of(3);
+    let ip_low = ip_of(4);
+    let insert_with_score =
+        |table: &mut StrangerCharges, ip: IpAddr, score: u128, seen: Instant, ms: u64| {
+            let mut tracker = PeerChargeTracker::new(cfg.charges);
+            tracker.last_ms = ms;
+            tracker.score = score;
+            table.insert_or_replace(ip, tracker, seen, seen, ms);
+        };
+    insert_with_score(&mut recv.stranger_charges, ip_over, 520_000, t0, 0);
+    insert_with_score(
+        &mut recv.stranger_charges,
+        ip_fading,
+        5_000,
+        t0 + Duration::from_millis(1),
+        0,
+    );
+    insert_with_score(
+        &mut recv.stranger_charges,
+        ip_fading2,
+        5_000,
+        t0 + Duration::from_millis(2),
+        0,
+    );
+    insert_with_score(
+        &mut recv.stranger_charges,
+        ip_low,
+        50_000,
+        t0 + Duration::from_millis(3),
+        0,
+    );
+    for i in 5..=MAX_STRANGER_IPS {
+        insert_with_score(
+            &mut recv.stranger_charges,
+            ip_of(i),
+            200_000,
+            t0 + Duration::from_millis(4),
+            0,
+        );
+    }
+    assert_eq!(recv.stranger_charges.len(), MAX_STRANGER_IPS);
+    recv.stranger_charges.debug_check_invariants();
+
+    // 2a. 4,096 harmless score-0 disconnects from other IPs never evict ip_over.
+    let t1 = t0 + Duration::from_millis(100);
+    for i in 10_000..(10_000 + MAX_STRANGER_IPS) {
+        let mut zero = PeerChargeTracker::new(cfg.charges);
+        meter_stranger(
+            &mut recv.stranger_charges,
+            ip_of(i),
+            &mut zero,
+            PeerCharge::Requested,
+            t1,
+            100,
+        );
+    }
+    assert!(recv.stranger_charges.contains_key(&ip_over));
+    assert_eq!(recv.stranger_charges.len(), MAX_STRANGER_IPS);
+
+    // 2b. At t = 600ms, ip_fading and ip_fading2 have faded to 0 (5_000 - 6_000 = 0), while
+    //     ip_low is 44_000 and ip_over is 514_000 (> 512_000, still over limit). Inserting
+    //     ip_new1 (100_000) must prune BOTH faded-to-0 entries FIRST (leaving one open slot).
+    let t2 = t0 + Duration::from_millis(600);
+    let ip_new1 = ip_of(20_001);
+    insert_with_score(&mut recv.stranger_charges, ip_new1, 100_000, t2, 600);
+    assert!(!recv.stranger_charges.contains_key(&ip_fading));
+    assert!(!recv.stranger_charges.contains_key(&ip_fading2));
+    assert!(recv.stranger_charges.contains_key(&ip_new1));
+    assert!(recv.stranger_charges.contains_key(&ip_low));
+    assert!(recv.stranger_charges.contains_key(&ip_over));
+    assert_eq!(recv.stranger_charges.len(), MAX_STRANGER_IPS - 1);
+    // Refill the freed slot so the table is full again with zero faded entries.
+    let ip_refill = ip_of(20_000);
+    insert_with_score(&mut recv.stranger_charges, ip_refill, 150_000, t2, 600);
+    assert_eq!(recv.stranger_charges.len(), MAX_STRANGER_IPS);
+    recv.stranger_charges.debug_check_invariants();
+
+    // 2c. Table is full with zero faded entries (lowest live is ip_low at 44_000).
+    //     Inserting ip_too_low (10_000 < 44_000) must NOT evict any higher-score entry!
+    let ip_too_low = ip_of(20_002);
+    insert_with_score(&mut recv.stranger_charges, ip_too_low, 10_000, t2, 600);
+    assert!(
+        !recv.stranger_charges.contains_key(&ip_too_low),
+        "must never evict a higher-score entry for a lower-score new IP"
+    );
+    assert!(recv.stranger_charges.contains_key(&ip_low));
+    assert!(recv.stranger_charges.contains_key(&ip_over));
+    assert_eq!(recv.stranger_charges.len(), MAX_STRANGER_IPS);
+
+    // 2d. Inserting ip_mid (80_000 > ip_low's 44_000) drops lowest-score ip_low (NOT oldest ip_over!).
+    let ip_mid = ip_of(20_003);
+    insert_with_score(&mut recv.stranger_charges, ip_mid, 80_000, t2, 600);
+    assert!(!recv.stranger_charges.contains_key(&ip_low));
+    assert!(recv.stranger_charges.contains_key(&ip_mid));
+    assert!(recv.stranger_charges.contains_key(&ip_over));
+    assert_eq!(recv.stranger_charges.len(), MAX_STRANGER_IPS);
+    recv.stranger_charges.debug_check_invariants();
+
+    // 2e. Flooding 4,096 low-score (1 pt) IPs never evicts over-limit ip_over.
+    for i in 30_000..(30_000 + MAX_STRANGER_IPS) {
+        let mut low = PeerChargeTracker::new(cfg.charges);
+        meter_stranger(
+            &mut recv.stranger_charges,
+            ip_of(i),
+            &mut low,
+            PeerCharge::Valid,
+            t2,
+            600,
+        );
+    }
+    assert!(
+        recv.stranger_charges.contains_key(&ip_over),
+        "over-limit IP must survive 4,096 lower-score strangers"
+    );
+    recv.stranger_charges.debug_check_invariants();
+}
+
+#[test]
+fn retired_disconnected_member_and_coin_holder_move_faded_balance_to_stranger_table() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut recv = server(0, cfg);
+    recv.set_view_members(BTreeSet::from([id(0), id(1)]));
+    recv.set_active_coin_keys(65); // threshold = 512 + 64*8 = 1024
+
+    // 1. Over-limit view member disconnects into id_carryover, then leaves view_members
+    //    while disconnected -> its rescaled over-limit balance moves to stranger_charges[ip]
+    //    so reconnecting as a stranger from the same IP is immediately rejected!
+    let mut m1 = server(1, TransportConfig::default());
+    let (m1_addr, m1_out) = connect(&mut recv, &mut m1);
+    let m1_ip = m1_addr.ip().to_canonical();
+    let v = vote(1, 1);
+    let ev = deliver_at(&mut recv, &mut m1, m1_out, &v, Instant::now());
+    let now = Instant::now();
+    // Push m1 over its K=65 threshold (1024): 4 * BadSignature (256) + 1 (Valid) = 1025 > 1024.
+    for _ in 0..3 {
+        assert_eq!(
+            recv.charge(&ev, PeerCharge::BadSignature).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(
+        recv.charge(&ev, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::ShouldDrop
+    );
+    drop(m1);
+    assert!(recv.id_carryover.contains_key(&id(1)));
+    assert!(recv.stranger_charges.is_empty());
+
+    // Retire id(1) from view_members while disconnected!
+    recv.set_view_members(BTreeSet::from([id(0)]));
+    assert!(!recv.id_carryover.contains_key(&id(1)));
+    let (migrated, _) = recv
+        .stranger_charges
+        .get_raw(&m1_ip)
+        .expect("retired disconnected view member must move its balance to stranger_charges");
+    assert_eq!(migrated.config().drop_threshold, 512);
+    assert!(
+        migrated.is_over_limit(),
+        "retired over-limit member must remain over stranger limit after rescaling"
+    );
+    recv.stranger_charges.debug_check_invariants();
+
+    // Reconnecting as a stranger from the same IP is immediately rejected!
+    let drops_before = recv.charge_drops();
+    let mut m1_as_stranger = server(1, TransportConfig::default());
+    let r_addr = recv.local_addr().unwrap();
+    m1_as_stranger.connect(r_addr).unwrap();
+    until(|| {
+        recv.poll().unwrap();
+        m1_as_stranger.poll().unwrap();
+        m1_as_stranger.peer_id(r_addr).is_some()
+    });
+    m1_as_stranger
+        .try_send(r_addr, &confirmation(&m1_as_stranger))
+        .unwrap();
+    until(|| {
+        m1_as_stranger.poll().unwrap();
+        let _ = recv.poll().unwrap();
+        recv.charge_drops() == drops_before + 1
+    });
+    assert!(recv.peers.is_empty());
+    drop(m1_as_stranger);
+
+    // 2. Sub-limit disconnected view member retains its rescaled fractional score in
+    //    stranger_charges upon leaving the view (not reset to 0).
+    recv.stranger_charges.clear();
+    recv.set_view_members(BTreeSet::from([id(0), id(2)]));
+    let mut m2 = server(2, TransportConfig::default());
+    let (m2_addr, m2_out) = connect(&mut recv, &mut m2);
+    let m2_ip = m2_addr.ip().to_canonical();
+    let ev2 = deliver_at(&mut recv, &mut m2, m2_out, &vote(2, 1), now);
+    // 1 (Valid) + 2*256 (BadSignature) = 513 out of 1024 -> rescales to ceil(513_000*512/1024) = 256_500.
+    assert_eq!(
+        recv.charge(&ev2, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        recv.charge(&ev2, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::Keep
+    );
+    recv.disconnect(m2_addr);
+    drop(m2);
+    assert!(recv.id_carryover.contains_key(&id(2)));
+    recv.set_view_members(BTreeSet::from([id(0)]));
+    let (sub_migrated, _) = recv
+        .stranger_charges
+        .get_raw(&m2_ip)
+        .expect("sub-limit retired view member must preserve rescaled balance");
+    assert_eq!(sub_migrated.score, 256_500);
+    let mut m2_reconn = server(2, TransportConfig::default());
+    let (m2_reconn_addr, _) = connect(&mut recv, &mut m2_reconn);
+    // Outbound connect delivers no inbound frame on `recv`, so the restored score is
+    // exactly the migrated 256_500 (not 0!).
+    assert_eq!(recv.peers[&m2_reconn_addr].charges.score, 256_500);
+    recv.disconnect(m2_reconn_addr);
+    drop(m2_reconn);
+
+    // 3. Active coin participant (outside view_members) retires while disconnected ->
+    //    its faded balance also moves to stranger_charges[ip]!
+    recv.stranger_charges.clear();
+    recv.set_coin_participants(BTreeSet::from([id(3)]));
+    let mut c3 = server(3, TransportConfig::default());
+    let (c3_addr, c3_out) = connect(&mut recv, &mut c3);
+    let c3_ip = c3_addr.ip().to_canonical();
+    let ev3 = deliver_at(&mut recv, &mut c3, c3_out, &vote(3, 1), Instant::now());
+    for _ in 0..3 {
+        assert_eq!(
+            recv.charge(&ev3, PeerCharge::BadSignature).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(
+        recv.charge(&ev3, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::ShouldDrop
+    );
+    drop(c3);
+    assert!(recv.id_carryover.contains_key(&id(3)));
+    assert!(recv.stranger_charges.is_empty());
+
+    // Retire id(3) from coin_participants while disconnected!
+    recv.set_coin_participants(BTreeSet::<ValidatorId>::new());
+    assert!(!recv.id_carryover.contains_key(&id(3)));
+    let (coin_migrated, _) = recv
+        .stranger_charges
+        .get_raw(&c3_ip)
+        .expect("retired disconnected coin holder must move its balance to stranger_charges");
+    assert!(coin_migrated.is_over_limit());
+    recv.stranger_charges.debug_check_invariants();
+
+    let drops_before = recv.charge_drops();
+    let mut c3_as_stranger = server(3, TransportConfig::default());
+    c3_as_stranger.connect(r_addr).unwrap();
+    until(|| {
+        recv.poll().unwrap();
+        c3_as_stranger.poll().unwrap();
+        c3_as_stranger.peer_id(r_addr).is_some()
+    });
+    c3_as_stranger
+        .try_send(r_addr, &confirmation(&c3_as_stranger))
+        .unwrap();
+    until(|| {
+        c3_as_stranger.poll().unwrap();
+        let _ = recv.poll().unwrap();
+        recv.charge_drops() == drops_before + 1
+    });
+    assert!(recv.peers.is_empty());
+}
+
+#[test]
+fn disconnected_member_carryover_allowance_updates_when_k_changes() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut recv = server(0, cfg);
+    recv.set_view_members(BTreeSet::from([id(0), id(1), id(2)]));
+    recv.set_active_coin_keys(65); // threshold = 512 + 64*8 = 1024
+
+    // 1. In-budget member m1 accumulates 769/1024 (> 512 base threshold, but < 1024 at K=65)
+    //    and disconnects into id_carryover.
+    let mut m1 = server(1, TransportConfig::default());
+    let (m1_addr, m1_out) = connect(&mut recv, &mut m1);
+    let ev1 = deliver_at(&mut recv, &mut m1, m1_out, &vote(1, 1), Instant::now());
+    for _ in 0..3 {
+        assert_eq!(
+            recv.charge(&ev1, PeerCharge::BadSignature).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    // 1 (Valid) + 3 * 256 (BadSignature) = 769 pts.
+    assert_eq!(recv.peers[&m1_addr].charges.score, 769_000);
+    recv.disconnect(m1_addr);
+    drop(m1);
+
+    // 2. Over-limit member m2 exceeds 1024 (1025/1024) and drops into id_carryover.
+    let mut m2 = server(2, TransportConfig::default());
+    let (_m2_addr, m2_out) = connect(&mut recv, &mut m2);
+    let ev2 = deliver_at(&mut recv, &mut m2, m2_out, &vote(2, 1), Instant::now());
+    for _ in 0..3 {
+        assert_eq!(
+            recv.charge(&ev2, PeerCharge::BadSignature).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(
+        recv.charge(&ev2, PeerCharge::BadSignature).unwrap(),
+        ChargeResult::ShouldDrop
+    );
+    drop(m2);
+
+    // 3. While BOTH are disconnected, shrink K from 65 -> 1 (drop_threshold 1024 -> 512):
+    //    - m1's 769/1024 rescales proportionally to ceil(769_000 * 512 / 1024) = 384_500 (< 512_000),
+    //      so m1 reconnects cleanly instead of falsely dropping!
+    //    - m2's 1025/1024 rescales to 512_500 (> 512_000), so m2 is STILL rejected on reconnect!
+    recv.set_active_coin_keys(1);
+    assert_eq!(
+        recv.id_carryover[&id(1)].charges.config().drop_threshold,
+        512
+    );
+    assert_eq!(recv.id_carryover[&id(1)].charges.score, 384_500);
+    assert_eq!(
+        recv.id_carryover[&id(2)].charges.config().drop_threshold,
+        512
+    );
+    assert!(recv.id_carryover[&id(2)].charges.is_over_limit());
+
+    let mut m1_reconn = server(1, TransportConfig::default());
+    let (m1_reconn_addr, _) = connect(&mut recv, &mut m1_reconn);
+    assert_eq!(
+        recv.peers[&m1_reconn_addr].charges.config().drop_threshold,
+        512
+    );
+    assert_eq!(recv.peers[&m1_reconn_addr].charges.score, 384_500);
+
+    let drops_before = recv.charge_drops();
+    let r_addr = recv.local_addr().unwrap();
+    let mut m2_reconn = server(2, TransportConfig::default());
+    m2_reconn.connect(r_addr).unwrap();
+    until(|| {
+        recv.poll().unwrap();
+        m2_reconn.poll().unwrap();
+        m2_reconn.peer_id(r_addr).is_some()
+    });
+    m2_reconn
+        .try_send(r_addr, &confirmation(&m2_reconn))
+        .unwrap();
+    until(|| {
+        m2_reconn.poll().unwrap();
+        let _ = recv.poll().unwrap();
+        recv.charge_drops() == drops_before + 1
+    });
+    assert!(!recv.peers.values().any(|p| p.id == id(2)));
+    drop(m2_reconn);
+
+    // 4. Now m1 disconnects at K=1 (score 384_500 / 512_000) and while disconnected K grows
+    //    back to 65 (threshold 1024): m1's carried tracker adopts the larger 1024 allowance
+    //    without resetting its 384_500 balance, so it can absorb 2*256 = 512 more points
+    //    (384_500 + 1_000 + 512_000 = 897_500 <= 1_024_000) without dropping!
+    recv.disconnect(m1_reconn_addr);
+    drop(m1_reconn);
+    recv.set_active_coin_keys(65);
+    assert_eq!(
+        recv.id_carryover[&id(1)].charges.config().drop_threshold,
+        1_024
+    );
+    assert_eq!(recv.id_carryover[&id(1)].charges.score, 384_500);
+
+    let mut m1_grown = server(1, TransportConfig::default());
+    let (m1_grown_addr, m1_grown_out) = connect(&mut recv, &mut m1_grown);
+    assert_eq!(
+        recv.peers[&m1_grown_addr].charges.config().drop_threshold,
+        1_024
+    );
+    let ev_g = deliver_at(
+        &mut recv,
+        &mut m1_grown,
+        m1_grown_out,
+        &vote(1, 2),
+        Instant::now(),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            recv.charge(&ev_g, PeerCharge::BadSignature).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(recv.peers[&m1_grown_addr].charges.score, 897_500);
 }

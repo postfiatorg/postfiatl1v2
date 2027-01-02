@@ -4331,6 +4331,7 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
+        self.last_verified_check = None;
         if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
             if self.exceeds_budget(cont.slot, cont.sender, frame)
                 && self.speculative_values(cont.slot, cont.round, cont.values())
@@ -4350,6 +4351,7 @@ impl<'a> SlotsEngine<'a> {
         frame: &[u8],
         checked: CheckedFrame,
     ) -> Result<Vec<Outbound>, Error> {
+        self.last_verified_check = None;
         self.receive_parsed(frame, checked.bind(frame)?)
     }
 
@@ -4490,6 +4492,13 @@ impl<'a> SlotsEngine<'a> {
                 self.advance_prefix(&mut out)?;
             }
             Check { time, pairs } => {
+                if self
+                    .checks
+                    .get(time)
+                    .is_some_and(|senders| senders.contains_key(&sender))
+                {
+                    return Ok(out);
+                }
                 let chain = self.state.views[0].chain.encode();
                 let digest = super::sync::check_frame_digest(&chain, frame).ok_or(Error::Length)?;
                 let frame_index = self.frames.len();
