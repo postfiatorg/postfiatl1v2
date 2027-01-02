@@ -1032,6 +1032,35 @@ fn rpc_read_cache_file_dependency_tag(data_dir: &Path, method: &str) -> Option<S
     }
 }
 
+/// Normalizes address fields for every address-bearing method served by
+/// `is_in_process_standard_read_method` (`account`, `account_tx`,
+/// `account_lines`, `account_assets`) so a lowercase query and its equivalent
+/// checksummed query share one cache key. Returns `None` if an address field
+/// fails validation so the request bypasses the cache completely and returns
+/// its validation error directly.
+fn rpc_read_cache_canonical_params(
+    method: &str,
+    params: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let fields: &[&str] = match method {
+        "account" | "account_tx" => &["address"],
+        "account_lines" => &["account", "issuer"],
+        "account_assets" => &["account"],
+        _ => return Some(params.clone()),
+    };
+    let mut normalized = params.clone();
+    let Some(object) = normalized.as_object_mut() else {
+        return Some(normalized);
+    };
+    for &field in fields {
+        if let Some(serde_json::Value::String(raw)) = object.get(field) {
+            let canonical = postfiat_node::normalize_reader_address(field, raw).ok()?;
+            object.insert(field.to_string(), serde_json::Value::String(canonical));
+        }
+    }
+    Some(normalized)
+}
+
 /// Serve a read-only RPC method inside `rpc-serve`, returning
 /// `(response, cache_hit)`. Replica profiles serve all standard read methods
 /// here; the standard validator profile only routes bounded `validators`
@@ -1056,27 +1085,26 @@ fn run_rpc_serve_in_process_read(
     } else {
         None
     };
-    let cacheable = file_dep_before.is_some();
-    let canonical_params = postfiat_node::validator_uptime::canonical_json_bytes(&request.params)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_else(|| request.params.to_string());
-    let cache_params = file_dep_before
-        .as_deref()
-        .map(|tag| format!("{canonical_params}{tag}"))
-        .unwrap_or_else(|| canonical_params.clone());
+    let cache_params = file_dep_before.as_deref().and_then(|tag| {
+        let normalized = rpc_read_cache_canonical_params(&request.method, &request.params)?;
+        let canonical = postfiat_node::validator_uptime::canonical_json_bytes(&normalized)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| normalized.to_string());
+        Some(format!("{canonical}{tag}"))
+    });
 
-    let height_before = if cacheable {
+    let height_before = if cache_params.is_some() {
         rpc_serve_cached_status(&context.data_dir, &context.health_cache)
             .ok()
             .map(|(report, _)| report.block_height)
     } else {
         None
     };
-    if let Some(height) = height_before {
+    if let (Some(height), Some(cache_key)) = (height_before, cache_params.as_deref()) {
         if let Ok(mut cache) = context.read_cache.lock() {
             if let Some(hit) =
-                cache.get_at_height(height, &request.method, &cache_params, &request.id)
+                cache.get_at_height(height, &request.method, cache_key, &request.id)
             {
                 return (hit, true);
             }
@@ -1119,13 +1147,21 @@ fn run_rpc_serve_in_process_read(
                     (Some(tag), Some(true)) if tag != "|bundle:missing" => true,
                     _ => false,
                 };
-            let file_dep_stable = cacheable
+            let file_dep_stable = cache_params.is_some()
                 && manifests_presence_consistent
                 && rpc_read_cache_file_dependency_tag(&context.data_dir, &request.method)
                     == file_dep_before;
-            if file_dep_stable && response.ok && height_before.is_some() && height_before == height_after {
-                if let (Some(height), Ok(mut cache)) = (height_after, context.read_cache.lock()) {
-                    cache.insert(height, &request.method, &cache_params, response.clone());
+            if file_dep_stable
+                && response.ok
+                && height_before.is_some()
+                && height_before == height_after
+            {
+                if let (Some(height), Some(cache_key), Ok(mut cache)) = (
+                    height_after,
+                    cache_params.as_deref(),
+                    context.read_cache.lock(),
+                ) {
+                    cache.insert(height, &request.method, cache_key, response.clone());
                 }
             }
             (response, false)

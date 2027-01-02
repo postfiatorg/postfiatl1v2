@@ -337,16 +337,6 @@ pub(super) fn read_refusal(code: &str, reason: impl Into<String>) -> AssetOrchar
     }
 }
 
-fn validate_address(address: &str) -> io::Result<()> {
-    if postfiat_crypto_provider::is_canonical_address(address) {
-        Ok(())
-    } else {
-        Err(invalid_input(
-            "address must be a canonical lowercase PFTL address",
-        ))
-    }
-}
-
 fn snapshot_pool<'a>(
     snapshot: &'a FinalizedPairSnapshot,
     pool_id: &str,
@@ -538,16 +528,14 @@ fn completeness(pool: Option<&OrchardPoolState>) -> io::Result<PrivatePoolComple
 /// Pins one committed chain tip and returns the identity, counts, pricing
 /// claim, egress binding and completeness a wallet needs before paging.
 pub fn private_pool_snapshot(
-    options: PrivatePoolSnapshotOptions,
+    mut options: PrivatePoolSnapshotOptions,
 ) -> io::Result<PrivatePoolSnapshotReport> {
     if !valid_pool_id(&options.pool_id) {
         return Err(invalid_input(
             "pool_id must be 1-64 ASCII letters, digits, '-' or '_'",
         ));
     }
-    if let Some(address) = options.address.as_deref() {
-        validate_address(address)?;
-    }
+    options.address = normalize_optional_strict_reader_address("address", options.address)?;
     let snapshot = read_finalized_pair_snapshot(&options.data_dir)?;
     private_pool_snapshot_from(options, &snapshot)
 }
@@ -1073,9 +1061,9 @@ pub(super) fn private_pool_page_with(
 /// heights are not retained, so a retained older token is refused with
 /// `snapshot_not_current`.
 pub fn private_account_lines(
-    options: PrivateAccountLinesOptions,
+    mut options: PrivateAccountLinesOptions,
 ) -> io::Result<PrivateAccountLinesReport> {
-    validate_address(&options.address)?;
+    options.address = normalize_strict_reader_address("address", &options.address)?;
     let mut report = PrivateAccountLinesReport {
         schema: PRIVATE_ACCOUNT_LINES_SCHEMA.to_string(),
         snapshot_token: options.snapshot_token.clone(),

@@ -2834,6 +2834,27 @@ mod rpc_serve_request_tests {
                 .expect("account result");
             assert!(result.get("address_checksummed").is_none(), "{key}");
         }
+
+        let v2_root = postfiat_types::root_accounts::RootAddress::derive(
+            postfiat_types::root_accounts::ChainHash::Sha3_384,
+            &[0x37; 64],
+        );
+        let v2_result = rpc_dispatch::account_rpc_result(&postfiat_types::Account::new(
+            v2_root.to_string(),
+            99,
+            None,
+        ))
+        .expect("v2 account result");
+        assert_eq!(v2_result["address_checksummed"], v2_root.checksummed());
+
+        let (code, _) = rpc_dispatch::rpc_dispatch_error_response_parts(
+            "rpc account failed: invalid_address_checksum: address: bad checksum",
+        );
+        assert_eq!(code, postfiat_node::INVALID_READER_ADDRESS_CHECKSUM_CODE);
+        let (code, _) = rpc_dispatch::rpc_dispatch_error_response_parts(
+            "rpc account failed: invalid_address: address: bad prefix",
+        );
+        assert_eq!(code, postfiat_node::INVALID_READER_ADDRESS_CODE);
     }
 
     /// A one-validator chain with three blocks of transfers and one validator

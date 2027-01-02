@@ -1,12 +1,13 @@
 use super::*;
 
 pub fn account(options: NodeOptions, address: &str) -> io::Result<Account> {
+    let address = normalize_reader_address("address", address)?;
     let store = NodeStore::new(options.data_dir);
     let ledger = read_fastpay_ledger(&store)?;
     Ok(ledger
-        .account(address)
+        .account(&address)
         .cloned()
-        .unwrap_or_else(|| Account::new(address, 0, None)))
+        .unwrap_or_else(|| Account::new(&address, 0, None)))
 }
 
 pub fn receipts(options: ReceiptQueryOptions) -> io::Result<Vec<Receipt>> {
@@ -886,7 +887,7 @@ pub fn vault_bridge_status(
 }
 
 pub fn pfusdc_ingress_preflight(
-    options: PfusdcIngressPreflightOptions,
+    mut options: PfusdcIngressPreflightOptions,
 ) -> io::Result<PfusdcIngressPreflightReport> {
     if options.amount_atoms == 0 {
         return Err(io::Error::new(
@@ -900,7 +901,8 @@ pub fn pfusdc_ingress_preflight(
         ISSUED_ASSET_ID_HEX_LEN,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    validate_query_text_field("pfUSDC ingress recipient", &options.pftl_recipient)?;
+    options.pftl_recipient =
+        normalize_reader_address("pfUSDC ingress recipient", &options.pftl_recipient)?;
     if options.ethereum_depositor.len() != 42
         || !options.ethereum_depositor.starts_with("0x")
         || !options.ethereum_depositor[2..]

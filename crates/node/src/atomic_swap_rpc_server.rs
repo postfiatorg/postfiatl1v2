@@ -312,10 +312,12 @@ fn run_rpc_serve_atomic_swap_fee_quote_inner(
 }
 
 fn atomic_swap_fee_quote_rpc_error(error: std::io::Error) -> (String, String) {
+    let message = format!("rpc atomic_swap_fee_quote failed: {error}");
     let code = atomic_swap_fee_quote_typed_error_code(&error)
+        .or_else(|| postfiat_node::reader_address_error_code(&message))
         .unwrap_or("rpc_atomic_swap_fee_quote_failed")
         .to_string();
-    (code, format!("rpc atomic_swap_fee_quote failed: {error}"))
+    (code, message)
 }
 
 fn run_rpc_serve_mempool_submit_signed_atomic_swap_finality(

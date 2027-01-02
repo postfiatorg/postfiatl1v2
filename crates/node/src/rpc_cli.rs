@@ -3359,10 +3359,10 @@ fn run_rpc_serve_transfer_fee_quote_inner(
             .map(ToString::to_string),
     })
     .map_err(|error| {
-        (
-            "rpc_transfer_fee_quote_failed".to_string(),
-            format!("rpc transfer_fee_quote failed: {error}"),
-        )
+        let message = format!("rpc transfer_fee_quote failed: {error}");
+        let code = postfiat_node::reader_address_error_code(&message)
+            .unwrap_or("rpc_transfer_fee_quote_failed");
+        (code.to_string(), message)
     })?;
     success_response(
         &request.id,

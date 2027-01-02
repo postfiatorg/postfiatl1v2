@@ -67,6 +67,7 @@ mod tests {
     mod pq_pool_state;
     mod pq_quota_v1;
     mod private_primary_replay_gate_tests;
+    mod reader_address_normalization;
     mod recipient_format_activation;
     mod rejected_fee_require_memo;
     #[cfg(feature = "new-devnet-accounts")]

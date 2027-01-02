@@ -511,3 +511,161 @@ fn replica_reads_equal_the_worker_path_and_a_replica_refuses_what_it_must() {
     drop(replica);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn replica_and_worker_normalize_checksummed_addresses_share_cache_and_refuse_bad_checksums() {
+    let root = unique_root();
+    let data_dir = root.join("replica-checksum");
+    init(InitOptions {
+        data_dir: data_dir.clone(),
+        chain_id: "postfiat-replica-checksum-test".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 4,
+    })
+    .expect("init data directory");
+    let lower = faucet_key(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("faucet key")
+    .address;
+    let checksummed = postfiat_crypto_provider::checksum_address(&lower).expect("checksum");
+    assert_ne!(lower, checksummed);
+    let mut bad_bytes = checksummed.as_bytes().to_vec();
+    let flip = bad_bytes
+        .iter()
+        .skip(2)
+        .position(u8::is_ascii_alphabetic)
+        .expect("letter")
+        + 2;
+    bad_bytes[flip] ^= 0x20;
+    let bad_checksum = String::from_utf8(bad_bytes).expect("ascii");
+    let upper_prefix = format!("PF{}", &lower[2..]);
+
+    let key_file = data_dir.join("validator_keys.json");
+    if key_file.exists() {
+        fs::remove_file(&key_file).expect("remove validator key");
+    }
+    write_source_tip(&data_dir, 0, 0);
+    let replica = spawn_replica(&data_dir, &[]).expect("replica starts");
+    wait_for_file(&data_dir.join("readiness/replica-source-tip.json"));
+
+    // 1. Checksummed reads match lowercase reads byte-for-byte on both replica and worker,
+    // and on the replica a checksummed query hits the same cache entry warmed by lowercase.
+    for (method, lower_params, check_params) in [
+        (
+            "account",
+            serde_json::json!({ "address": lower }),
+            serde_json::json!({ "address": checksummed }),
+        ),
+        (
+            "account_lines",
+            serde_json::json!({ "account": lower }),
+            serde_json::json!({ "account": checksummed }),
+        ),
+        (
+            "account_assets",
+            serde_json::json!({ "account": lower }),
+            serde_json::json!({ "account": checksummed }),
+        ),
+        (
+            "account_tx",
+            serde_json::json!({ "address": lower }),
+            serde_json::json!({ "address": checksummed }),
+        ),
+    ] {
+        let req_lower = RpcRequest::new(format!("{method}-lower"), method, lower_params);
+        let req_check = RpcRequest::new(format!("{method}-check"), method, check_params);
+        let rep_lower = replica_call(replica.port, &req_lower);
+        let rep_check = replica_call(replica.port, &req_check);
+        let wrk_check = worker_call(&data_dir, &req_check).expect("worker checksum");
+        assert!(
+            rep_lower.ok,
+            "{method} lower replica: {:?}",
+            rep_lower.error
+        );
+        assert!(
+            rep_check.ok,
+            "{method} check replica: {:?}",
+            rep_check.error
+        );
+        assert!(wrk_check.ok, "{method} check worker: {:?}", wrk_check.error);
+        assert_eq!(
+            rep_check.result, rep_lower.result,
+            "{method} lower vs check"
+        );
+        assert_eq!(
+            rep_check.result, wrk_check.result,
+            "{method} replica vs worker"
+        );
+        assert!(
+            rep_check
+                .events
+                .iter()
+                .any(|event| event.event_type == "read_cache"),
+            "{method}: checksummed query must hit the replica cache entry warmed by lowercase"
+        );
+        if method == "account" {
+            let result = rep_check.result.as_ref().expect("account result");
+            assert!(
+                result["balance"].as_u64().unwrap_or(0) > 0,
+                "checksummed account must return real balance, not 0: {result}"
+            );
+            assert_eq!(result["address"], lower);
+            assert_eq!(result["address_checksummed"], checksummed);
+        }
+    }
+
+    // 2. Wrong checksums and uppercase prefixes are refused clearly (never balance 0, never cached)
+    // on both replica and worker paths.
+    for (method, bad_field) in [
+        ("account", "address"),
+        ("account_lines", "account"),
+        ("account_assets", "account"),
+        ("account_tx", "address"),
+    ] {
+        for (bad_addr, expected_code) in [
+            (
+                bad_checksum.as_str(),
+                postfiat_node::INVALID_READER_ADDRESS_CHECKSUM_CODE,
+            ),
+            (
+                upper_prefix.as_str(),
+                postfiat_node::INVALID_READER_ADDRESS_CODE,
+            ),
+        ] {
+            let req = RpcRequest::new(
+                format!("{method}-{expected_code}"),
+                method,
+                serde_json::json!({ bad_field: bad_addr }),
+            );
+            let rep1 = replica_call(replica.port, &req);
+            let rep2 = replica_call(replica.port, &req);
+            assert!(!rep1.ok, "{method} {bad_addr} must fail on replica");
+            assert_eq!(
+                rep1.error.as_ref().expect("replica error").code,
+                expected_code,
+                "{method} {bad_addr}: {:?}",
+                rep1.error
+            );
+            assert!(
+                rep2.events.iter().all(|e| e.event_type != "read_cache"),
+                "{method} {bad_addr} error must never be served from read_cache"
+            );
+            let wrk = worker_call(&data_dir, &req).expect("worker structured error response");
+            assert!(!wrk.ok, "{method} {bad_addr} must fail on worker");
+            assert_eq!(
+                wrk.error.as_ref().expect("worker error").code,
+                expected_code,
+                "{method} {bad_addr} worker error: {:?}",
+                wrk.error
+            );
+            assert_eq!(
+                rep1.error, wrk.error,
+                "{method} {bad_addr} replica vs worker error parity"
+            );
+        }
+    }
+
+    drop(replica);
+    let _ = fs::remove_dir_all(root);
+}
