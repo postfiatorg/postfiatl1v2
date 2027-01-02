@@ -96,7 +96,15 @@ nothing else alarms).
 `exit_capacity.py` measures each route's sell lane and settlement reserve
 (scaled by `settlement_asset_precision`; refused as malformed if absent), the
 pfUSDC vault's USDC balance against `totalObligations()` and its `paused()`
-flag. The pfUSDC-to-USDC lane status is not exposed publicly; the operator
+flag, and whether the USDC issuer has frozen that balance: USDC's
+`isBlacklisted(vault)` and USDC's own `paused()` (gate `usdc_issuer_freeze`;
+an unreadable answer exits 4). While that gate fails, `measured_capacity`
+reports `usdc_exit_backing_usdc` 0 (`usdc_exit_backing_counted_pct` 0) and keeps
+the balance in `vault_usdc_on_chain_usdc`, labelled as not counted. That is the
+0% row of the WS10 proposal ("Issuer freeze confirmed for the vault address",
+`docs/policies/ws10-issuer-freeze-and-reserve-concentration-policy.md` L91,
+pending sign-off); treating a token-wide USDC `paused()` the same way is this
+tool's extension. The pfUSDC-to-USDC lane status is not exposed publicly; the operator
 supplies it with `--usdc-lane-status`. A failed measured gate gives exit 2 even
 when the lane file is missing; a missing lane file alone gives exit 3.
 

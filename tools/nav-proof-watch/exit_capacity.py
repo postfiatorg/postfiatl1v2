@@ -9,7 +9,11 @@ It performs exactly two kinds of network I/O, both reads:
 1. HTTP GET of the wallet API routes endpoint (`postfiat.navcoin.routes.v1`,
    ``--routes-url``, required, no default);
 2. read-only `eth_call` against an Ethereum RPC for the pfUSDC vault's
-   USDC balance, its `totalObligations()` and `paused()`.
+   USDC balance, its `totalObligations()` and `paused()`, and for the USDC
+   token's `isBlacklisted(vault)` and `paused()` (an issuer freeze).
+
+While the USDC issuer has frozen the vault, its USDC counts 0% as exit
+backing; the on-chain balance is still reported, labelled as not counted.
 
 It never signs, submits, pauses, proposes or deploys anything.
 
@@ -29,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import time
 import urllib.request
@@ -91,8 +96,12 @@ def selector(signature: str) -> str:
         #   totalObligations() -> 0xfbe1f9eb
         #   paused()           -> 0x5c975abb
         #   balanceOf(address) -> 0x70a08231 (used inline above)
+        # Derived 2026-12-16 as the first 4 bytes of Keccak-256 of the
+        # signature, with a Keccak checked against the three selectors above:
+        #   isBlacklisted(address) -> 0xfe575a87 (USDC FiatToken)
         "totalObligations()": "0x" + "fbe1f9eb",
         "paused()": "0x" + "5c975abb",
+        "isBlacklisted(address)": "0x" + "fe575a87",
     }
     if signature in known:
         return known[signature]
@@ -104,8 +113,27 @@ def balance_of_data(address: str) -> str:
     return "0x70a08231" + address.lower().replace("0x", "").rjust(64, "0")
 
 
+def is_blacklisted_data(address: str) -> str:
+    return (selector("isBlacklisted(address)")
+            + address.lower().replace("0x", "").rjust(64, "0"))
+
+
 def read_uint(result: str) -> int:
     return int(result, 16)
+
+
+def read_bool(result: str) -> bool:
+    # A boolean return is one 32-byte word holding 0 or 1: "0x" and exactly 64
+    # hex digits. Anything else (the empty "0x" of a contract without the
+    # function, a short or long answer, whitespace or "_" that int() would
+    # accept, another value) is unreadable: raise, so the run exits 4 instead
+    # of passing a gate on a guessed answer.
+    if not re.fullmatch(r"0x[0-9a-fA-F]{64}", result):
+        raise ValueError(f"expected one 32-byte boolean word, got {result!r}")
+    value = int(result, 16)
+    if value not in (0, 1):
+        raise ValueError(f"boolean word holds {value}, not 0 or 1")
+    return value == 1
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +212,12 @@ def check(routes_url: str, eth_rpc: str, config: dict[str, Any],
                                          timeout))
     paused = read_uint(eth_call(eth_rpc, vault, selector("paused()"),
                                 timeout)) == 1
+    # Issuer freeze: the USDC issuer can blacklist any address or pause the
+    # token. Either leaves the vault's balance on chain but unable to move.
+    vault_blacklisted = read_bool(eth_call(eth_rpc, usdc,
+                                           is_blacklisted_data(vault), timeout))
+    usdc_paused = read_bool(eth_call(eth_rpc, usdc, selector("paused()"),
+                                     timeout))
     ethereum = {
         "rpc": eth_rpc,
         "pfusdc_vault": vault,
@@ -238,13 +272,41 @@ def check(routes_url: str, eth_rpc: str, config: dict[str, Any],
         ),
     }
 
+    gates["usdc_issuer_freeze"] = {
+        "pass": not vault_blacklisted and not usdc_paused,
+        "measured": {
+            "usdc_token": usdc,
+            "pfusdc_vault": vault,
+            "vault_blacklisted": vault_blacklisted,
+            "usdc_paused": usdc_paused,
+        },
+        "why": (
+            "the USDC issuer must not have blacklisted the vault or paused "
+            "USDC; either freezes the vault's USDC, so it cannot pay exits"
+        ),
+    }
+
     verified = all(g["pass"] for g in gates.values())
+    # Counted exit backing. The WS10 proposal counts a reserve at 0% when an
+    # issuer freeze is confirmed for the vault address
+    # (docs/policies/ws10-issuer-freeze-and-reserve-concentration-policy.md,
+    # pending sign-off). This applies that row when USDC's isBlacklisted(vault)
+    # is true and, as this tool's own extension, when USDC's token-wide
+    # paused() is true. The balance stays reported, labelled as not counted.
+    freeze_clear = gates["usdc_issuer_freeze"]["pass"]
     capacity = {
         "redemption_at_nav_pfusdc_total": sum(
             r["redemption_capacity_pfusdc"] for r in sellable),
-        "usdc_exit_backing_usdc": ethereum["vault_usdc"],
+        "usdc_exit_backing_usdc": ethereum["vault_usdc"] if freeze_clear else 0.0,
+        "usdc_exit_backing_counted_pct": 100 if freeze_clear else 0,
+        "vault_usdc_on_chain_usdc": ethereum["vault_usdc"],
+        "vault_usdc_on_chain_label": (
+            "on chain and counted as exit backing" if freeze_clear else
+            "on chain but NOT counted as exit backing: the USDC issuer has "
+            "frozen it (gate usdc_issuer_freeze)"),
         "note": (
-            "measured facts only: route settlement reserves and vault USDC. "
+            "measured facts only: route settlement reserves and vault USDC, "
+            "the latter counted at 0% while the USDC issuer has frozen it. "
             "Any stated capacity above these comes from the product owner's "
             "settlement terms; this tool reports what the chain actually pays."
         ),
