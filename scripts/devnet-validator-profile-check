@@ -22,9 +22,13 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from postfiat_rpc.compact_votes import block_voters
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
@@ -1317,6 +1321,24 @@ try:
                 f"historical registry {height} {registry['vote_scheme']} epoch {registry['epoch']}",
                 flush=True,
             )
+            request.write_text(
+                json.dumps(
+                    dict(
+                        version="postfiat-local-rpc-v1",
+                        id="certified-block",
+                        method="blocks",
+                        params=dict(from_height=height, limit=1),
+                    )
+                )
+            )
+            [block] = json.loads(
+                run("rpc", "--data-dir", dirs[5], "--request-file", request)
+            )["result"]
+            header = block["header"]
+            voters = block_voters(header, registry, height)
+            if len(voters) < header["certificate"]["quorum"]:
+                raise RuntimeError(f"Python SDK read too few votes at height {height}")
+            print(f"Python SDK read {len(voters)} votes at height {height}", flush=True)
         for height, identity, accepted in [
             (4, "active", False),
             (7, "emergency", False),

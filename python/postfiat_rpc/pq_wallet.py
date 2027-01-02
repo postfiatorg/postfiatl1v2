@@ -96,7 +96,7 @@ def snapshot(client, validator=None):
             raise ValueError("missing finalized block")
         header = blocks[0]["header"]
         cert = header["certificate"]
-        votes = accepting_voters(validator, point["height"], cert)
+        votes = accepting_voters(validator, point["height"], cert, header)
         if (header["height"] != point["height"] or header["state_root"] != point["state_root"]
                 or header["block_hash"] != point["block_hash"] or
                 not 0 < cert["quorum"] <= len(votes.intersection(cert["validators"]))):

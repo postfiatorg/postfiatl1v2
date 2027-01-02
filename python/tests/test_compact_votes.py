@@ -10,7 +10,7 @@ def test_historical_committee_and_activation():
     names = ["a", "b", "c", "d"]
     root = "01" * 48
     registry = {
-        "chain_id": "fixture", "genesis_hash": "02" * 48, "height": 7,
+        "schema": "postfiat-validators-v1", "chain_id": "fixture", "genesis_hash": "02" * 48, "height": 7,
         "registry_root": root, "committee_root": "03" * 48,
         "validators": [{"node_id": n, "algorithm_id": "ML-DSA-65", "public_key_hex": "04" * 1952}
                        for n in names],
@@ -57,7 +57,7 @@ def test_variable_length_records_and_registry_scheme():
     cert = {"quorum": 3, "validators": names, "registry_root": root.hex(),
             "vote_set": base64.b64encode(header + rows).decode()}
     assert compact_positions(cert, 1, names, root.hex()) == [0, 1, 2]
-    registry = {"height": 8, "registry_root": root.hex(), "validators": [
+    registry = {"schema": "postfiat-validators-v1", "height": 8, "registry_root": root.hex(), "validators": [
         {"node_id": n, "algorithm_id": "ML-DSA-65", "public_key_hex": "00" * 1952} for n in names]}
     with pytest.raises(ValueError, match="registered key"):
         compact_voters(cert, 1, registry, 8)

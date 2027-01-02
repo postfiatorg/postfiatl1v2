@@ -247,7 +247,7 @@ class BrowserWallet:
         [block] = self.validator.blocks(from_height=h, limit=1)
         b = block["header"]
         cert = b["certificate"]
-        votes = accepting_voters(self.validator, h, cert)
+        votes = accepting_voters(self.validator, h, cert, b)
         check(r["accepted"] is True and b["height"] == h and b["batch_id"] == r["batch_id"]
               and r["transaction_id"] in block["receipt_ids"] and b["state_root"] == r["state_root"]
               and b["block_hash"] == r["block_hash"] and json.loads(r["finality"]["certificate_json"]) == cert
