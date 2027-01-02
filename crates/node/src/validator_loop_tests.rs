@@ -6109,3 +6109,79 @@ fn nft_transaction_finality_is_a_validator_loop_submit() {
 
 #[path = "validator_loop_tests/race.rs"]
 pub(crate) mod race;
+
+/// Child of full_blocks::failed_round_is_as_before. No topology is installed,
+/// so the real proposer writes its choice and stops before contacting peers.
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+#[ignore = "requires the signed chain supplied by failed_round_is_as_before"]
+fn full_blocks_propose() {
+    let dir = PathBuf::from(std::env::var_os("PF_FILL_DIR").unwrap());
+    let build = std::env::var("PF_FILL_BUILD").unwrap();
+    assert_eq!(
+        option_env!("PF_FILL_PEER"),
+        (build == "PF_FILL_OLD_PROPOSE").then_some("reference")
+    );
+    let config = ValidatorLoopConfig {
+        data_dir: dir.clone(),
+        topology_file: dir.join("missing-topology"),
+        key_file: dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: dir.join("votes"),
+        heartbeat_interval_ms: 300_000,
+        view_timeout_ms: 30_000,
+        max_view_timeout_ms: 300_000,
+        poll_ms: 50,
+        max_block_transactions: 1024,
+        max_block_bytes: 2_000_000,
+        round_timeout_ms: 500,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    let mut runtime = LoopRuntime {
+        config: &config,
+        node_id: "validator-0".into(),
+        loop_dir: dir.clone(),
+        events: Arc::new(Mutex::new(None)),
+        workers: PeerWorkers::default(),
+        inbox: register_inbox(&dir, 300_000, 3).unwrap(),
+        heartbeat_height: Arc::new(AtomicU64::new(4)),
+        heartbeat_view: Arc::new(AtomicU64::new(0)),
+        report: ValidatorLoopReport::default(),
+    };
+    let mut batches = Vec::<postfiat_types::TransactionBatch>::new();
+    for (view, consecutive_failures) in std::iter::once((0, 0))
+        .chain((1..=3).flat_map(|i| [(0, i), (u64::from(i), 0), (u64::from(i), i)]))
+    {
+        runtime.loop_dir = dir.join(format!("{build}-{view}-{consecutive_failures}"));
+        let now = Instant::now();
+        let mut state = LoopState {
+            height: 4,
+            view,
+            consecutive_failures,
+            timeout_certificate: None,
+            view_entered: now,
+            expected_since: Some(now),
+            last_block_at: now,
+            proposed: BTreeSet::new(),
+            timeout_sent_at: BTreeMap::new(),
+            leader_reshared: BTreeSet::new(),
+            timer_extended: BTreeSet::new(),
+            verified_votes: BTreeMap::new(),
+            failed_aggregations: BTreeSet::new(),
+            shared_tx_ids: BTreeSet::new(),
+            context: None,
+        };
+        assert!(propose(&mut runtime, &mut state, false).unwrap());
+        let round = std::fs::read_dir(runtime.loop_dir.join("rounds"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        batches.push(
+            serde_json::from_slice(&std::fs::read(round.join("batch.json")).unwrap()).unwrap(),
+        );
+    }
+    std::fs::write(dir.join(build), serde_json::to_vec(&batches).unwrap()).unwrap();
+}

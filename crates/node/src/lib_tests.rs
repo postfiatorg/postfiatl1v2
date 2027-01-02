@@ -39,6 +39,8 @@ mod tests {
     pub(crate) mod fastpay_account_epoch;
     #[cfg(feature = "new-devnet-accounts")]
     mod fits_block;
+    #[cfg(feature = "new-devnet-accounts")]
+    pub(crate) mod full_blocks;
     mod fastpay_commitment_versions;
     mod fastpay_committee_any_size;
     mod fastpay_committee_rules_v1;

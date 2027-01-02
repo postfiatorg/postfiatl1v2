@@ -70,6 +70,12 @@ pub struct AvailabilityError {
 }
 
 impl AvailabilityError {
+    const REGULAR_BYTES: &'static str = "batch exceeds regular account byte budget";
+
+    pub fn exceeds_regular_bytes(&self) -> bool {
+        self.message == Self::REGULAR_BYTES
+    }
+
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -652,9 +658,7 @@ pub fn check_account_budget_with_external_work(
         .len();
     let other = bytes.saturating_sub(ticket_size + paid_size);
     if other > MAX_BATCH_PAYLOAD_BYTES - 2 * MAX_ROOT_RPC_BYTES {
-        return Err(AvailabilityError::new(
-            "batch exceeds regular account byte budget",
-        ));
+        return Err(AvailabilityError::new(AvailabilityError::REGULAR_BYTES));
     }
     Ok(())
 }

@@ -309,7 +309,15 @@ fn check_block_limits(
     use postfiat_mempool_dag as dag;
     dag::check_pre_execution_budget(tx)
         .and_then(|()| dag::check_account_budget_with_external_work(domain, tx, eligible, external))
-        .map_err(|_| over_limit())?;
+        .map_err(|error| {
+            // Keep the budget reason for prefix selection. Admission still
+            // reports the same refusal for every oversized single entry.
+            if tx.transaction_count() > 1 {
+                io::Error::new(io::ErrorKind::InvalidInput, error)
+            } else {
+                over_limit()
+            }
+        })?;
     // Selection bounds both forms of every further entry itself. Only the first
     // one bypasses those caps, so only a single entry is measured here.
     if tx.transaction_count() != 1 {
@@ -4536,14 +4544,62 @@ pub fn create_mempool_batch_with_max_bytes(
     options: MempoolBatchOptions,
     max_batch_bytes: Option<usize>,
 ) -> io::Result<TransactionBatch> {
-    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, true)
+    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, true, Retry::Search)
 }
 
 pub fn create_mempool_batch_with_max_bytes_retaining_pending(
     options: MempoolBatchOptions,
     max_batch_bytes: Option<usize>,
 ) -> io::Result<TransactionBatch> {
-    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, false)
+    create_mempool_batch_for_round(options, max_batch_bytes, true)
+}
+
+pub fn create_mempool_batch_for_round(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+    first_attempt: bool,
+) -> io::Result<TransactionBatch> {
+    use Retry::{Half, Search};
+    let retry = if first_attempt { Search } else { Half };
+    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, false, retry)
+}
+
+#[derive(Clone, Copy)]
+enum Retry {
+    Search,
+    Fallback(usize),
+    Half,
+}
+
+impl Retry {
+    fn half(&self, count: usize) -> usize {
+        match *self {
+            Self::Fallback(n) if n < count => n,
+            _ => count / 2,
+        }
+    }
+}
+
+fn has_root_signature(batch: &TransactionBatch) -> bool {
+    use postfiat_types::{
+        root_accounts::{EVERYDAY, ROOT},
+        FastLanePrimaryOperationV1 as Lane,
+    };
+    batch.asset_transactions.iter().any(|tx| tx.unsigned.uses_root_authority() ||
+        matches!(&tx.unsigned.operation, postfiat_types::AssetTransactionOperation::VaultBridgeRedeemSettle(op)
+            if op.withdrawal_observations.iter().any(|a| a.account_grant.is_some())))
+        || batch.escrow_transactions.iter().any(|tx| tx.unsigned.root_business.is_some())
+        || batch.nft_transactions.iter().any(|tx| tx.unsigned.root_business.is_some())
+        || batch.offer_transactions.iter().any(|tx| tx.unsigned.root_business.is_some())
+        || batch.atomic_swap_transactions.iter().any(|tx| tx.unsigned.leg_0.root_authority.is_some() || tx.unsigned.leg_1.root_authority.is_some())
+        || batch.fastlane_primary_transactions.iter().any(|tx| match &tx.operation {
+            Lane::Deposit {signed} => signed.algorithm_id == ROOT.algorithm_id(),
+            Lane::OwnedDeposit {signed} => signed.algorithm_id == ROOT.algorithm_id() || signed.signature.len() == EVERYDAY.signature_len() + ROOT.signature_len(),
+            Lane::IssuerControl {approval,..} => !matches!(approval.instruction.authority,postfiat_types::FastSwapOwnerAuthority::Everyday{..}),
+            Lane::Redeem{..} | Lane::AnchorCheckpoint{..} | Lane::Control{..} => false,
+            // Recovery filings can include a root witness or settle an earlier reveal.
+            _ => true,
+        })
 }
 
 fn order_proof_senders(entries: &mut [MempoolAssetTransactionEntry]) {
@@ -4566,11 +4622,12 @@ fn create_mempool_batch_with_max_bytes_inner(
     options: MempoolBatchOptions,
     max_batch_bytes: Option<usize>,
     remove_selected: bool,
+    retry: Retry,
 ) -> io::Result<TransactionBatch> {
     // Restart at the original width without growing the stack per discarded entry.
     loop {
         if let Some(batch) =
-            select_mempool_batch(options.clone(), max_batch_bytes, remove_selected)?
+            select_mempool_batch(options.clone(), max_batch_bytes, remove_selected, retry)?
         {
             return Ok(batch);
         }
@@ -4581,6 +4638,7 @@ fn select_mempool_batch(
     options: MempoolBatchOptions,
     max_batch_bytes: Option<usize>,
     remove_selected: bool,
+    retry: Retry,
 ) -> io::Result<Option<TransactionBatch>> {
     if options.max_transactions == 0 {
         return Err(io::Error::new(
@@ -4639,6 +4697,8 @@ fn select_mempool_batch(
         } else {
             0
         };
+    #[cfg(all(test, feature = "new-devnet-accounts"))]
+    let external_work = crate::tests::full_blocks::work(external_work);
     let mut dry_run_ledger = ledger;
     let mut transactions = Vec::new();
     let mut payments_v2 = Vec::new();
@@ -5179,19 +5239,22 @@ fn select_mempool_batch(
     // Checked for every batch, whatever the size of the finalized state: one
     // batch can take a state from below the growth headroom past the bound,
     // and `proposal_root` would then refuse it after selection.
-    if let Some(reason) =
-        crate::block_state_work::batch_state_size_refusal(finalized_state, &dry_run_ledger)?
-    {
+    let refusal =
+        crate::block_state_work::batch_state_size_refusal(finalized_state, &dry_run_ledger)?;
+    #[cfg(all(test, feature = "new-devnet-accounts"))]
+    let refusal = refusal.or_else(crate::tests::full_blocks::growth_refusal);
+    if let Some(reason) = refusal {
         if selected_count >= 2 {
             // Nothing has been removed from the queue. A smaller prefix may
             // fit, or hold only transactions that release state.
             return select_mempool_batch(
                 MempoolBatchOptions {
-                    max_transactions: selected_count / 2,
+                    max_transactions: retry.half(selected_count),
                     ..options
                 },
                 max_batch_bytes,
                 remove_selected,
+                Retry::Half,
             );
         }
         // Drop the one transaction that grows the state, so that the next
@@ -5224,15 +5287,20 @@ fn select_mempool_batch(
         offer_transactions,
         heartbeat_height: None,
     };
-    if let Err(error) = check_block_limits(
-        &batch_domain,
-        &candidate,
-        |index| {
-            let tx = &candidate.asset_transactions[index].unsigned;
-            reserved_edits.contains(&(tx.source.clone(), tx.sequence))
-        },
-        external_work,
-    ) {
+    #[cfg(all(test, feature = "new-devnet-accounts"))]
+    let candidate = crate::tests::full_blocks::with_extra_bytes(candidate);
+    let check = |candidate: &TransactionBatch| {
+        check_block_limits(
+            &batch_domain,
+            candidate,
+            |index| {
+                let tx = &candidate.asset_transactions[index].unsigned;
+                reserved_edits.contains(&(tx.source.clone(), tx.sequence))
+            },
+            external_work,
+        )
+    };
+    if let Err(error) = check(&candidate) {
         if error.kind() != io::ErrorKind::InvalidInput {
             return Err(error);
         }
@@ -5252,15 +5320,52 @@ fn select_mempool_batch(
             }
             return Err(invalid_data(error));
         }
-        // Nothing has been removed from the queue. Reconsider a smaller prefix so
-        // an otherwise valid combination exceeding the budget remains available.
+        let half = retry.half(selected_count);
+        let (max_transactions, next) = if matches!(retry, Retry::Search)
+            && error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<postfiat_mempool_dag::AvailabilityError>())
+                .is_some_and(|cause| cause.exceeds_regular_bytes())
+            && batch_domain.account_verification_units.is_none_or(|limit| {
+                limit.get() == postfiat_types::root_accounts::DEFAULT_VERIFICATION_UNITS
+            })
+            && !has_root_signature(&candidate)
+        {
+            let (mut lo, mut hi) = (half, selected_count);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                let mut prefix = candidate.clone();
+                let mut left = mid;
+                fn trim<T>(items: &mut Vec<T>, left: &mut usize) {
+                    items.truncate(*left);
+                    *left -= items.len();
+                }
+                trim(&mut prefix.transactions, &mut left);
+                trim(&mut prefix.payments_v2, &mut left);
+                trim(&mut prefix.asset_transactions, &mut left);
+                trim(&mut prefix.atomic_swap_transactions, &mut left);
+                trim(&mut prefix.fastlane_primary_transactions, &mut left);
+                trim(&mut prefix.escrow_transactions, &mut left);
+                trim(&mut prefix.nft_transactions, &mut left);
+                prefix.offer_transactions.truncate(left);
+                if check(&prefix).is_ok() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            (lo, Retry::Fallback(half))
+        } else {
+            (half, Retry::Half)
+        };
         return select_mempool_batch(
             MempoolBatchOptions {
-                max_transactions: selected_count / 2,
+                max_transactions,
                 ..options
             },
             max_batch_bytes,
             remove_selected,
+            next,
         );
     }
     let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
