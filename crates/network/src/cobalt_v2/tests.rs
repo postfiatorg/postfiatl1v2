@@ -3450,8 +3450,9 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
         Mix::HalfIdleHalfHeavy,
     ];
 
-    // Sweep 1..=32 peers across priority-only (0 strangers) and mixed priority+stranger
-    // splits, including the exact 24-peer and 5-peer starvation cases.
+    // Drive the EXACT shared `run_two_class_budgeted_pass` function used by
+    // `poll_inner` across 1..=32 persistent peers, priority/stranger splits,
+    // 6 load mixes, and both fixed peer sets and churning low-address peers.
     for total in 1..=32usize {
         let splits: Vec<(usize, usize)> = if total == 1 {
             vec![(1, 0), (0, 1)]
@@ -3469,150 +3470,181 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
         };
         for (n_prio, n_other) in splits {
             for mix in mixes {
-                let mut pw_cursor = 0usize;
-                let mut pr_cursor = 0usize;
-                let mut sw_cursor = 0usize;
-                let mut sr_cursor = 0usize;
+                for churn in [false, true] {
+                    let mut pw_cursor: Option<u16> = None;
+                    let mut pr_cursor: Option<u16> = None;
+                    let mut sw_cursor: Option<u16> = None;
+                    let mut sr_cursor: Option<u16> = None;
 
-                let prio_loads: Vec<(usize, usize)> = (0..n_prio)
-                    .map(|i| load_for(mix, i, n_prio.max(1)))
-                    .collect();
-                let other_loads: Vec<(usize, usize)> = (0..n_other)
-                    .map(|i| load_for(mix, i, n_other.max(1)))
-                    .collect();
+                    // Persistent peers occupy keys 10..; churning peers occupy
+                    // lower keys (1 for priority, 2 for stranger) and connect
+                    // on every even poll to try to shift address-list indices.
+                    let prio_persistent: Vec<u16> = (0..n_prio).map(|i| 10 + i as u16).collect();
+                    let other_persistent: Vec<u16> = (0..n_other).map(|i| 100 + i as u16).collect();
+                    let prio_loads: BTreeMap<u16, (usize, usize)> = prio_persistent
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| (k, load_for(mix, i, n_prio.max(1))))
+                        .collect();
+                    let other_loads: BTreeMap<u16, (usize, usize)> = other_persistent
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| (k, load_for(mix, i, n_other.max(1))))
+                        .collect();
 
-                let mut prio_last_w = vec![0usize; n_prio];
-                let mut prio_last_r = vec![0usize; n_prio];
-                let mut other_last_w = vec![0usize; n_other];
-                let mut other_last_r = vec![0usize; n_other];
-                let mut prio_max_gap_w = vec![0usize; n_prio];
-                let mut prio_max_gap_r = vec![0usize; n_prio];
-                let mut other_max_gap_w = vec![0usize; n_other];
-                let mut other_max_gap_r = vec![0usize; n_other];
+                    let mut prio_last_w: BTreeMap<u16, usize> = BTreeMap::new();
+                    let mut prio_last_r: BTreeMap<u16, usize> = BTreeMap::new();
+                    let mut other_last_w: BTreeMap<u16, usize> = BTreeMap::new();
+                    let mut other_last_r: BTreeMap<u16, usize> = BTreeMap::new();
+                    let mut prio_max_gap_w: BTreeMap<u16, usize> = BTreeMap::new();
+                    let mut prio_max_gap_r: BTreeMap<u16, usize> = BTreeMap::new();
+                    let mut other_max_gap_w: BTreeMap<u16, usize> = BTreeMap::new();
+                    let mut other_max_gap_r: BTreeMap<u16, usize> = BTreeMap::new();
 
-                // Priority class gets at least 15 MiB -> >= 3 full 4 MiB peers/poll.
-                // Strangers get at least 1 MiB -> >= 1 peer/poll even under full priority saturation.
-                let prio_bound = n_prio.div_ceil(3).max(1);
-                let other_bound = n_other.max(1);
-                let polls = (prio_bound.max(other_bound) * 4).max(32);
+                    let prio_cap_n = n_prio + usize::from(churn && n_prio > 0);
+                    let other_cap_n = n_other + usize::from(churn && n_other > 0);
+                    let prio_bound = prio_cap_n.div_ceil(3).max(1);
+                    let other_bound = other_cap_n.max(1);
+                    let polls = (prio_bound.max(other_bound) * 4).max(32);
 
-                let serve_sim = |demand: usize,
-                                 class_budget: &mut usize,
-                                 moved_total: &mut usize,
-                                 last_served: &mut usize,
-                                 max_gap: &mut usize,
-                                 poll_idx: usize|
-                 -> PeerTurnOutcome {
-                    if *class_budget == 0 {
-                        return PeerTurnOutcome::Exhausted;
-                    }
-                    let peer_cap = PEER_IO_BUDGET_PER_POLL.min(*class_budget);
-                    let moved = demand.min(peer_cap);
-                    *class_budget -= moved;
-                    *moved_total += moved;
-                    if demand > 0 && moved > 0 {
-                        let gap = poll_idx - *last_served;
-                        *max_gap = (*max_gap).max(gap);
-                        *last_served = poll_idx;
-                    }
-                    if moved == peer_cap && peer_cap < PEER_IO_BUDGET_PER_POLL {
-                        PeerTurnOutcome::Truncated
-                    } else {
-                        PeerTurnOutcome::Full
-                    }
-                };
+                    for poll_idx in 1..=polls {
+                        let mut prio_keys = prio_persistent.clone();
+                        let mut other_keys = other_persistent.clone();
+                        if churn && poll_idx.is_multiple_of(2) {
+                            if n_prio > 0 {
+                                prio_keys.insert(0, 1);
+                            }
+                            if n_other > 0 {
+                                other_keys.insert(0, 2);
+                            }
+                        }
 
-                for poll_idx in 1..=polls {
-                    let has_others = n_other > 0;
-                    // Separate write pass
-                    let (mut pw_budget, sw_reserve) =
-                        class_poll_budgets(POLL_WRITE_BUDGET, has_others);
-                    let mut total_written = 0usize;
-                    run_budgeted_class_pass(n_prio, &mut pw_cursor, |idx| {
-                        serve_sim(
-                            prio_loads[idx].0,
-                            &mut pw_budget,
-                            &mut total_written,
-                            &mut prio_last_w[idx],
-                            &mut prio_max_gap_w[idx],
-                            poll_idx,
-                        )
-                    });
-                    let mut sw_budget = sw_reserve + pw_budget;
-                    run_budgeted_class_pass(n_other, &mut sw_cursor, |idx| {
-                        serve_sim(
-                            other_loads[idx].0,
-                            &mut sw_budget,
-                            &mut total_written,
-                            &mut other_last_w[idx],
-                            &mut other_max_gap_w[idx],
-                            poll_idx,
-                        )
-                    });
-                    assert!(total_written <= POLL_WRITE_BUDGET);
-
-                    // Separate read pass
-                    let (mut pr_budget, sr_reserve) =
-                        class_poll_budgets(POLL_READ_BUDGET, has_others);
-                    let mut total_read = 0usize;
-                    run_budgeted_class_pass(n_prio, &mut pr_cursor, |idx| {
-                        serve_sim(
-                            prio_loads[idx].1,
-                            &mut pr_budget,
-                            &mut total_read,
-                            &mut prio_last_r[idx],
-                            &mut prio_max_gap_r[idx],
-                            poll_idx,
-                        )
-                    });
-                    let mut sr_budget = sr_reserve + pr_budget;
-                    run_budgeted_class_pass(n_other, &mut sr_cursor, |idx| {
-                        serve_sim(
-                            other_loads[idx].1,
-                            &mut sr_budget,
-                            &mut total_read,
-                            &mut other_last_r[idx],
-                            &mut other_max_gap_r[idx],
-                            poll_idx,
-                        )
-                    });
-                    assert!(total_read <= POLL_READ_BUDGET);
-                }
-
-                for idx in 0..n_prio {
-                    if prio_loads[idx].0 > 0 {
-                        assert!(
-                            prio_last_w[idx] > 0 && prio_max_gap_w[idx] <= prio_bound,
-                            "priority peer {idx}/{n_prio} (others={n_other}) write starved: last={} max_gap={} bound={prio_bound}",
-                            prio_last_w[idx],
-                            prio_max_gap_w[idx]
+                        // Separate write pass via shared production function
+                        let mut total_written = 0usize;
+                        run_two_class_budgeted_pass(
+                            &prio_keys,
+                            &other_keys,
+                            &mut pw_cursor,
+                            &mut sw_cursor,
+                            POLL_WRITE_BUDGET,
+                            None,
+                            PEER_IO_BUDGET_PER_POLL,
+                            |key, peer_cap, _recv_rem, is_priority| {
+                                if peer_cap == 0 {
+                                    return TurnResult::Exhausted;
+                                }
+                                let demand = if is_priority {
+                                    prio_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.0)
+                                } else {
+                                    other_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.0)
+                                };
+                                let moved = demand.min(peer_cap);
+                                total_written += moved;
+                                if demand > 0 && moved > 0 {
+                                    let (last_map, gap_map) = if is_priority {
+                                        (&mut prio_last_w, &mut prio_max_gap_w)
+                                    } else {
+                                        (&mut other_last_w, &mut other_max_gap_w)
+                                    };
+                                    let prev = last_map.insert(key, poll_idx).unwrap_or(0);
+                                    let gap = poll_idx - prev;
+                                    let entry = gap_map.entry(key).or_default();
+                                    *entry = (*entry).max(gap);
+                                }
+                                TurnResult::Served {
+                                    io_used: moved,
+                                    received_bytes: 0,
+                                }
+                            },
                         );
-                    }
-                    if prio_loads[idx].1 > 0 {
-                        assert!(
-                            prio_last_r[idx] > 0 && prio_max_gap_r[idx] <= prio_bound,
-                            "priority peer {idx}/{n_prio} (others={n_other}) read starved: last={} max_gap={} bound={prio_bound}",
-                            prio_last_r[idx],
-                            prio_max_gap_r[idx]
+                        assert!(total_written <= POLL_WRITE_BUDGET);
+
+                        // Separate read pass via shared production function
+                        let mut total_read = 0usize;
+                        run_two_class_budgeted_pass(
+                            &prio_keys,
+                            &other_keys,
+                            &mut pr_cursor,
+                            &mut sr_cursor,
+                            POLL_READ_BUDGET,
+                            Some(POLL_RECEIVED_BYTES_BUDGET),
+                            PEER_IO_BUDGET_PER_POLL,
+                            |key, peer_cap, _recv_rem, is_priority| {
+                                if peer_cap == 0 {
+                                    return TurnResult::Exhausted;
+                                }
+                                let demand = if is_priority {
+                                    prio_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.1)
+                                } else {
+                                    other_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.1)
+                                };
+                                let moved = demand.min(peer_cap);
+                                total_read += moved;
+                                if demand > 0 && moved > 0 {
+                                    let (last_map, gap_map) = if is_priority {
+                                        (&mut prio_last_r, &mut prio_max_gap_r)
+                                    } else {
+                                        (&mut other_last_r, &mut other_max_gap_r)
+                                    };
+                                    let prev = last_map.insert(key, poll_idx).unwrap_or(0);
+                                    let gap = poll_idx - prev;
+                                    let entry = gap_map.entry(key).or_default();
+                                    *entry = (*entry).max(gap);
+                                }
+                                TurnResult::Served {
+                                    io_used: moved,
+                                    received_bytes: moved,
+                                }
+                            },
                         );
+                        assert!(total_read <= POLL_READ_BUDGET);
                     }
-                }
-                for idx in 0..n_other {
-                    if other_loads[idx].0 > 0 {
-                        assert!(
-                            other_last_w[idx] > 0 && other_max_gap_w[idx] <= other_bound,
-                            "stranger peer {idx}/{n_other} (prio={n_prio}) write starved: last={} max_gap={} bound={other_bound}",
-                            other_last_w[idx],
-                            other_max_gap_w[idx]
-                        );
+
+                    for &key in &prio_persistent {
+                        let (w_dem, r_dem) = prio_loads[&key];
+                        if w_dem > 0 {
+                            let last = prio_last_w.get(&key).copied().unwrap_or(0);
+                            let gap = prio_max_gap_w.get(&key).copied().unwrap_or(usize::MAX);
+                            assert!(
+                                last > 0 && gap <= prio_bound,
+                                "priority peer {key} (n={n_prio}, others={n_other}, churn={churn}) write starved: last={last} gap={gap} bound={prio_bound}"
+                            );
+                        }
+                        if r_dem > 0 {
+                            let last = prio_last_r.get(&key).copied().unwrap_or(0);
+                            let gap = prio_max_gap_r.get(&key).copied().unwrap_or(usize::MAX);
+                            assert!(
+                                last > 0 && gap <= prio_bound,
+                                "priority peer {key} (n={n_prio}, others={n_other}, churn={churn}) read starved: last={last} gap={gap} bound={prio_bound}"
+                            );
+                        }
                     }
-                    if other_loads[idx].1 > 0 {
-                        assert!(
-                            other_last_r[idx] > 0 && other_max_gap_r[idx] <= other_bound,
-                            "stranger peer {idx}/{n_other} (prio={n_prio}) read starved: last={} max_gap={} bound={other_bound}",
-                            other_last_r[idx],
-                            other_max_gap_r[idx]
-                        );
+                    for &key in &other_persistent {
+                        let (w_dem, r_dem) = other_loads[&key];
+                        if w_dem > 0 {
+                            let last = other_last_w.get(&key).copied().unwrap_or(0);
+                            let gap = other_max_gap_w.get(&key).copied().unwrap_or(usize::MAX);
+                            assert!(
+                                last > 0 && gap <= other_bound,
+                                "stranger peer {key} (n={n_other}, prio={n_prio}, churn={churn}) write starved: last={last} gap={gap} bound={other_bound}"
+                            );
+                        }
+                        if r_dem > 0 {
+                            let last = other_last_r.get(&key).copied().unwrap_or(0);
+                            let gap = other_max_gap_r.get(&key).copied().unwrap_or(usize::MAX);
+                            assert!(
+                                last > 0 && gap <= other_bound,
+                                "stranger peer {key} (n={n_other}, prio={n_prio}, churn={churn}) read starved: last={last} gap={gap} bound={other_bound}"
+                            );
+                        }
                     }
                 }
             }
@@ -3693,16 +3725,19 @@ fn poll_prioritizes_scaled_coin_participants_and_reserves_budget_for_strangers()
         .collect();
 
     // Queue write-only traffic from hub to both strangers so stranger_write_cursor
-    // is verified to advance when strangers are only written to.
+    // is verified to advance past the first stranger address when strangers are only written to.
     let hub_check = make_check_for(key(0), id(0));
-    hub.stranger_write_cursor = 0;
+    let mut stranger_addrs_sorted: Vec<SocketAddr> = strangers.iter().map(|s| s.2).collect();
+    stranger_addrs_sorted.sort();
+    hub.stranger_write_cursor = Some(stranger_addrs_sorted[0]);
     for (_, _, hub_addr, _) in &strangers {
         hub.try_send(*hub_addr, &hub_check).unwrap();
     }
     let _ = hub.poll().unwrap();
-    assert_ne!(
-        hub.stranger_write_cursor, 0,
-        "stranger_write_cursor must advance when strangers are only written to"
+    assert_eq!(
+        hub.stranger_write_cursor,
+        Some(stranger_addrs_sorted[1]),
+        "stranger_write_cursor must advance to the second stranger when strangers are only written to"
     );
     for _ in 0..8 {
         let _ = hub.poll();
@@ -3725,21 +3760,12 @@ fn poll_prioritizes_scaled_coin_participants_and_reserves_budget_for_strangers()
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Point priority_read_cursor directly at coin_holder_id's sorted index so
-    // it MUST deliver in the very first contested batch (impossible if
-    // misclassified as a stranger on the 1 MiB stranger reserve).
-    let priority_addrs_sorted: Vec<SocketAddr> = hub
-        .peers
-        .iter()
-        .filter(|(_, p)| hub.gets_scaled_charges(&p.id))
-        .map(|(&a, _)| a)
-        .collect();
-    let coin_holder_pos = priority_addrs_sorted
-        .iter()
-        .position(|a| hub.peers[a].id == coin_holder_id)
-        .unwrap();
-    hub.priority_read_cursor = coin_holder_pos;
-    hub.stranger_read_cursor = 0;
+    // Point priority_read_cursor directly at coin_holder's SocketAddr so it MUST
+    // deliver in the very first contested batch (impossible if misclassified as
+    // a stranger on the 1 MiB stranger reserve).
+    let coin_holder_addr = priority[0].2;
+    hub.priority_read_cursor = Some(coin_holder_addr);
+    hub.stranger_read_cursor = None;
     let mut delivered_by_peer: BTreeMap<ValidatorId, usize> = BTreeMap::new();
     let mut first_batch_priority = 0usize;
     let mut first_batch_has_coin_holder = false;
@@ -3799,7 +3825,7 @@ fn poll_prioritizes_scaled_coin_participants_and_reserves_budget_for_strangers()
 fn poll_for_shares_inner_read_budget_across_small_and_large_frames() {
     use postfiat_consensus_cobalt::v2::{
         slots::{GenesisConfig, RuleCatalog, CHECK_INTERVAL_MS},
-        wire::{CoinKey, EssentialSubset, TrustView},
+        wire::{CoinKey, EssentialSubset, TrustView, Value},
     };
     let view = TrustView::new(
         Chain::decode(&[0; 53]).unwrap(),
@@ -3839,73 +3865,84 @@ fn poll_for_shares_inner_read_budget_across_small_and_large_frames() {
     b.set_view_members(BTreeSet::from([id(0)]));
     let (remote, other) = connect(&mut a, &mut b);
 
-    // Build 3 small valid slot votes followed by 2 large (3.50 MiB) CHECK frames.
-    // All 5 frames are queued before `b.poll_for(&engine)` runs, so the inner
-    // `for _ in 0..8` loop drains the small votes and shares the SAME 4 MiB
-    // `peer_read_budget` with the large frames.
+    // Build 3 small valid slot votes (~14.3 KiB) followed by 1 valid ValueCont
+    // frame just under 4 MiB (~3.994 MiB) so:
+    // - big ALONE fits in PEER_IO_BUDGET_PER_POLL (4 MiB),
+    // - small + big TOGETHER exceed PEER_IO_BUDGET_PER_POLL (4 MiB).
+    // If the inner `for _ in 0..8` loop reset peer_read_budget per iteration,
+    // all 4 frames would complete in the first `poll_for`; with a shared budget,
+    // `big` must pause mid-frame on poll 1 and finish on a subsequent poll.
     let small_votes: Vec<Vec<u8>> = (1..=3).map(|slot| vote(0, slot)).collect();
-    let make_large_check = |time: u64| -> Vec<u8> {
-        let pairs: Vec<(u64, Digest)> = (0..65_535usize)
-            .map(|i| {
-                let mut d = [0u8; 48];
-                d[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                (1u64, Digest(d))
-            })
-            .collect();
-        message(0, 0, MessageBody::Check { time, pairs })
-            .encode(Some(key(0)))
-            .unwrap()
-    };
-    let big1 = make_large_check(2 * CHECK_INTERVAL_MS);
-    let big2 = make_large_check(3 * CHECK_INTERVAL_MS);
-    let big_len = big1.len();
+    let values: Vec<Value> = (0..74_700u64)
+        .map(|i| {
+            let mut d = [0u8; 48];
+            d[..8].copy_from_slice(&i.to_be_bytes());
+            Value {
+                amendment_digest: Digest(d),
+                time: CHECK_INTERVAL_MS,
+            }
+        })
+        .collect();
+    let big = message(0, 1, MessageBody::ValueCont { round: 1, values })
+        .encode(Some(key(0)))
+        .unwrap();
+    let small_total: usize = small_votes.iter().map(Vec::len).sum();
+    let big_len = big.len();
+    assert!(
+        big_len + PREFIX + TAG_BYTES < PEER_IO_BUDGET_PER_POLL,
+        "large frame wire size ({}) must fit inside one 4 MiB budget on its own",
+        big_len + PREFIX + TAG_BYTES
+    );
+    assert!(
+        small_total + big_len > PEER_IO_BUDGET_PER_POLL,
+        "small ({small_total} B) + large ({big_len} B) must exceed 4 MiB so shared inner read budget bites"
+    );
 
-    for f in small_votes.iter().chain([&big1, &big2]) {
+    for f in small_votes.iter().chain([&big]) {
         a.try_send(remote, f).unwrap();
     }
-    for _ in 0..8 {
+    // Wait until sender has pushed all 4 frames into kernel buffers.
+    for _ in 0..16 {
         let _ = a.poll();
+        if a.peers.values().all(|p| p.outgoing.is_empty()) {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    let mut all_frames = Vec::new();
-    let mut saw_multi_frame_batch = false;
-    let mut max_large_in_single_poll = 0usize;
-    let mut polls = 0usize;
-    while all_frames.len() < 5 && polls < 32 {
+    // First `poll_for` drains the 3 small votes and spends the rest of the 4 MiB
+    // shared budget partially reading `big`, so `big` MUST NOT complete on poll 1.
+    let first_batch = b.poll_for(&engine).unwrap();
+    assert_eq!(b.charge_drops(), 0);
+    assert_eq!(
+        first_batch.len(),
+        3,
+        "first poll_for must deliver the 3 small votes without completing the ~3.99 MiB frame"
+    );
+    assert!(
+        first_batch.iter().all(|e| e.frame.len() != big_len),
+        "shared 4 MiB inner read budget must prevent completing small + ~3.99 MiB in one poll_for"
+    );
+    assert!(
+        b.peers[&other].incoming.len() > 0,
+        "large frame must be partially buffered after spending the remainder of the 4 MiB budget"
+    );
+
+    // Subsequent `poll_for` finishes `big` cleanly.
+    let mut got_big = false;
+    for _ in 0..16 {
         let _ = a.poll();
         let batch = b.poll_for(&engine).unwrap();
         assert_eq!(b.charge_drops(), 0);
-        if batch.len() >= 2 {
-            saw_multi_frame_batch = true;
+        if batch.iter().any(|e| e.frame.len() == big_len) {
+            got_big = true;
+            break;
         }
-        let batch_bytes: usize = batch.iter().map(|e| e.frame.len()).sum();
-        assert!(
-            batch_bytes <= PEER_IO_BUDGET_PER_POLL,
-            "single poll_for batch ({batch_bytes} B) exceeded PEER_IO_BUDGET_PER_POLL"
-        );
-        let large_in_batch = batch.iter().filter(|e| e.frame.len() == big_len).count();
-        max_large_in_single_poll = max_large_in_single_poll.max(large_in_batch);
-        for ev in batch {
-            assert_eq!(ev.addr, other);
-            all_frames.push(ev.frame);
-        }
-        polls += 1;
         std::thread::sleep(Duration::from_millis(2));
     }
-
-    assert_eq!(
-        all_frames.len(),
-        5,
-        "all 3 small votes + 2 large CHECKs must arrive"
-    );
     assert!(
-        saw_multi_frame_batch,
-        "poll_for inner drain loop must batch multiple small votes in one poll"
-    );
-    assert!(
-        max_large_in_single_poll <= 1,
-        "shared 4 MiB peer_read_budget must prevent completing two 3.50 MiB CHECKs in one poll_for call (got {max_large_in_single_poll})"
+        got_big,
+        "partially read ~3.99 MiB frame must finish on subsequent poll_for"
     );
 }
 
