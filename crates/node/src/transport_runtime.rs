@@ -515,10 +515,8 @@ fn prepare_transport_batch_ack(
         Some(&local_status.node_id),
     );
     let store = postfiat_storage::NodeStore::new(data_dir);
-    if store
-        .read_chain_tip()
-        .is_ok_and(|tip| tip.height >= certificate.block_height)
-    {
+    let arrival_tip = store.read_chain_tip().ok().map(|tip| tip.height);
+    if arrival_tip.is_some_and(|tip| tip >= certificate.block_height) {
         let current = status(NodeOptions {
             data_dir: data_dir.to_owned(),
         })
@@ -541,6 +539,13 @@ fn prepare_transport_batch_ack(
         inbox.certificate_file,
         None,
     );
+    // A concurrent pull may already have filled the parent gap. Remember
+    // the refused block itself, using the tip from *before* the attempt.
+    if apply_result.is_err() {
+        #[cfg(test)]
+        catch_up_step(data_dir, "refused");
+        nudge_certified_catch_up(data_dir, certificate.block_height, arrival_tip);
+    }
     let state_after = status(NodeOptions {
         data_dir: data_dir.to_path_buf(),
     })
@@ -574,8 +579,6 @@ fn prepare_transport_batch_ack(
         }
         // Release 6.4's duplicate checks; a conflicting duplicate keeps main's error code.
         Err(error) => {
-            // Sent a block above its tip + 1: this validator lacks its parent.
-            nudge_validator_catch_up(data_dir, certificate.block_height);
             transport_batch_apply_error_ack(
                 data_dir,
                 topology,
@@ -613,6 +616,9 @@ pub(super) fn apply_transport_batch_with_timings(
     certificate_file: Option<PathBuf>,
     replay_block_file: Option<PathBuf>,
 ) -> Result<TransportBatchApplyResult, String> {
+    let _writing = validator_block_write(data_dir);
+    #[cfg(test)]
+    catch_up_step(data_dir, "writing");
     let options = ApplyBatchOptions {
         data_dir: data_dir.to_path_buf(),
         batch_file,
@@ -674,6 +680,7 @@ fn apply_transport_batch_with_verified_certificate_with_timings(
             None,
         );
     }
+    let _writing = validator_block_write(data_dir);
     let options = ApplyBatchOptions {
         data_dir: data_dir.to_path_buf(),
         batch_file,
@@ -2863,13 +2870,14 @@ fn handle_transport_validator_connection(
         }
         match kind.as_str() {
             TRANSPORT_BATCH_SCHEMA => {
-                match prepare_transport_batch_ack(
+                let result = prepare_transport_batch_ack(
                     &data_dir,
                     &topology,
                     &local_status,
                     &line,
                     peer.as_deref(),
-                ) {
+                );
+                match result {
                     Ok(ack) => {
                         drop(writer.lease.take());
                         let delivered = write_applied_transport_ack(&mut writer, &ack, |height| {

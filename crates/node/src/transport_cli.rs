@@ -2880,6 +2880,7 @@ fn ensure_durable_certified_send_local_block(
         let batch_file = job_dir.join("batch.json");
         let certificate_file = job_dir.join("certificate.json");
         if job.batch_kind == "transparent" {
+            let _writing = validator_block_write(data_dir);
             apply_batch_with_expected_commit_identity(
                 ApplyBatchOptions {
                     data_dir: data_dir.to_path_buf(),

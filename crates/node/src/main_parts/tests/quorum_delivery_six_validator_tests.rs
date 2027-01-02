@@ -21,7 +21,11 @@ mod quorum_delivery_six_validator_tests {
         handle: std::thread::JoinHandle<Result<TransportValidatorServeReport, String>>,
     }
 
+    type Frames = Arc<Mutex<std::collections::BTreeMap<(u64,bool),String>>>;
+
     struct Fleet {
+        frames: Frames,
+        payment_amount: u64,
         root: PathBuf,
         data_dirs: Vec<PathBuf>,
         topology_file: PathBuf,
@@ -278,6 +282,8 @@ mod quorum_delivery_six_validator_tests {
                     .collect::<Vec<_>>()
             );
             let mut fleet = Self {
+                frames: Default::default(),
+                payment_amount: 1_000_000,
                 root,
                 data_dirs,
                 topology_file,
@@ -400,6 +406,7 @@ mod quorum_delivery_six_validator_tests {
                 upstream_addr,
                 Arc::clone(&drop_deliveries),
                 Arc::clone(&drop_votes),
+                Arc::clone(&self.frames),
             );
             self.start(index);
             (drop_deliveries, drop_votes)
@@ -502,7 +509,7 @@ mod quorum_delivery_six_validator_tests {
                 data_dir: data_dir.clone(),
                 key_file: Some(self.root.join("faucet_key.json")),
                 to: format!("pf{}", "d".repeat(40)),
-                amount: 1_000_000,
+                amount: self.payment_amount,
                 batch_file: batch_file.clone(),
             })
             .expect("create transfer batch");
@@ -611,7 +618,9 @@ mod quorum_delivery_six_validator_tests {
             let _ = crate::transport_runtime::clear_transport_vote_stream_pool_for_test(
                 &self.topology_file,
             );
-            let _ = std::fs::remove_dir_all(&self.root);
+            if std::env::var_os("POSTFIAT_TEST_KEEP_STORES").is_none() {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
         }
     }
 
@@ -726,7 +735,7 @@ mod quorum_delivery_six_validator_tests {
         let _guard = QUORUM_DELIVERY_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let push_lag = if missed == 200 {
+        let push_lag = if missed >= 200 {
             CERTIFIED_SEND_MAX_PUSH_LAG_BLOCKS
         } else {
             2
@@ -734,14 +743,18 @@ mod quorum_delivery_six_validator_tests {
         // The smallest bound with room for a healthy round at six validators:
         // the previous round's five jobs wait for compaction while five new
         // ones are added.
-        let outbox_bound = if missed == 200 {
+        let outbox_bound = if missed >= 200 {
             CERTIFIED_SEND_OUTBOX_MAX_JOBS
         } else {
             12
         };
-        let peer_connection_budget = if missed == 200 { 100_000 } else { 12 };
+        let peer_connection_budget = if missed >= 200 { 100_000 } else { 12 };
         set_certified_delivery_bounds_for_test(Some(push_lag), Some(outbox_bound));
         let mut fleet = Fleet::with_storage(tag, storage_activation_height);
+        if missed == 1000 {
+            // Leave funds for fees and the final all-six-vote round.
+            fleet.payment_amount = 500_000;
+        }
         let off = 5;
         let (proposer, view, round) = fleet.finalise(1);
         assert_certified(1, proposer, view, &round);
@@ -812,8 +825,12 @@ mod quorum_delivery_six_validator_tests {
         }
         // Back on, pulling on start as `transport-validator-serve` does. No
         // round runs meanwhile, so nothing else could make it pull.
+        let recovery_start = Instant::now();
         fleet.start_with(off, true, 100_000);
         fleet.wait_for_height(&[off], last, Duration::from_secs(300));
+        if missed == 1000 {
+            check_recovery_time(recovery_start, 110);
+        }
         // The pass reports what it applied once its fetch returns.
         let expected = missed;
         let counted = Instant::now();
@@ -879,12 +896,14 @@ mod quorum_delivery_six_validator_tests {
         upstream: std::net::SocketAddr,
         drop_deliveries: Arc<AtomicBool>,
         drop_votes: Arc<AtomicBool>,
+        frames: Frames,
     ) {
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
                 let drop_deliveries = Arc::clone(&drop_deliveries);
                 let drop_votes = Arc::clone(&drop_votes);
+                let frames = Arc::clone(&frames);
                 std::thread::spawn(move || {
                     let mut client_writer = client.try_clone().expect("clone proxy client");
                     let mut client_reader = BufReader::new(client);
@@ -904,6 +923,15 @@ mod quorum_delivery_six_validator_tests {
                             || (schema == TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                                 && drop_votes.load(Ordering::Acquire))
                         {
+                            let vote = schema == TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA;
+                            let h = if vote {
+                                parse_transport_block_vote_request(&line).unwrap().block_height
+                            } else {
+                                let block = parse_transport_batch_envelope(&line).unwrap();
+                                serde_json::from_str::<serde_json::Value>(block.certificate_json.as_deref().unwrap())
+                                    .unwrap()["block_height"].as_u64().unwrap()
+                            };
+                            frames.lock().unwrap().entry((h,vote)).or_insert(line);
                             return;
                         }
                         if upstream_writer.write_all(line.as_bytes()).is_err() {
@@ -1106,6 +1134,613 @@ mod quorum_delivery_six_validator_tests {
         assert_eq!(report.certification.vote_count, VALIDATORS);
     }
 
+    // Make one real certified block and give the lagging validator a peer
+    // whose reply can be changed or overtaken by normal delivery.
+    fn missed_first_block(tag: &str) -> Fleet {
+        let mut fleet = Fleet::new(tag);
+        fleet.switch_off(5);
+        let (proposer, view, round) = fleet.finalise(1);
+        assert_certified(1, proposer, view, &round);
+        fleet.wait_for_height(&fleet.live(), 1, Duration::from_secs(60));
+        assert_eq!(fleet.height(5), 0);
+        fleet
+    }
+
+    fn follow_first_block(
+        fleet: &Fleet,
+        change: fn(&mut serde_json::Value, &Path),
+    ) -> Result<serde_json::Value, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut topology = read_topology_file(&fleet.topology_file).unwrap();
+        let peer = "validator-0";
+        topology
+            .peers
+            .iter_mut()
+            .find(|p| p.node_id == peer)
+            .unwrap()
+            .p2p_port = port;
+        let dir = fleet.data_dirs[5].clone();
+        let receiver = dir.clone();
+        let sender = fleet.data_dirs[0].clone();
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            for method in ["tip", "certified_blocks"] {
+                let line = read_transport_line(&stream, "pull").unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                let mut result = serve_transport_catch_up_read_for_review(
+                    &sender,
+                    method,
+                    request["params_json"].as_str().unwrap(),
+                )
+                .unwrap();
+                if method == "tip" {
+                    result["node_id"] = serde_json::json!(peer);
+                } else {
+                    change(&mut result["blocks"][0], &receiver);
+                }
+                writeln!(
+                    stream,
+                    "{}",
+                    serde_json::json!({
+                        "schema":"postfiat-transport-catch-up-read-response-v1",
+                        "topology_id":request["topology_id"],"from":peer,
+                        "request_message_id":request["frame"]["message_id"],"result":result
+                    })
+                )
+                .unwrap();
+            }
+        });
+        let source = TransportCatchUpSession::new(
+            topology,
+            "validator-5".into(),
+            peer.into(),
+            fleet.status(5),
+            Default::default(),
+        );
+        let result = rpc_catch_up_follow(RpcCatchUpOptions {
+            data_dir: dir,
+            source_host: "127.0.0.1".into(),
+            source_rpc_port: port,
+            work_dir: fleet.root.join("pull"),
+            max_blocks: 1,
+            timeout_ms: 5000,
+            transport_source: Some(Arc::clone(&source)),
+        });
+        service.join().unwrap();
+        assert_eq!(source.requests_sent.load(Ordering::Acquire), 2);
+        result
+    }
+
+    // Hold a single real transition on one validator. Dropping the release
+    // channel on a test failure also unblocks the service.
+    struct Step {
+        entered: std::sync::mpsc::Receiver<Instant>,
+        resume: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Step {
+        fn pause(dir: &Path, name: &'static str) -> Self {
+            let (send, entered) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            on_catch_up_step(
+                dir,
+                name,
+                Box::new(move || {
+                    let _ = send.send(Instant::now());
+                    let _ = wait.recv_timeout(Duration::from_secs(120));
+                }),
+            );
+            Self { entered, resume }
+        }
+        fn reached(&self) -> Instant {
+            self.entered
+                .recv_timeout(Duration::from_secs(60))
+                .expect("step not reached")
+        }
+        fn release(self) {
+            self.resume.send(()).unwrap();
+        }
+    }
+
+    impl Fleet {
+        // All peers except seat 5 receive the chain. The proxy keeps the
+        // original signed frames so tests can control their arrival order.
+        fn with_gap(tag: &str, blocks: u64) -> Self {
+            let mut fleet = Self::with_storage(tag, Some(1));
+            let (blocks_off, votes_off) = fleet.put_behind_proxy(5);
+            blocks_off.store(true, Ordering::Release);
+            votes_off.store(true, Ordering::Release);
+            for h in 1..=blocks {
+                let leader = fleet.leader(h, 0);
+                assert_ne!(leader, 5);
+                let round = transport_peer_certified_batch_round(
+                    fleet.round_options(leader, h, 0, None, false),
+                );
+                assert_certified(h, leader, 0, &round);
+                fleet.wait_for_height(&[0, 1, 2, 3, 4], h, Duration::from_secs(60));
+                fleet.frame(h, false);
+            }
+            assert_eq!(fleet.height(5), 0);
+            fleet
+        }
+
+        fn frame(&self, height: u64, vote: bool) -> String {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(line) = self.frames.lock().unwrap().get(&(height, vote)) {
+                    return line.clone();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing frame {height}, vote={vote}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn deliver(&self, height: u64, vote: bool) -> std::thread::JoinHandle<()> {
+            let addr = self.upstream[5].as_ref().unwrap().local_addr().unwrap();
+            let line = self.frame(height, vote);
+            std::thread::spawn(move || {
+                let mut socket = TcpStream::connect(addr).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(120)))
+                    .unwrap();
+                socket.write_all(line.as_bytes()).unwrap();
+                let mut answer = String::new();
+                assert!(BufReader::new(socket).read_line(&mut answer).unwrap() > 0);
+            })
+        }
+
+        fn vote_on_two(&self) -> Instant {
+            self.frame(2, true);
+            let start = Instant::now();
+            self.deliver(2, true).join().unwrap();
+            assert!(validator_catch_up_state(&self.data_dirs[5]).in_progress);
+            start
+        }
+
+        fn idle_at(&self, h: u64) {
+            let dir = &self.data_dirs[5];
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while validator_catch_up_state(dir).in_progress {
+                assert!(Instant::now() < deadline, "worker never stopped");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(self.height(5), h);
+            assert_eq!(search_counts(dir).2, 0, "worker reported peer errors");
+        }
+    }
+
+    #[test]
+    fn one_read_only_open_per_active_tip() {
+        use postfiat_storage::transactional::transactional_open_counts_for;
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_gap("read-only-tip", 1);
+        fleet.deliver(1, false).join().unwrap();
+        let dir = &fleet.data_dirs[5];
+        let before = transactional_open_counts_for(dir);
+        assert_eq!(validator_catch_up::local_tip(dir).unwrap(), 1);
+        let delta = transactional_open_counts_for(dir).saturating_delta(before);
+        assert_eq!(delta.database_opens, 1);
+        assert_eq!(delta.database_closes, 1);
+    }
+
+    #[test]
+    fn a_busy_store_costs_one_lease_before_retry() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_gap("busy-store", 2);
+        let dir = &fleet.data_dirs[5];
+        let finishing = Step::pause(dir, "finishing");
+        let start = fleet.vote_on_two();
+        // Bypass the shared registry, as an independent rpc-serve writer does.
+        let writer = postfiat_storage::NodeStore::new(dir)
+            .open_transactional_store()
+            .unwrap();
+        let failed = finishing.reached();
+        drop(writer);
+        let elapsed = failed - start;
+        eprintln!("first busy failure after {elapsed:?}");
+        assert!((Duration::from_secs(20)..Duration::from_secs(30)).contains(&elapsed));
+        assert_eq!(signature_count(dir), 0);
+        let retry = Step::pause(dir, "dispatched");
+        finishing.release();
+        let delay = retry.reached() - failed;
+        eprintln!("retry after {delay:?}");
+        assert!((Duration::from_millis(1900)..Duration::from_secs(4)).contains(&delay));
+        retry.release();
+        fleet.idle_at(1);
+        assert_eq!(search_counts(dir).0, 2);
+    }
+
+    #[test]
+    fn late_block_causes_no_request() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slow in [false, true] {
+            let fleet = Fleet::with_gap("late", 2);
+            let dir = &fleet.data_dirs[5];
+            let writing = Step::pause(dir, "writing");
+            let start = fleet.vote_on_two();
+            if !slow {
+                std::thread::sleep(Duration::from_millis(1400).saturating_sub(start.elapsed()));
+            }
+            let push = fleet.deliver(1, false);
+            let began = writing.reached();
+            if slow {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            eprintln!(
+                "write began {:?}, held {:?}",
+                began - start,
+                began.elapsed()
+            );
+            writing.release();
+            push.join().unwrap();
+            fleet.idle_at(1);
+            assert_eq!(signature_count(dir), 0);
+            assert_eq!(search_counts(dir), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn stuck_writing_does_not_stop_the_search() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only the writer's completion may wake the worker. Hold back the
+        // refusal's own hint until after observing dispatch.
+        {
+            let fleet = Fleet::with_gap("failed-write", 2);
+            let dir = &fleet.data_dirs[5];
+            let writing = Step::pause(dir, "writing");
+            let refused = Step::pause(dir, "refused");
+            let dispatched = Step::pause(dir, "dispatched");
+            let start = fleet.vote_on_two();
+            let push = fleet.deliver(2, false);
+            writing.reached();
+            std::thread::sleep(Duration::from_secs(2));
+            let released = Instant::now();
+            writing.release();
+            refused.reached();
+            let search = dispatched.reached();
+            refused.release();
+            push.join().unwrap();
+            dispatched.release();
+            eprintln!("failed write dispatched after {:?}", search - start);
+            assert!(search >= released && search - released < Duration::from_secs(1));
+            fleet.idle_at(2);
+        }
+        for successive in [false, true] {
+            let fleet = Fleet::with_gap("stuck", 2);
+            let dir = &fleet.data_dirs[5];
+            let dispatched = Step::pause(dir, "dispatched");
+            let start = fleet.vote_on_two();
+            // These real attempts to apply 2 lack parent 1. Keep at least
+            // one apply active, even between successive refusals.
+            let begin = || {
+                let writing = Step::pause(dir, "writing");
+                let push = fleet.deliver(2, false);
+                writing.reached();
+                (writing, push)
+            };
+            let mut held = begin();
+            if successive {
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(900));
+                    let next = begin();
+                    held.0.release();
+                    held.1.join().unwrap();
+                    held = next;
+                }
+            }
+            let elapsed = dispatched.reached() - start;
+            eprintln!("successive={successive}, dispatched at {elapsed:?}");
+            assert!((Duration::from_millis(11500)..Duration::from_secs(13)).contains(&elapsed));
+            held.0.release();
+            held.1.join().unwrap();
+            dispatched.release();
+            fleet.idle_at(2);
+        }
+    }
+
+    #[test]
+    fn height_during_wait_and_search() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for arrives in [false, true] {
+            let fleet = Fleet::with_gap("raised", 3);
+            let dir = &fleet.data_dirs[5];
+            let signed = Step::pause(dir, "tip");
+            let finishing = Step::pause(dir, "finishing");
+            fleet.vote_on_two();
+            fleet.deliver(2, false).join().unwrap();
+            signed.reached();
+            fleet.deliver(3, false).join().unwrap();
+            signed.release();
+            finishing.reached();
+            assert_eq!(fleet.height(5), 2);
+            if arrives {
+                fleet.deliver(3, false).join().unwrap();
+            }
+            let end = Instant::now();
+            finishing.release();
+            fleet.idle_at(3);
+            if arrives {
+                assert_eq!(search_counts(dir), (1, 2, 0));
+            } else {
+                assert!(end.elapsed() >= Duration::from_millis(1500));
+                assert_eq!(search_counts(dir), (2, 4, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn refused_height_already_delivered_starts_no_wait() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_gap("refused-delivered", 2);
+        let dir = &fleet.data_dirs[5];
+        let refused = Step::pause(dir, "refused");
+        let push = fleet.deliver(2, false);
+        refused.reached();
+        fleet.deliver(1, false).join().unwrap();
+        fleet.deliver(2, false).join().unwrap();
+        assert_eq!(fleet.height(5), 2);
+        refused.release();
+        push.join().unwrap();
+        assert!(!validator_catch_up_state(dir).in_progress);
+        assert_eq!(search_counts(dir), (0, 0, 0));
+    }
+
+    #[test]
+    fn refused_height_survives_parent_arrival() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_gap("refused", 2);
+        let dir = &fleet.data_dirs[5];
+        let signed = Step::pause(dir, "tip");
+        let refused = Step::pause(dir, "refused");
+        let finishing = Step::pause(dir, "finishing");
+        fleet.vote_on_two();
+        signed.reached();
+        let push = fleet.deliver(2, false);
+        refused.reached();
+        signed.release();
+        finishing.reached();
+        assert_eq!(fleet.height(5), 1);
+        refused.release();
+        push.join().unwrap();
+        finishing.release();
+        fleet.idle_at(2);
+        assert_eq!(search_counts(dir), (2, 4, 0));
+        assert_eq!(validator_catch_up_applied_blocks_for_test(dir), 2);
+    }
+
+    #[test]
+    fn block_during_the_signature() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (point, signatures, sent) in [
+            ("before_sign", 0, 0),
+            ("tip", 1, 0),
+            ("certified_blocks", 2, 1),
+        ] {
+            let fleet = Fleet::with_gap("signature", 2);
+            let dir = &fleet.data_dirs[5];
+            let step = Step::pause(dir, point);
+            fleet.vote_on_two();
+            step.reached();
+            fleet.deliver(1, false).join().unwrap();
+            step.release();
+            fleet.idle_at(1);
+            assert_eq!(signature_count(dir), signatures);
+            assert_eq!(sent_count(dir), sent);
+            assert_eq!(search_counts(dir).0, 1);
+        }
+        let fleet = Fleet::with_gap("partial", 2);
+        let dir = &fleet.data_dirs[5];
+        let signed = Step::pause(dir, "certified_blocks");
+        fleet.deliver(2, false).join().unwrap();
+        signed.reached();
+        fleet.deliver(1, false).join().unwrap();
+        signed.release();
+        fleet.idle_at(2);
+        assert_eq!(signature_count(dir), sent_count(dir), "discarded a useful signature");
+        assert_eq!(search_counts(dir), (1, 2, 0));
+        assert_eq!(validator_catch_up_applied_blocks_for_test(dir), 1);
+    }
+
+    #[test]
+    fn second_copy_is_no_error() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (point, h) in [("before_apply", 1), ("applied", 2)] {
+            let fleet = Fleet::with_gap("second-copy", 2);
+            let dir = &fleet.data_dirs[5];
+            let step = Step::pause(dir, point);
+            fleet.vote_on_two();
+            step.reached();
+            let signed = signature_count(dir);
+            let sent = sent_count(dir);
+            fleet.deliver(h, false).join().unwrap();
+            step.release();
+            fleet.idle_at(h);
+            assert_eq!(search_counts(dir), (1, 2, 0));
+            assert_eq!(signature_count(dir), signed);
+            assert_eq!(sent_count(dir), sent);
+            assert_eq!(validator_catch_up_applied_blocks_for_test(dir), h - 1);
+        }
+    }
+
+    #[test]
+    fn a_forged_block_is_refused() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = missed_first_block("forged-block");
+        let initial = fleet.status(5);
+        type Change = fn(&mut serde_json::Value, &Path);
+        for change in [
+            (|entry: &mut serde_json::Value, _: &Path| {
+                entry["block"]["header"]["block_hash"] = serde_json::json!("aa".repeat(32))
+            }) as Change,
+            |entry, _| entry["block"]["header"]["certificate"]["quorum"] = serde_json::json!(0),
+            |entry, _| entry["block"]["header"]["state_root"] = serde_json::json!("bb".repeat(32)),
+        ] {
+            let error = follow_first_block(&fleet, change).expect_err("changed block");
+            eprintln!("refusal {error}");
+            assert!(
+                error.contains("certificate")
+                    || error.contains("block")
+                    || error.contains("state root"),
+                "{error}"
+            );
+            let after = fleet.status(5);
+            assert_eq!(after.block_height, 0);
+            assert_eq!(after.block_tip_hash, initial.block_tip_hash);
+            assert_eq!(after.state_root, initial.state_root);
+        }
+        let report = follow_first_block(&fleet, |_, _| {}).unwrap();
+        assert_eq!(report["applied_count"], 1);
+        assert_eq!(fleet.status(5).state_root, fleet.status(0).state_root);
+    }
+
+    #[test]
+    #[ignore = "timed six-validator trial against the unchanged binary"]
+    fn lost_block_is_still_found() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_gap("missing-delivery", 2);
+        let start = fleet.vote_on_two();
+        fleet.wait_for_height(&[5], 1, Duration::from_secs(30));
+        let elapsed = start.elapsed().as_micros();
+        eprintln!("MISS_RECOVERY_US {elapsed}");
+        // Each measurement holds its own network lock. Supply the other
+        // 39 samples on the final run of the 20 alternating pairs.
+        if std::env::var("POSTFIAT_TEST_MEASURE_BASELINE").as_deref() != Ok("1") {
+            let samples = |name| {
+                std::env::var(name)
+                    .expect("supply comma-separated recovery times in microseconds")
+                    .split(',')
+                    .map(|s| s.parse::<u128>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let median = |mut times: Vec<u128>| {
+                assert_eq!(times.len(), 20);
+                times.sort_unstable();
+                times[9].midpoint(times[10])
+            };
+            let unchanged = median(samples("POSTFIAT_TEST_BASELINE_US"));
+            let mut changed = samples("POSTFIAT_TEST_PREVIOUS_US");
+            changed.push(elapsed);
+            let current = median(changed);
+            eprintln!("MISS_MEDIANS_US {unchanged} {current}");
+            assert!(current <= unchanged + 50_000, "lost block median exceeded 50 ms margin");
+        }
+        assert!(wait_for_pulled(&fleet.data_dirs[5], 1, Duration::from_secs(10)) >= 1);
+    }
+
+    fn check_recovery_time(start: Instant, percent: u128) {
+        let elapsed = start.elapsed().as_micros();
+        eprintln!("MISS_RECOVERY_US {elapsed}");
+        if let Ok(limit) = std::env::var("POSTFIAT_TEST_BASELINE_US") {
+            assert!(
+                elapsed * 100 <= limit.parse::<u128>().unwrap() * percent,
+                "recovery {elapsed} us exceeds {percent}% of {limit} us"
+            );
+        } else {
+            assert_eq!(
+                std::env::var("POSTFIAT_TEST_MEASURE_BASELINE").as_deref(),
+                Ok("1"),
+                "supply the unchanged run time"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timed six-validator trial, 1000 missed certified payments"]
+    fn a_validator_that_was_away_returns() {
+        long_absence_scenario("delivery-1000", Some(1), 1000);
+    }
+
+    #[test]
+    #[ignore = "six validators, 200 certified payments"]
+    fn healthy_validators_do_not_ask() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_storage("healthy-pulls", Some(1));
+        let dir = &fleet.data_dirs[5];
+        let writing = Step::pause(dir, "writing");
+        let counts = || {
+            fleet
+                .data_dirs
+                .iter()
+                .map(|dir| signature_count(dir))
+                .collect::<Vec<_>>()
+        };
+        let mut before = counts();
+        for height in 1..=200 {
+            let proposer = fleet.leader(height, 0);
+            fleet.wait_for_height(&[proposer], height - 1, Duration::from_secs(60));
+            let options = fleet.round_options(proposer, height, 0, None, false);
+            let round = transport_peer_certified_batch_round(options);
+            assert_certified(height, proposer, 0, &round);
+            if height == 1 {
+                writing.reached();
+            }
+            if height == 2 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !validator_catch_up_state(dir).in_progress {
+                    assert!(Instant::now() < deadline, "no parent gap observed");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(fleet.height(5), 0);
+                writing.resume.send(()).unwrap();
+            }
+            if height % 50 == 0 {
+                fleet.wait_for_height(&fleet.live(), height, Duration::from_secs(60));
+                fleet.assert_live_validators_agree(height);
+                let until = Instant::now() + Duration::from_secs(30);
+                while fleet
+                    .data_dirs
+                    .iter()
+                    .any(|d| validator_catch_up_state(d).in_progress)
+                {
+                    assert!(Instant::now() < until, "search still active");
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let after = counts();
+                eprintln!("height {height}, signed reads {after:?}");
+                for (seat, (&a, &b)) in after.iter().zip(&before).enumerate() {
+                    assert!(
+                        a - b <= 1,
+                        "seat {seat} signed {} reads over 50 blocks",
+                        a - b
+                    );
+                }
+                before = after;
+            }
+        }
+    }
+
     /// Trigger: asked to vote on a block whose parent it lacks. T is off; U
     /// votes on block 1 but never receives it (its deliveries are dropped).
     /// Block 2 needs U's vote. U refuses (no parent), pulls block 1 after the
@@ -1146,6 +1781,43 @@ mod quorum_delivery_six_validator_tests {
             "U did not vote on block 2"
         );
         assert!(validator_catch_up_applied_blocks_for_test(&fleet.data_dirs[u]) >= 1);
+    }
+
+    #[test]
+    fn finished_block_is_fetched_too() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_gap("finished", 3);
+        let dir = &fleet.data_dirs[5];
+        remember_supported_height(dir, 100);
+        fleet.deliver(2, false).join().unwrap();
+        fleet.idle_at(2);
+        assert_eq!(validator_catch_up_applied_blocks_for_test(dir), 2);
+        assert_eq!(search_counts(dir), (1, 2, 0));
+        assert_eq!(validator_catch_up_state(dir).highest_seen_height, 100);
+        assert!(!validator_catch_up_state(dir).current);
+    }
+
+    #[test]
+    fn unreachable_height_ends_the_search() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_gap("unreachable-height", 1);
+        let dir = &fleet.data_dirs[5];
+        nudge_validator_catch_up(dir, 1_000_001);
+        assert!(validator_catch_up_state(dir).in_progress);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while validator_catch_up_state(dir).in_progress {
+            assert!(Instant::now() < deadline, "search did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let state = validator_catch_up_state(dir);
+        assert!(state.current);
+        assert_eq!(state.highest_seen_height, 1);
+        assert_eq!(validator_catch_up_applied_blocks_for_test(dir), 1);
+        assert_eq!(search_counts(dir), (1, 2 * (VALIDATORS - 1) as u64 + 1, 0));
     }
 
     /// Trigger: pushed a block above its tip + 1. U is neither asked to vote

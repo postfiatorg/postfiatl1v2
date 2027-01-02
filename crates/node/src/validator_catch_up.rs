@@ -158,6 +158,11 @@ fn unix_ms_now() -> u64 {
 pub(super) type TransportCatchUpSource = Arc<TransportCatchUpSession>;
 
 pub(super) struct TransportCatchUpSession {
+    wanted: Option<u64>,
+    // Only local checks can cancel a read. A peer-supplied error string
+    // must never masquerade as a successful concurrent delivery.
+    superseded: std::sync::atomic::AtomicBool,
+    local_failure: Mutex<Option<String>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     topology: NetworkTopology,
     local_node_id: String,
@@ -182,6 +187,7 @@ impl std::fmt::Debug for TransportCatchUpSession {
 }
 
 impl TransportCatchUpSession {
+    #[cfg(test)]
     pub(super) fn new(
         topology: NetworkTopology,
         local_node_id: String,
@@ -189,7 +195,21 @@ impl TransportCatchUpSession {
         local_template: StatusReport,
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> TransportCatchUpSource {
+        Self::for_search(topology, local_node_id, target, local_template, stop, None)
+    }
+
+    fn for_search(
+        topology: NetworkTopology,
+        local_node_id: String,
+        target: String,
+        local_template: StatusReport,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        wanted: Option<u64>,
+    ) -> TransportCatchUpSource {
         Arc::new(Self {
+            wanted,
+            superseded: Default::default(),
+            local_failure: Default::default(),
             stop,
             topology,
             local_node_id,
@@ -202,11 +222,43 @@ impl TransportCatchUpSession {
         })
     }
 
+    pub(super) fn window_end(&self, end: u64) -> u64 {
+        self.wanted.map_or(end, |w| w.min(end))
+    }
+
+    pub(super) fn finished(&self, tip: u64) -> bool {
+        self.wanted.is_some_and(|h| tip >= h)
+    }
+
+    pub(super) fn take_superseded(&self) -> bool {
+        self.superseded.swap(false, Ordering::AcqRel)
+    }
+
+    // Never classify an error string supplied by a peer as local contention.
+    pub(super) fn local_error(&self, error: impl ToString) -> String {
+        let error = error.to_string();
+        *self
+            .local_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.clone());
+        error
+    }
+
+    fn check_read(&self, dir: &Path, block: Option<u64>) -> Result<(), String> {
+        let tip = local_tip(dir).map_err(|e| self.local_error(e))?;
+        if self.finished(tip) || block.is_some_and(|height| height <= tip) {
+            self.superseded.store(true, Ordering::Release);
+            return Err("transport catch-up read superseded".into());
+        }
+        Ok(())
+    }
+
     fn signed_request(
         &self,
         data_dir: &Path,
         method: &str,
         params: &serde_json::Value,
+        block: Option<u64>,
     ) -> Result<TransportCatchUpReadRequest, String> {
         static NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let topology = &self.topology;
@@ -243,7 +295,18 @@ impl TransportCatchUpSession {
             &payload,
         )
         .map_err(|error| format!("transport catch-up read frame failed: {error}"))?;
+        #[cfg(test)]
+        catch_up_step(data_dir, "before_sign");
+        self.check_read(data_dir, block)?;
         let auth = sign_transport_envelope_auth(data_dir, topology, &self.local_node_id, &frame)?;
+        #[cfg(test)]
+        {
+            validator_catch_up_signal(data_dir)
+                .signatures
+                .fetch_add(1, Ordering::AcqRel);
+            catch_up_step(data_dir, method);
+        }
+        self.check_read(data_dir, block)?;
         Ok(TransportCatchUpReadRequest {
             schema: TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA.to_string(),
             topology_id: topology.topology_id.clone(),
@@ -273,7 +336,8 @@ impl TransportCatchUpSession {
 
     fn exchange_on(
         &self,
-        limit: u64,
+        data_dir: &Path,
+        block: Option<u64>,
         stream: &mut TcpStream,
         request: &TransportCatchUpReadRequest,
         timeout_ms: u64,
@@ -282,6 +346,12 @@ impl TransportCatchUpSession {
             return Err("transport catch-up stopped".to_string());
         }
         set_stream_timeout(stream, timeout_ms)?;
+        let limit = transport_frame_limit(data_dir);
+        self.check_read(data_dir, block)?;
+        #[cfg(test)]
+        validator_catch_up_signal(data_dir)
+            .requests
+            .fetch_add(1, Ordering::AcqRel);
         write_json_line(&mut standalone_transport_writer(stream)?, request)?;
         stream
             .flush()
@@ -303,6 +373,7 @@ impl TransportCatchUpSession {
         method: &str,
         params: serde_json::Value,
         timeout_ms: u64,
+        block: Option<u64>,
     ) -> Result<serde_json::Value, String> {
         let peer = self.topology.peer(&self.target).ok_or_else(|| {
             format!(
@@ -311,12 +382,16 @@ impl TransportCatchUpSession {
             )
         })?;
         let peer_address = socket_address(&peer.host, peer.p2p_port);
+        #[cfg(test)]
+        validator_catch_up_signal(data_dir)
+            .reads
+            .fetch_add(1, Ordering::AcqRel);
         let mut last_busy = None;
         for attempt in 0..40u64 {
             if self.stop.load(Ordering::Acquire) {
                 return Err("transport catch-up stopped".to_string());
             }
-            let mut request = self.signed_request(data_dir, method, &params)?;
+            let mut request = self.signed_request(data_dir, method, &params, block)?;
             let cached = self
                 .stream
                 .lock()
@@ -327,15 +402,22 @@ impl TransportCatchUpSession {
                 if used < CATCH_UP_REQUESTS_PER_CONNECTION
                     && !crate::transport_runtime::pooled_transport_stream_closed(&stream)
                 {
-                    match self.exchange_on(
-                        transport_frame_limit(data_dir),
-                        &mut stream,
-                        &request,
-                        timeout_ms,
-                    ) {
+                    match self.exchange_on(data_dir, block, &mut stream, &request, timeout_ms) {
                         Ok(line) => answer = Some((line, stream, used + 1)),
-                        Err(error) if self.stop.load(Ordering::Acquire) => return Err(error),
-                        Err(_) => request = self.signed_request(data_dir, method, &params)?,
+                        Err(error)
+                            if self.stop.load(Ordering::Acquire)
+                                || self.superseded.load(Ordering::Acquire)
+                                || self
+                                    .local_failure
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .is_some() =>
+                        {
+                            return Err(error)
+                        }
+                        Err(_) => {
+                            request = self.signed_request(data_dir, method, &params, block)?
+                        }
                     }
                 }
             }
@@ -349,12 +431,7 @@ impl TransportCatchUpSession {
                     )?;
                     self.connections_opened.fetch_add(1, Ordering::Relaxed);
                     (
-                        self.exchange_on(
-                            transport_frame_limit(data_dir),
-                            &mut stream,
-                            &request,
-                            timeout_ms,
-                        )?,
+                        self.exchange_on(data_dir, block, &mut stream, &request, timeout_ms)?,
                         stream,
                         1,
                     )
@@ -493,12 +570,24 @@ fn catch_up_read_rejection(
 /// The three reads `rpc_catch_up_with_audit` makes, answered from a peer
 /// validator: `status` from its cheap tip record, `blocks` with their archived
 /// batches in one answer (kept for the `batch_archive` reads that follow).
+#[cfg(test)]
 pub(super) fn transport_catch_up_call(
     data_dir: &Path,
     source: &TransportCatchUpSession,
     method: &str,
     params: serde_json::Value,
     timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    transport_catch_up_call_at(data_dir, source, method, params, timeout_ms, None)
+}
+
+pub(super) fn transport_catch_up_call_at(
+    data_dir: &Path,
+    source: &TransportCatchUpSession,
+    method: &str,
+    params: serde_json::Value,
+    timeout_ms: u64,
+    archive_height: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let to_value = |value: Result<serde_json::Value, serde_json::Error>| {
         value.map_err(|error| format!("transport catch-up answer serialization failed: {error}"))
@@ -510,6 +599,7 @@ pub(super) fn transport_catch_up_call(
                 "tip",
                 serde_json::json!({}),
                 timeout_ms,
+                None,
             )?)
             .map_err(|error| format!("transport catch-up tip parse failed: {error}"))?;
             let mut status = source.local_template.clone();
@@ -536,6 +626,8 @@ pub(super) fn transport_catch_up_call(
                 "certified_blocks",
                 serde_json::json!({ "from_height": from_height, "limit": limit }),
                 timeout_ms,
+                // A partly delivered window still contains useful blocks.
+                Some(from_height.saturating_add(limit.saturating_sub(1))),
             )?)
             .map_err(|error| format!("transport catch-up blocks parse failed: {error}"))?;
             if let Some(starts_at) = answer.history_starts_at {
@@ -580,7 +672,13 @@ pub(super) fn transport_catch_up_call(
                 .remove(&key);
             match cached {
                 Some(entry) => to_value(serde_json::to_value(vec![entry])),
-                None => source.read(data_dir, "batch_archive", params, timeout_ms),
+                None => source.read(
+                    data_dir,
+                    "batch_archive",
+                    params,
+                    timeout_ms,
+                    archive_height,
+                ),
             }
         }
         other => Err(format!(
@@ -964,7 +1062,7 @@ pub(super) fn signed_catch_up_request_line_for_test(
     method: &str,
     params: serde_json::Value,
 ) -> Result<String, String> {
-    let request = session.signed_request(data_dir, method, &params)?;
+    let request = session.signed_request(data_dir, method, &params, None)?;
     serde_json::to_string(&request).map_err(|error| error.to_string())
 }
 
@@ -983,8 +1081,19 @@ pub(super) fn serve_transport_catch_up_read_for_review(
 
 #[derive(Default)]
 struct CatchUpPending {
-    requested: bool,
-    not_before: Option<Instant>,
+    next: Option<CatchUpTrigger>,
+    // Hints received while searching get their own grace period on exit.
+    deferred: Option<u64>,
+    writers: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CatchUpTrigger {
+    due: Instant,
+    // None is the unbounded startup search. Never use a hint as evidence
+    // for highest_seen_height or the stranded decision.
+    wanted: Option<u64>,
+    grace: bool,
     /// A request from outside the worker (a block, a vote, a start) is
     /// pending; it restarts the failed-pass retry count.
     external: bool,
@@ -1001,6 +1110,16 @@ struct ValidatorCatchUpSignal {
     in_progress: std::sync::atomic::AtomicBool,
     highest_seen_height: std::sync::atomic::AtomicU64,
     applied_blocks: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    signatures: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    hooks: Mutex<BTreeMap<&'static str, CatchUpHook>>,
+    #[cfg(test)]
+    requests: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    errors: std::sync::atomic::AtomicU64,
     completed_passes: std::sync::atomic::AtomicU64,
     rotation: std::sync::atomic::AtomicU64,
     history_unavailable_from: Mutex<Option<u64>>,
@@ -1017,47 +1136,235 @@ fn validator_catch_up_signal(data_dir: &Path) -> Arc<ValidatorCatchUpSignal> {
     Arc::clone(signals.entry(data_dir.to_path_buf()).or_default())
 }
 
-fn schedule_validator_catch_up(data_dir: &Path, delay: Duration) {
-    schedule_catch_up_pass(data_dir, delay, true);
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+const GRACE: Duration = Duration::from_millis(VALIDATOR_CATCH_UP_GRACE_MS);
+
+fn missing_parent(height: u64, tip: u64) -> bool {
+    height > tip.saturating_add(1)
 }
 
-fn schedule_catch_up_pass(data_dir: &Path, delay: Duration, external: bool) {
+pub(super) fn local_tip(dir: &Path) -> std::io::Result<u64> {
+    use postfiat_storage::NodeStore;
+    // Probe the authoritative store without opening a writer for every
+    // signing step. If a writer already owns it, use the ordinary shared
+    // handle and its existing contention and recovery behavior.
+    NodeStore::try_new_read_only(dir)
+        .and_then(|store| store.read_chain_tip())
+        .or_else(|_| NodeStore::new(dir).read_chain_tip())
+        .map(|tip| tip.height)
+}
+
+impl CatchUpPending {
+    fn schedule(&mut self, mut trigger: CatchUpTrigger) {
+        if let Some(old) = self.next {
+            trigger.wanted = old.wanted.zip(trigger.wanted).map(|(a, b)| a.max(b));
+            if old.due <= trigger.due {
+                trigger.due = old.due;
+                trigger.grace = old.grace;
+            }
+            trigger.external |= old.external;
+        }
+        self.next = Some(trigger);
+    }
+
+    fn hint(&mut self, wanted: u64, searching: bool, now: Instant) {
+        if searching {
+            self.deferred = self.deferred.max(Some(wanted));
+        } else {
+            self.schedule(CatchUpTrigger {
+                due: now + GRACE,
+                wanted: Some(wanted),
+                grace: true,
+                external: true,
+            });
+        }
+    }
+
+    fn finish(&mut self, tip: Option<u64>, now: Instant) {
+        if let Some(h) = self.deferred.take() {
+            if tip.is_none_or(|t| t < h) {
+                self.hint(h, false, now);
+            }
+        }
+    }
+
+    // A writer finishing wakes the same condition variable as a new hint.
+    // The deadline is derived from the first due time, never from a wake.
+    fn poll(&mut self, now: Instant, tip: Option<u64>) -> Result<CatchUpTrigger, Duration> {
+        let idle = Duration::from_millis(500);
+        let Some(next) = self.next else {
+            return Err(idle);
+        };
+        if next.due > now {
+            return Err((next.due - now).min(idle));
+        }
+        if let Some(h) = next.wanted {
+            if tip.is_some_and(|t| t >= h) {
+                self.next = None;
+                return Err(idle);
+            }
+            let deadline = next.due + WRITE_WAIT;
+            if next.grace && self.writers > 0 && now < deadline {
+                return Err(deadline - now);
+            }
+        }
+        self.next = None;
+        Ok(next)
+    }
+}
+
+impl ValidatorCatchUpSignal {
+    fn pending(&self) -> std::sync::MutexGuard<'_, CatchUpPending> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wait_for_search(
+        &self,
+        dir: &Path,
+        stopped: impl Fn() -> bool,
+    ) -> Option<(CatchUpTrigger, Option<std::io::Error>)> {
+        let mut pending = self.pending();
+        while !stopped() {
+            let mut now = Instant::now();
+            let mut failure = None;
+            let tip = if pending
+                .next
+                .is_some_and(|n| n.wanted.is_some() && n.due <= now)
+            {
+                let writing = pending.writers > 0;
+                drop(pending);
+                // While an apply is active the transactional tip sidecar
+                // remains readable without taking the writer's lease.
+                let tip = if writing {
+                    postfiat_node::read_transactional_tip_sidecar(dir)
+                        .map(|t| t.0)
+                        .or_else(|| {
+                            postfiat_storage::transactional::with_writer_lease_deadline(
+                                Duration::ZERO,
+                                || local_tip(dir).ok(),
+                            )
+                        })
+                } else {
+                    match local_tip(dir) {
+                        Ok(height) => Some(height),
+                        Err(error) => {
+                            failure = Some(error);
+                            None
+                        }
+                    }
+                };
+                pending = self.pending();
+                if stopped() {
+                    return None;
+                }
+                now = Instant::now();
+                if writing
+                    && pending.writers == 0
+                    && pending.next.is_some_and(|n| now < n.due + WRITE_WAIT)
+                {
+                    continue;
+                }
+                tip
+            } else {
+                None
+            };
+            match pending.poll(now, tip) {
+                Ok(trigger) => {
+                    // Publish the transition while still holding pending.
+                    self.in_progress.store(true, Ordering::Release);
+                    return Some((trigger, failure));
+                }
+                Err(wait) => {
+                    pending = self
+                        .wake
+                        .wait_timeout(pending, wait)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
+                }
+            }
+        }
+        None
+    }
+
+    fn schedule(&self, trigger: CatchUpTrigger) {
+        self.pending().schedule(trigger);
+        self.wake.notify_all();
+    }
+}
+
+/// Tracks overlapping local proposal, recovery and pushed-block applies.
+/// Never hold the scheduler mutex during storage or signature work.
+pub(super) struct ValidatorBlockWrite(Arc<ValidatorCatchUpSignal>);
+
+pub(super) fn validator_block_write(data_dir: &Path) -> ValidatorBlockWrite {
     let signal = validator_catch_up_signal(data_dir);
-    let due = Instant::now() + delay;
-    let mut pending = signal
-        .pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    pending.not_before = Some(match pending.not_before {
-        Some(existing) if pending.requested => existing.min(due),
-        _ => due,
-    });
-    pending.requested = true;
-    pending.external |= external;
-    drop(pending);
-    signal.wake.notify_all();
+    signal.pending().writers += 1;
+    ValidatorBlockWrite(signal)
+}
+
+impl Drop for ValidatorBlockWrite {
+    fn drop(&mut self) {
+        self.0.pending().writers -= 1;
+        self.0.wake.notify_all();
+    }
 }
 
 /// Asks the validator service of `data_dir` to pull missing blocks from its
 /// peers now. Kept until a service runs it, so a service started later acts
 /// on it.
 pub(super) fn request_validator_catch_up(data_dir: &Path) {
-    schedule_validator_catch_up(data_dir, Duration::ZERO);
+    validator_catch_up_signal(data_dir).schedule(CatchUpTrigger {
+        due: Instant::now(),
+        wanted: None,
+        grace: false,
+        external: true,
+    });
 }
 
-/// This node was asked about block `seen_height` (a vote, a proposal or a
-/// pushed block). If that is above its tip + 1 it lacks a parent, and it
+/// This node was asked about block `seen_height` (a vote or
+/// proposal). If that is above its tip + 1 it lacks a parent, and it
 /// pulls after `VALIDATOR_CATCH_UP_GRACE_MS` unless the block arrives first.
 /// Does not latch `highest_seen_height` from an unverified single-peer claim:
 /// `highest_seen_height` is reconciled from peers during catch-up so one
 /// Byzantine validator cannot wedge `validator_catch_up_state().current`.
 /// Never fails the caller.
 pub(super) fn nudge_validator_catch_up(data_dir: &Path, seen_height: u64) {
-    let behind = postfiat_storage::NodeStore::new(data_dir)
-        .read_chain_tip()
-        .is_ok_and(|tip| seen_height > tip.height.saturating_add(1));
-    if behind {
-        schedule_validator_catch_up(data_dir, Duration::from_millis(VALIDATOR_CATCH_UP_GRACE_MS));
+    schedule_missing_block(
+        data_dir,
+        seen_height,
+        seen_height.saturating_sub(1),
+        local_tip(data_dir).ok(),
+    );
+}
+
+/// A failed certified push must recover the pushed block itself too.
+/// Unlike a vote, it may be the last message the validator receives.
+pub(super) fn nudge_certified_catch_up(
+    data_dir: &Path,
+    seen_height: u64,
+    arrival_tip: Option<u64>,
+) {
+    // The arrival tip tells us whether the parent was missing. Only
+    // delivery of the refused block itself makes that hint obsolete.
+    let current = local_tip(data_dir).ok();
+    if current.is_some_and(|tip| tip >= seen_height) {
+        return;
+    }
+    schedule_missing_block(data_dir, seen_height, seen_height, arrival_tip.or(current));
+}
+
+fn schedule_missing_block(data_dir: &Path, seen_height: u64, wanted: u64, tip: Option<u64>) {
+    if tip.is_some_and(|t| missing_parent(seen_height, t)) {
+        let signal = validator_catch_up_signal(data_dir);
+        let mut pending = signal.pending();
+        pending.hint(
+            wanted,
+            signal.in_progress.load(Ordering::Acquire),
+            Instant::now(),
+        );
+        signal.wake.notify_all();
     }
 }
 
@@ -1085,7 +1392,8 @@ pub(super) fn validator_catch_up_state(data_dir: &Path) -> ValidatorCatchUpState
         .pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .requested;
+        .next
+        .is_some();
     let in_progress = pending || signal.in_progress.load(Ordering::Acquire);
     let local_height = postfiat_storage::NodeStore::new(data_dir)
         .read_chain_tip()
@@ -1120,16 +1428,75 @@ pub(super) fn validator_catch_up_applied_blocks_for_test(data_dir: &Path) -> u64
         .load(Ordering::Acquire)
 }
 
+#[cfg(test)]
+pub(super) fn signature_count(dir: &Path) -> u64 {
+    validator_catch_up_signal(dir)
+        .signatures
+        .load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+type CatchUpHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+pub(super) fn on_catch_up_step(dir: &Path, step: &'static str, hook: CatchUpHook) {
+    let signal = validator_catch_up_signal(dir);
+    assert!(signal.hooks.lock().unwrap().insert(step, hook).is_none());
+}
+
+#[cfg(test)]
+pub(super) fn catch_up_step(dir: &Path, step: &str) {
+    let signal = validator_catch_up_signal(dir);
+    let hook = signal.hooks.lock().unwrap().remove(step);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn sent_count(dir: &Path) -> u64 {
+    validator_catch_up_signal(dir)
+        .requests
+        .load(Ordering::Acquire)
+}
+
+// Logical reads exclude retries when a peer enforces its store rest period.
+#[cfg(test)]
+pub(super) fn search_counts(dir: &Path) -> (u64, u64, u64) {
+    let signal = validator_catch_up_signal(dir);
+    (
+        signal.completed_passes.load(Ordering::Acquire),
+        signal.reads.load(Ordering::Acquire),
+        signal.errors.load(Ordering::Acquire),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn remember_supported_height(dir: &Path, h: u64) {
+    validator_catch_up_signal(dir)
+        .highest_seen_height
+        .store(h, Ordering::Release);
+}
+
 /// Clears `in_progress` and increments `completed_passes` even if a catch-up
 /// pass unwinds.
-struct CatchUpInProgressGuard {
+struct CatchUpInProgressGuard<'a> {
+    data_dir: &'a Path,
     signal: Arc<ValidatorCatchUpSignal>,
 }
 
-impl Drop for CatchUpInProgressGuard {
+impl Drop for CatchUpInProgressGuard<'_> {
     fn drop(&mut self) {
+        let mut pending = self.signal.pending();
+        if pending.deferred.is_some() {
+            drop(pending);
+            let tip = local_tip(self.data_dir).ok();
+            pending = self.signal.pending();
+            pending.finish(tip, Instant::now());
+        }
         self.signal.completed_passes.fetch_add(1, Ordering::AcqRel);
         self.signal.in_progress.store(false, Ordering::Release);
+        self.signal.wake.notify_all();
     }
 }
 pub(super) struct ValidatorCatchUpWorker {
@@ -1168,55 +1535,30 @@ impl ValidatorCatchUpWorker {
                         || thread_signal.generation.load(Ordering::Acquire) != generation
                 };
                 let mut failed_retries = 0;
-                let retry_failed_pass = |failed_retries: &mut u32| {
+                let retry_failed_pass = |failed_retries: &mut u32, wanted| {
                     if *failed_retries < VALIDATOR_CATCH_UP_FAILED_RETRIES {
                         *failed_retries += 1;
-                        schedule_catch_up_pass(
-                            &data_dir,
-                            VALIDATOR_CATCH_UP_FAILED_RETRY_DELAY,
-                            false,
-                        );
+                        thread_signal.schedule(CatchUpTrigger {
+                            due: Instant::now() + VALIDATOR_CATCH_UP_FAILED_RETRY_DELAY,
+                            wanted,
+                            grace: false,
+                            external: false,
+                        });
                     }
                 };
                 loop {
-                    {
-                        let mut pending = thread_signal
-                            .pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        loop {
-                            if stopped() {
-                                return;
-                            }
-                            let now = Instant::now();
-                            let due = pending.requested
-                                && pending.not_before.is_none_or(|due| due <= now);
-                            if due {
-                                break;
-                            }
-                            let wait = pending
-                                .not_before
-                                .filter(|_| pending.requested)
-                                .map(|due| due.saturating_duration_since(now))
-                                .unwrap_or(Duration::from_millis(500))
-                                .clamp(Duration::from_millis(1), Duration::from_millis(500));
-                            pending = thread_signal
-                                .wake
-                                .wait_timeout(pending, wait)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .0;
-                        }
-                        pending.requested = false;
-                        pending.not_before = None;
-                        if std::mem::take(&mut pending.external) {
-                            failed_retries = 0;
-                        }
-                        // Set in_progress while still holding `pending` so
-                        // `validator_catch_up_state` never sees a gap between
-                        // `pending.requested == false` and `in_progress == true`.
-                        thread_signal.in_progress.store(true, Ordering::Release);
+                    let Some((trigger, mut failure)) =
+                        thread_signal.wait_for_search(&data_dir, stopped)
+                    else {
+                        return;
+                    };
+                    #[cfg(test)]
+                    catch_up_step(&data_dir, "dispatched");
+                    if trigger.external {
+                        failed_retries = 0;
                     }
                     let _in_progress_guard = CatchUpInProgressGuard {
+                        data_dir: &data_dir,
                         signal: Arc::clone(&thread_signal),
                     };
                     let _pass = thread_signal
@@ -1227,16 +1569,33 @@ impl ValidatorCatchUpWorker {
                         if stopped() {
                             break;
                         }
-                        match validator_pull_catch_up_pass(
-                            &data_dir,
-                            &topology,
-                            &local_node_id,
-                            &work_root,
-                            timeout_ms,
-                            &thread_signal,
-                            &thread_stop,
-                        ) {
+                        // One exhausted lease is already a failed pass. Do not
+                        // wait on the same store again before the retry.
+                        let check = match (failure.take(), trigger.wanted) {
+                            (Some(error), _) => Err(error),
+                            (None, Some(w)) => local_tip(&data_dir).map(|tip| tip >= w),
+                            (None, None) => Ok(false),
+                        };
+                        let result = match check {
+                            Ok(true) => break,
+                            Err(error) => Err(format!("{LOCAL_STATUS_FAILED}{error}")),
+                            Ok(false) => validator_pull_catch_up_pass(
+                                &data_dir,
+                                &topology,
+                                &local_node_id,
+                                &work_root,
+                                timeout_ms,
+                                &thread_signal,
+                                &thread_stop,
+                                trigger.wanted,
+                            ),
+                        };
+                        match result {
                             Ok(pass) => {
+                                #[cfg(test)]
+                                thread_signal
+                                    .errors
+                                    .fetch_add(pass.errors.len() as u64, Ordering::AcqRel);
                                 if !pass.errors.is_empty() {
                                     eprintln!(
                                         "validator catch-up `{local_node_id}`: {}",
@@ -1252,8 +1611,13 @@ impl ValidatorCatchUpWorker {
                                     // succeeded is tried again, a bounded
                                     // number of times, instead of waiting for
                                     // the next block.
-                                    if pass.answered_peers == 0 && !pass.errors.is_empty() {
-                                        retry_failed_pass(&mut failed_retries);
+                                    if pass.answered_peers == 0
+                                        && !pass.errors.is_empty()
+                                        && !trigger.wanted.is_some_and(|w| {
+                                            local_tip(&data_dir).is_ok_and(|t| t >= w)
+                                        })
+                                    {
+                                        retry_failed_pass(&mut failed_retries, trigger.wanted);
                                     }
                                     break;
                                 }
@@ -1266,12 +1630,14 @@ impl ValidatorCatchUpWorker {
                                     .strip_prefix(LOCAL_STATUS_FAILED)
                                     .is_some_and(is_store_busy)
                                 {
-                                    retry_failed_pass(&mut failed_retries);
+                                    retry_failed_pass(&mut failed_retries, trigger.wanted);
                                 }
                                 break;
                             }
                         }
                     }
+                    #[cfg(test)]
+                    catch_up_step(&data_dir, "finishing");
                     drop(_in_progress_guard);
                 }
             })
@@ -1309,6 +1675,7 @@ pub(super) struct ValidatorCatchUpPass {
 /// Pulls from the peers in turn, a window of at most
 /// `DEFAULT_RPC_CATCH_UP_MAX_BLOCKS` from each, starting at a rotating peer,
 /// so a long pull is spread over all of them. One connection per peer.
+#[allow(clippy::too_many_arguments)]
 fn validator_pull_catch_up_pass(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -1317,6 +1684,7 @@ fn validator_pull_catch_up_pass(
     timeout_ms: u64,
     signal: &ValidatorCatchUpSignal,
     stop: &Arc<std::sync::atomic::AtomicBool>,
+    wanted: Option<u64>,
 ) -> Result<ValidatorCatchUpPass, String> {
     static WORK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let local_template = status(NodeOptions {
@@ -1345,12 +1713,13 @@ fn validator_pull_catch_up_pass(
         .map(|peer| {
             (
                 peer.clone(),
-                TransportCatchUpSession::new(
+                TransportCatchUpSession::for_search(
                     topology.clone(),
                     local_node_id.to_string(),
                     peer.clone(),
                     local_template.clone(),
                     Arc::clone(stop),
+                    wanted,
                 ),
             )
         })
@@ -1365,6 +1734,10 @@ fn validator_pull_catch_up_pass(
     while done.len() < peers.len() {
         if stop.load(Ordering::Acquire) {
             return Ok(pass);
+        }
+        let tip = local_tip(data_dir).map_err(|e| format!("{LOCAL_STATUS_FAILED}{e}"))?;
+        if wanted.is_some_and(|h| tip >= h) {
+            break;
         }
         let candidates = peers
             .iter()
@@ -1391,7 +1764,16 @@ fn validator_pull_catch_up_pass(
             transport_source: Some(Arc::clone(&sessions[&peer])),
         });
         let _ = std::fs::remove_dir_all(&work_dir);
+        if let Some(error) = sessions[&peer]
+            .local_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(format!("{LOCAL_STATUS_FAILED}{error}"));
+        }
         match result {
+            Err(_) if sessions[&peer].take_superseded() => break,
             Ok(report) => {
                 answered.insert(peer.clone());
                 let applied = report
@@ -1470,9 +1852,19 @@ fn validator_pull_catch_up_pass(
         .get(byzantine_fault_tolerance)
         .copied()
         .unwrap_or(local_height);
-    signal
-        .highest_seen_height
-        .store(supported_peer_height.max(local_height), Ordering::Release);
+    let reached = wanted.is_some_and(|w| local_height >= w);
+    let observed = supported_peer_height.max(local_height);
+    if !reached {
+        if eligible.iter().all(|peer| peer_heights.contains_key(peer)) && !eligible.is_empty() {
+            signal
+                .highest_seen_height
+                .store(observed, Ordering::Release);
+        } else {
+            signal
+                .highest_seen_height
+                .fetch_max(observed, Ordering::AcqRel);
+        }
+    }
     // Stranded by the same rule: f + 1 distinct active validators (so at
     // least one honest one) say they are ahead of this node and no longer
     // hold its next block, the supported height is above the local tip,
@@ -1498,7 +1890,8 @@ fn validator_pull_catch_up_pass(
         .iter()
         .filter(|peer| eligible.contains(peer.as_str()))
         .count();
-    let stranded = pass.applied_blocks == 0
+    let stranded = !reached
+        && pass.applied_blocks == 0
         && pruned_ahead_peers.len() > byzantine_fault_tolerance
         && supported_peer_height > local_height
         && active_other_errors <= byzantine_fault_tolerance;
@@ -1830,6 +2223,7 @@ mod stranded_population_tests {
             5_000,
             &signal,
             &Default::default(),
+            None,
         );
         for peer in peers {
             peer.join().expect("peer");
@@ -2013,6 +2407,7 @@ mod stranded_population_tests {
             5_000,
             &signal,
             &Default::default(),
+            None,
         )
         .expect("pass 1");
         for peer in peers_pass1 {
@@ -2059,6 +2454,7 @@ mod stranded_population_tests {
             5_000,
             &signal,
             &Default::default(),
+            None,
         )
         .expect("pass 2");
         peer_pass2.join().expect("peer");
