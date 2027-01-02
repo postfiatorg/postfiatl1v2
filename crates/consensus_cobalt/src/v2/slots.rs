@@ -990,6 +990,10 @@ pub struct SlotsEngine<'a> {
     checks: BTreeMap<u64, Checks>,
     // Exact frame index in `self.frames` for each stored CHECK, mirroring `self.checks`.
     check_frames: BTreeMap<(u64, ValidatorId), (usize, Digest)>,
+    // Cached Appendix A message digest of the stored CHECK verified by the most
+    // recent `receive`/`receive_checked` call (reuses the first check without a
+    // second parse or signature verification).
+    last_verified_check: Option<Digest>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
     fetched_amendments: usize,
     prune_amendments_dirty: bool,
@@ -1351,6 +1355,7 @@ impl<'a> SlotsEngine<'a> {
             non_tail_revision: 0,
             checks: BTreeMap::new(),
             check_frames: BTreeMap::new(),
+            last_verified_check: None,
             proof_senders: BTreeMap::new(),
             fetched_amendments: 0,
             prune_amendments_dirty: false,
@@ -1526,6 +1531,7 @@ impl<'a> SlotsEngine<'a> {
             non_tail_revision: _,
             checks: _,
             check_frames: _,
+            last_verified_check: _,
             proof_senders: _,
             fetched_amendments: _,
             prune_amendments_dirty: _,
@@ -1947,34 +1953,26 @@ impl<'a> SlotsEngine<'a> {
             })
     }
 
-    /// Return the Appendix A message digest if `frame` is an authentic `CHECK`
-    /// matching the stored `CHECK` for its `(sender, time)` in this engine.
-    ///
-    /// Exact matches against the already-verified stored frame return the cached
-    /// digest without re-hashing or re-verifying. Re-signed frames with the same
-    /// payload are accepted only if their signature verifies under the sender's
-    /// known key.
+    /// Return the cached Appendix A message digest ONLY if `frame` matches the
+    /// exact stored wire bytes of the stored `CHECK` for its `(sender, time)`.
+    /// Performs no hashing, no parsing, and no signature verification.
     pub fn stored_check_digest(&self, frame: &[u8]) -> Option<Digest> {
         let chain = self.state.views[0].chain.encode();
-        let (time, sender, incoming_payload) =
-            super::sync::check_frame_header_and_payload(&chain, frame)?;
+        let (time, sender, _) = super::sync::check_frame_header_and_payload(&chain, frame)?;
         let &(idx, stored_digest) = self.check_frames.get(&(time, sender))?;
-        let stored = self.frames.get(idx)?;
-        if stored.as_slice() == frame {
-            return Some(stored_digest);
-        }
-        let (_, _, stored_payload) = super::sync::check_frame_header_and_payload(&chain, stored)?;
-        if stored_payload != incoming_payload {
-            return None;
-        }
-        let key = self.keys.get(&sender)?;
-        let parsed = ParsedFrame::parse(frame, &|bytes| {
-            self.prepared_coin_key(bytes) || (self.check)(bytes)
-        })
-        .ok()?;
-        self.record_sig_verify();
-        parsed.verify(key.as_ref()).ok()?;
-        Some(stored_digest)
+        self.frames
+            .get(idx)
+            .is_some_and(|stored| stored.as_slice() == frame)
+            .then_some(stored_digest)
+    }
+
+    /// Take the cached Appendix A message digest of a stored `CHECK` whose
+    /// signature was verified by the most recent `receive`/`receive_checked`
+    /// call (including valid re-signed duplicates from other signers without a
+    /// second parse or signature verification). Own `CHECK`s are never verified
+    /// by `receive_parsed` and match only via exact stored bytes above.
+    pub fn take_verified_check_digest(&mut self) -> Option<Digest> {
+        self.last_verified_check.take()
     }
 
     /// Appendix A message digests of all `CHECK`s currently stored in this engine.
@@ -4360,6 +4358,7 @@ impl<'a> SlotsEngine<'a> {
         frame: &[u8],
         parsed: ParsedFrame<'_>,
     ) -> Result<Vec<Outbound>, Error> {
+        self.last_verified_check = None;
         let msg = &parsed.message;
         if msg.chain != self.state.views[0].chain {
             return Err(Error::WrongChain);
@@ -4402,7 +4401,30 @@ impl<'a> SlotsEngine<'a> {
         if self.cross_slot_broadcast(&msg) || (msg.slot != 0 && !self.active(msg.slot)) {
             return Ok(Vec::new());
         }
-        self.stage(|engine| engine.authenticated(msg, frame))
+        let verified_check = match &msg.body {
+            MessageBody::Check { time, .. } => Some((*time, msg.sender)),
+            _ => None,
+        };
+        let out = self.stage(|engine| engine.authenticated(msg, frame))?;
+        if let Some((time, sender)) = verified_check {
+            let chain = self.state.views[0].chain.encode();
+            if let Some((&(idx, stored_digest), (_, _, incoming_payload))) = self
+                .check_frames
+                .get(&(time, sender))
+                .zip(super::sync::check_frame_header_and_payload(&chain, frame))
+            {
+                if let Some(stored) = self.frames.get(idx) {
+                    if stored.as_slice() == frame
+                        || super::sync::check_frame_header_and_payload(&chain, stored).is_some_and(
+                            |(_, _, stored_payload)| stored_payload == incoming_payload,
+                        )
+                    {
+                        self.last_verified_check = Some(stored_digest);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     // Match only actual waits and frozen decisions. Strong FINISH can
