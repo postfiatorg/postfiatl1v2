@@ -852,6 +852,19 @@ impl<'a> CobaltV2Transport<'a> {
         self.peers.get(&addr).map(|p| p.id)
     }
 
+    /// Opaque identity token for the currently active connection at `addr`.
+    /// Changes on every disconnect/reconnect or connection replacement, even
+    /// when a peer reconnects on the same `SocketAddr`.
+    pub fn connection_token(&self, addr: SocketAddr) -> Option<Arc<()>> {
+        self.peers.get(&addr).map(|p| p.connection.clone())
+    }
+
+    pub fn same_connection(&self, addr: SocketAddr, token: &Arc<()>) -> bool {
+        self.peers
+            .get(&addr)
+            .is_some_and(|p| Arc::ptr_eq(&p.connection, token))
+    }
+
     /// For cancellation only. A pending identity is not an authenticated peer.
     pub fn connection_id(&self, addr: SocketAddr) -> Option<ValidatorId> {
         self.peer_id(addr)

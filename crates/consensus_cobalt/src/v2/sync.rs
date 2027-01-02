@@ -7,7 +7,7 @@ use crate::v2::wire::{
     check_cobalt_coin_key, CheckCoinKey, CheckedFrame, Digest, DontHaveRequest, Error, Message,
     MessageBody, ParsedFrame, PublicKey, SignedTrustView, ValidatorId, Value, MAX_MESSAGE_BYTES,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use MessageBody::*;
 
@@ -263,6 +263,44 @@ pub(crate) fn stored_frame_position(
         _ => return Err(Error::InvalidValueSet),
     };
     Ok(after.then_some(pos))
+}
+
+/// Extract `(time, sender, payload)` for a well-framed signed `CHECK`
+/// belonging to `chain` without hashing the payload.
+pub(super) fn check_frame_header_and_payload<'a>(
+    chain: &[u8],
+    frame: &'a [u8],
+) -> Option<(u64, ValidatorId, &'a [u8])> {
+    let prefix = frame.get(..4)?;
+    let declared = u32::from_be_bytes(prefix.try_into().unwrap()) as usize;
+    if declared > MAX_MESSAGE_BYTES || declared != frame.len() - 4 {
+        return None;
+    }
+    let payload = frame.get(4..).and_then(|b| {
+        b.len()
+            .checked_sub(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES)
+            .map(|n| &b[..n])
+    })?;
+    let header = payload.strip_prefix(chain)?;
+    if header.len() < 49 || header[32..40] != [0; 8] || header[40] != 4 {
+        return None;
+    }
+    let sender = ValidatorId(header[..32].try_into().unwrap());
+    let time = u64::from_be_bytes(header[41..49].try_into().unwrap());
+    Some((time, sender, payload))
+}
+
+/// Extract `(time, sender, message_digest)` for a well-framed signed `CHECK`
+/// belonging to `chain`, using the Appendix A message digest (`Message` with
+/// tag, without length prefix or signature).
+pub(super) fn check_frame_parts(chain: &[u8], frame: &[u8]) -> Option<(u64, ValidatorId, Digest)> {
+    let (time, sender, payload) = check_frame_header_and_payload(chain, frame)?;
+    Some((time, sender, Digest::message_payload(payload)))
+}
+
+/// Appendix A message digest of a well-framed signed `CHECK` belonging to `chain`.
+pub fn check_frame_digest(chain: &[u8], frame: &[u8]) -> Option<Digest> {
+    check_frame_parts(chain, frame).map(|(_, _, d)| d)
 }
 
 // Both ends apply the same ordered range. A mark need not still be present
@@ -705,22 +743,68 @@ impl<'a> SlotsEngine<'a> {
         request: &Message,
         portion_max_bytes: usize,
     ) -> Result<Vec<Outbound>, Error> {
+        self.answer_get_messages_with_limit_omitting_checks(
+            request,
+            portion_max_bytes,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Appendix A (`GET-MESSAGES`): answer a previously authenticated request,
+    /// leaving out stored `CHECK`s whose Appendix A message digest appears in
+    /// `omit_checks` when `Start` is `0` or `1`. `Start = 2` always includes them.
+    pub fn answer_get_messages_with_limit_omitting_checks(
+        &self,
+        request: &Message,
+        portion_max_bytes: usize,
+        omit_checks: &BTreeSet<Digest>,
+    ) -> Result<Vec<Outbound>, Error> {
         if request.chain != self.state.views[0].chain {
             return Err(Error::WrongChain);
         }
-        if !matches!(request.body, GetMessages { .. }) {
+        let GetMessages {
+            first_time,
+            senders,
+            start,
+            mark,
+            ..
+        } = &request.body
+        else {
             return Err(Error::UnsupportedType(request.body.type_code()));
-        }
+        };
         let request_digest = request.digest()?;
         let limit = portion_max_bytes.min(MAX_MESSAGE_BYTES);
         let chain = self.state.views[0].chain.encode();
         let mut ordered = BTreeMap::new();
         let mut bytes = 0;
         let mut omitted = None;
-        for frame in &self.frames {
-            let Some(pos) = stored_frame_position(request, self.owner(), &chain, frame)? else {
+        for (frame_idx, frame) in self.frames.iter().enumerate() {
+            // Fast path for stored CHECKs: reuse the cached Appendix A message
+            // digest from `check_frames` so omitted or repeated large CHECKs do
+            // not re-hash multi-megabyte payloads on every GET-MESSAGES poll.
+            let pos = if let Some(cached) = self.cached_check_position(
+                frame_idx,
+                frame,
+                &chain,
+                *first_time,
+                senders,
+                *start,
+                *mark,
+            ) {
+                cached
+            } else {
+                stored_frame_position(request, self.owner(), &chain, frame)?
+            };
+            let Some(pos) = pos else {
                 continue;
             };
+            if *start != 2 {
+                if let Position::Check(_, digest) = pos {
+                    if omit_checks.contains(&digest) {
+                        continue;
+                    }
+                }
+            }
             // Keep the earliest contiguous prefix only. Once a tail item is
             // removed, later insertions must not jump over it.
             if omitted.is_some_and(|first| pos >= first) {
@@ -749,6 +833,37 @@ impl<'a> SlotsEngine<'a> {
             frame: frame.clone(),
         }));
         Ok(out)
+    }
+
+    fn cached_check_position(
+        &self,
+        frame_idx: usize,
+        frame: &[u8],
+        chain: &[u8],
+        first_time: u64,
+        senders: &[ValidatorId],
+        start: u8,
+        mark: Digest,
+    ) -> Option<Option<Position>> {
+        if start > 2 {
+            return None;
+        }
+        let (time, sender, _) = check_frame_header_and_payload(chain, frame)?;
+        let &(idx, digest) = self.check_frames.get(&(time, sender))?;
+        if idx != frame_idx {
+            return None;
+        }
+        if sender != self.owner() && senders.binary_search(&sender).is_err() {
+            return Some(None);
+        }
+        if time < first_time {
+            return Some(None);
+        }
+        let pos = Position::Check(time, digest);
+        if start == 2 && pos <= Position::Check(first_time, mark) {
+            return Some(None);
+        }
+        Some(Some(pos))
     }
 
     pub fn get_amendment_request(&self, digest: Digest) -> Result<Vec<u8>, Error> {
@@ -795,6 +910,17 @@ impl<'a> SlotsEngine<'a> {
         key: &PublicKey,
         limit: usize,
     ) -> Result<Vec<Outbound>, Error> {
+        self.receive_request_with_limit_omitting_checks(frame, peer, key, limit, &BTreeSet::new())
+    }
+
+    pub fn receive_request_with_limit_omitting_checks(
+        &mut self,
+        frame: &[u8],
+        peer: ValidatorId,
+        key: &PublicKey,
+        limit: usize,
+        omit_checks: &BTreeSet<Digest>,
+    ) -> Result<Vec<Outbound>, Error> {
         self.record_parsed_frame();
         let parsed = ParsedFrame::parse(frame, self.check)?;
         let msg = &parsed.message;
@@ -809,7 +935,7 @@ impl<'a> SlotsEngine<'a> {
         }
         if matches!(msg.body, GetMessages { .. }) {
             parsed.verify(key)?;
-            return self.answer_get_messages_with_limit(msg, limit);
+            return self.answer_get_messages_with_limit_omitting_checks(msg, limit, omit_checks);
         }
         self.receive_sync(parsed, Some(key))
     }
@@ -1426,7 +1552,7 @@ impl<'a> SlotsEngine<'a> {
                         needs_rebuild = true;
                         break;
                     }
-                    let idx = *self
+                    let &(idx, _) = self
                         .check_frames
                         .get(&(time, sender))
                         .ok_or(Error::InconsistentLog)?;
@@ -1611,13 +1737,13 @@ impl<'a> SlotsEngine<'a> {
         {
             let (time, senders) = self.checks.pop_first().unwrap();
             for sender in senders.into_keys() {
-                if let Some(idx) = self.check_frames.remove(&(time, sender)) {
+                if let Some((idx, _)) = self.check_frames.remove(&(time, sender)) {
                     dropped_sender_by_idx.insert(idx, sender);
                 }
             }
         }
         debug_assert_eq!(dropped_sender_by_idx.len(), dropped_indices.len());
-        for idx in self.check_frames.values_mut() {
+        for (idx, _) in self.check_frames.values_mut() {
             *idx -= dropped_indices.partition_point(|&d| d < *idx);
         }
 

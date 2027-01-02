@@ -989,7 +989,7 @@ pub struct SlotsEngine<'a> {
     non_tail_revision: u64,
     checks: BTreeMap<u64, Checks>,
     // Exact frame index in `self.frames` for each stored CHECK, mirroring `self.checks`.
-    check_frames: BTreeMap<(u64, ValidatorId), usize>,
+    check_frames: BTreeMap<(u64, ValidatorId), (usize, Digest)>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
     fetched_amendments: usize,
     prune_amendments_dirty: bool,
@@ -1904,7 +1904,7 @@ impl<'a> SlotsEngine<'a> {
         for (&t, senders) in &self.checks {
             for &sender in senders.keys() {
                 expected_check_keys.insert((t, sender));
-                let idx = *self
+                let &(idx, digest) = self
                     .check_frames
                     .get(&(t, sender))
                     .expect("check_frames must contain every key in checks");
@@ -1913,6 +1913,13 @@ impl<'a> SlotsEngine<'a> {
                     .message;
                 assert_eq!(msg.sender, sender);
                 assert!(matches!(msg.body, MessageBody::Check { time, .. } if time == t));
+                assert_eq!(
+                    super::sync::check_frame_digest(
+                        &self.state.views[0].chain.encode(),
+                        &self.frames[idx]
+                    ),
+                    Some(digest)
+                );
             }
         }
         assert_eq!(
@@ -1931,11 +1938,48 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub(crate) fn has_stored_check(&self, time: u64, sender: ValidatorId, frame: &[u8]) -> bool {
-        self.check_frames.get(&(time, sender)).is_some_and(|&idx| {
-            self.frames
-                .get(idx)
-                .is_some_and(|stored| stored.as_slice() == frame)
+        self.check_frames
+            .get(&(time, sender))
+            .is_some_and(|&(idx, _)| {
+                self.frames
+                    .get(idx)
+                    .is_some_and(|stored| stored.as_slice() == frame)
+            })
+    }
+
+    /// Return the Appendix A message digest if `frame` is an authentic `CHECK`
+    /// matching the stored `CHECK` for its `(sender, time)` in this engine.
+    ///
+    /// Exact matches against the already-verified stored frame return the cached
+    /// digest without re-hashing or re-verifying. Re-signed frames with the same
+    /// payload are accepted only if their signature verifies under the sender's
+    /// known key.
+    pub fn stored_check_digest(&self, frame: &[u8]) -> Option<Digest> {
+        let chain = self.state.views[0].chain.encode();
+        let (time, sender, incoming_payload) =
+            super::sync::check_frame_header_and_payload(&chain, frame)?;
+        let &(idx, stored_digest) = self.check_frames.get(&(time, sender))?;
+        let stored = self.frames.get(idx)?;
+        if stored.as_slice() == frame {
+            return Some(stored_digest);
+        }
+        let (_, _, stored_payload) = super::sync::check_frame_header_and_payload(&chain, stored)?;
+        if stored_payload != incoming_payload {
+            return None;
+        }
+        let key = self.keys.get(&sender)?;
+        let parsed = ParsedFrame::parse(frame, &|bytes| {
+            self.prepared_coin_key(bytes) || (self.check)(bytes)
         })
+        .ok()?;
+        self.record_sig_verify();
+        parsed.verify(key.as_ref()).ok()?;
+        Some(stored_digest)
+    }
+
+    /// Appendix A message digests of all `CHECK`s currently stored in this engine.
+    pub fn stored_check_digests(&self) -> BTreeSet<Digest> {
+        self.check_frames.values().map(|&(_, d)| d).collect()
     }
 
     pub fn stored_coins(&self) -> BTreeMap<u64, ValueCoins> {
@@ -3129,10 +3173,13 @@ impl<'a> SlotsEngine<'a> {
                         pairs: pairs.clone(),
                     },
                 )?;
+                let chain = engine.state.views[0].chain.encode();
+                let digest = super::sync::check_frame_digest(&chain, &send.frame)
+                    .ok_or(Error::InconsistentLog)?;
                 let frame_index = engine.frames.len();
                 engine.frames.push(send.frame.clone());
                 out.push(send);
-                engine.record_check(engine.owner(), time, &pairs, frame_index, false)?;
+                engine.record_check(engine.owner(), time, &pairs, frame_index, digest, false)?;
                 engine.evaluate_check(time, &pairs, &mut out)?;
                 next = time.checked_add(CHECK_INTERVAL_MS);
             }
@@ -3147,6 +3194,7 @@ impl<'a> SlotsEngine<'a> {
         time: u64,
         pairs: &[Pair],
         frame_index: usize,
+        digest: Digest,
         restoring: bool,
     ) -> Result<bool, Error> {
         let created_time = !self.checks.contains_key(&time);
@@ -3158,7 +3206,8 @@ impl<'a> SlotsEngine<'a> {
             return Ok(false);
         }
         checks.insert(sender, pairs.into());
-        self.check_frames.insert((time, sender), frame_index);
+        self.check_frames
+            .insert((time, sender), (frame_index, digest));
         self.push_undo(StageOp::CheckInsert {
             time,
             sender,
@@ -4419,8 +4468,10 @@ impl<'a> SlotsEngine<'a> {
                 self.advance_prefix(&mut out)?;
             }
             Check { time, pairs } => {
+                let chain = self.state.views[0].chain.encode();
+                let digest = super::sync::check_frame_digest(&chain, frame).ok_or(Error::Length)?;
                 let frame_index = self.frames.len();
-                if !self.record_check(sender, *time, pairs, frame_index, false)? {
+                if !self.record_check(sender, *time, pairs, frame_index, digest, false)? {
                     return Ok(out);
                 }
                 self.frames.push(frame.to_vec());
@@ -4871,7 +4922,7 @@ impl<'a> SlotsEngine<'a> {
         }
         if !dropped_coin_indices.is_empty() {
             engine.frames.retain(|f| !f.is_empty());
-            for idx in engine.check_frames.values_mut() {
+            for (idx, _) in engine.check_frames.values_mut() {
                 *idx -= dropped_coin_indices.partition_point(|&d| d < *idx);
             }
         }
@@ -4993,7 +5044,8 @@ impl<'a> SlotsEngine<'a> {
                 Ok(true)
             }
             Check { time, pairs } => {
-                if !self.record_check(sender, *time, pairs, frame_index, true)? {
+                let digest = msg.digest()?;
+                if !self.record_check(sender, *time, pairs, frame_index, digest, true)? {
                     return Ok(false);
                 }
                 store

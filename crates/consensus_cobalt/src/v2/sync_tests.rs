@@ -2236,3 +2236,125 @@ fn dropping_last_non_empty_check_compacts_orphaned_fetched_amendment() {
     assert!(!restored2.stored_messages().contains(&own_check));
     assert!(!restored2.stored_messages().contains(&orphan));
 }
+
+#[test]
+fn answer_get_messages_omits_remembered_checks_on_start_0_and_1_and_keys_by_digest() {
+    let mut n = node(0, uniform(0));
+    let a1 = fee(1, START, 1);
+    let d1 = a1.digest().unwrap();
+    n.propose(a1.clone()).unwrap();
+    let init_frame = n.stored_messages()[0].clone();
+    let init_msg = ParsedFrame::parse(&init_frame, &|_| true).unwrap().message;
+    let init_digest = init_msg.digest().unwrap();
+
+    // Emit own CHECK at STEP (stored as CHECK_B) and also receive peer 1's CHECK at STEP.
+    let own_sends = n.tick(STEP).unwrap();
+    let own_check = own_sends
+        .iter()
+        .find(|o| o.recipient.is_none())
+        .unwrap()
+        .frame
+        .clone();
+    let own_digest = n.stored_check_digest(&own_check).unwrap();
+
+    let peer1_check = frame(
+        1,
+        0,
+        Check {
+            time: STEP,
+            pairs: vec![(1, d1)],
+        },
+    );
+    n.receive(&peer1_check).unwrap();
+    let peer1_digest = n.stored_check_digest(&peer1_check).unwrap();
+
+    // Construct a distinct equivocating CHECK_A for the SAME (peer 1, STEP) with empty pairs.
+    let equivocating_peer1_check = frame(
+        1,
+        0,
+        Check {
+            time: STEP,
+            pairs: vec![],
+        },
+    );
+    let equivocating_digest =
+        crate::v2::sync::check_frame_digest(&chain().encode(), &equivocating_peer1_check).unwrap();
+    assert_ne!(equivocating_digest, peer1_digest);
+    // Equivocating CHECK is NOT stored, so stored_check_digest returns None.
+    assert_eq!(n.stored_check_digest(&equivocating_peer1_check), None);
+
+    let senders = vec![six().ids[1]];
+    let make_req = |start: u8, first_slot: u64, mark: Digest| Message {
+        chain: chain(),
+        sender: six().ids[2],
+        slot: 0,
+        body: GetMessages {
+            first_slot,
+            first_time: STEP,
+            senders: senders.clone(),
+            start,
+            mark,
+        },
+    };
+    let limit = crate::v2::wire::MAX_MESSAGE_BYTES;
+
+    // 1. Start = 0 with both stored CHECK digests omitted leaves out both CHECKs but keeps slot 1 INIT.
+    let omit_both = BTreeSet::from([own_digest, peer1_digest]);
+    let ans0 = n
+        .answer_get_messages_with_limit_omitting_checks(
+            &make_req(0, 1, Digest([0; 48])),
+            limit,
+            &omit_both,
+        )
+        .unwrap();
+    assert!(!ans0
+        .iter()
+        .any(|o| o.frame == own_check || o.frame == peer1_check));
+    assert!(ans0.iter().any(|o| o.frame == init_frame));
+
+    // 2. Start = 1 resuming after slot 1 INIT with both CHECK digests omitted returns empty PORTION.
+    let ans1 = n
+        .answer_get_messages_with_limit_omitting_checks(
+            &make_req(1, 1, init_digest),
+            limit,
+            &omit_both,
+        )
+        .unwrap();
+    assert_eq!(ans1.len(), 1);
+    assert!(!ans1
+        .iter()
+        .any(|o| o.frame == own_check || o.frame == peer1_check));
+
+    // 3. Start = 2 ALWAYS includes remembered CHECKs even when in omit_both.
+    let ans2 = n
+        .answer_get_messages_with_limit_omitting_checks(
+            &make_req(2, 1, Digest([0; 48])),
+            limit,
+            &omit_both,
+        )
+        .unwrap();
+    assert!(ans2.iter().any(|o| o.frame == own_check));
+    assert!(ans2.iter().any(|o| o.frame == peer1_check));
+
+    // 4. Keyed strictly by digest, NOT (sender, T): omitting equivocating_digest (D_A)
+    //    must STILL deliver stored peer1_check (D_B) on Start = 0 and Start = 1.
+    let omit_equiv = BTreeSet::from([own_digest, equivocating_digest]);
+    let ans0_equiv = n
+        .answer_get_messages_with_limit_omitting_checks(
+            &make_req(0, 1, Digest([0; 48])),
+            limit,
+            &omit_equiv,
+        )
+        .unwrap();
+    assert!(!ans0_equiv.iter().any(|o| o.frame == own_check));
+    assert!(ans0_equiv.iter().any(|o| o.frame == peer1_check));
+    let ans1_equiv = n
+        .answer_get_messages_with_limit_omitting_checks(
+            &make_req(1, 1, init_digest),
+            limit,
+            &omit_equiv,
+        )
+        .unwrap();
+    assert_eq!(ans1_equiv.len(), 2);
+    assert_eq!(ans1_equiv[1].frame, peer1_check);
+}
