@@ -16,6 +16,9 @@ pub(super) fn rpc_dispatch_error_response_parts(error: &str) -> (&'static str, &
     if let Some(code) = postfiat_node::recipient_address_error_code(error) {
         return (code, error);
     }
+    if let Some(code) = postfiat_node::reader_address_error_code(error) {
+        return (code, error);
+    }
     if let Some(code) = postfiat_node::fastpay_recovery_committee_error_code(error) {
         return (code, error);
     }
@@ -35,9 +38,7 @@ pub(super) fn account_rpc_result(
 ) -> Result<serde_json::Value, String> {
     let mut result = serde_json::to_value(account)
         .map_err(|error| format!("rpc account serialization failed: {error}"))?;
-    let checksummed = postfiat_crypto_provider::is_canonical_address(&account.address)
-        .then(|| postfiat_crypto_provider::checksum_address(&account.address).ok())
-        .flatten();
+    let checksummed = postfiat_node::checksummed_display_address(&account.address);
     if let (Some(object), Some(checksummed)) = (result.as_object_mut(), checksummed) {
         object.insert(
             "address_checksummed".to_string(),

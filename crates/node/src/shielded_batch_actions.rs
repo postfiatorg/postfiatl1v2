@@ -2103,9 +2103,10 @@ pub fn apply_shielded_batch_with_replay(
 }
 
 pub fn shield_scan(options: NodeOptions, owner: &str) -> io::Result<Vec<ShieldedNote>> {
+    let owner = normalize_reader_address("owner", owner)?;
     let store = NodeStore::new(options.data_dir);
     let shielded = store.read_shielded()?;
-    Ok(scan_owner(&shielded, owner))
+    Ok(scan_owner(&shielded, &owner))
 }
 
 pub fn shield_disclose(options: NodeOptions, note_id: &str) -> io::Result<ShieldedDisclosure> {

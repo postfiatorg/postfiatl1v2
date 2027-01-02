@@ -3123,7 +3123,11 @@ pub(super) fn quoted_account_scheme(
     genesis.account_signature_scheme(root)
 }
 
-pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<TransferFeeQuoteReport> {
+pub fn transfer_fee_quote(
+    mut options: TransferFeeQuoteOptions,
+) -> io::Result<TransferFeeQuoteReport> {
+    options.from = normalize_reader_address("from", &options.from)?;
+    options.to = normalize_reader_address("to", &options.to)?;
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
@@ -3412,7 +3416,8 @@ pub(super) fn check_asset_json_size(data_dir: &Path, len: usize, label: &str) ->
     Ok(())
 }
 
-pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
+pub fn asset_fee_quote(mut options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
+    options.source = normalize_reader_address("source", &options.source)?;
     check_asset_json_size(
         &options.data_dir,
         options.operation_json.len(),
@@ -3728,7 +3733,8 @@ fn export_above_released_message(
     ))
 }
 
-pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQuoteReport> {
+pub fn escrow_fee_quote(mut options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQuoteReport> {
+    options.source = normalize_reader_address("source", &options.source)?;
     if options.operation_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -3882,7 +3888,8 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
     })
 }
 
-pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteReport> {
+pub fn nft_fee_quote(mut options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteReport> {
+    options.source = normalize_reader_address("source", &options.source)?;
     if options.operation_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -4061,7 +4068,8 @@ pub(super) fn normalize_nft_fee_quote_operation(
     }
 }
 
-pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuoteReport> {
+pub fn offer_fee_quote(mut options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuoteReport> {
+    options.source = normalize_reader_address("source", &options.source)?;
     if options.operation_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -4253,8 +4261,13 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
 }
 
 pub fn atomic_settlement_template(
-    options: AtomicSettlementTemplateOptions,
+    mut options: AtomicSettlementTemplateOptions,
 ) -> io::Result<AtomicSettlementTemplateReport> {
+    options.left_owner = normalize_reader_address("left_owner", &options.left_owner)?;
+    options.left_recipient = normalize_reader_address("left_recipient", &options.left_recipient)?;
+    options.right_owner = normalize_reader_address("right_owner", &options.right_owner)?;
+    options.right_recipient =
+        normalize_reader_address("right_recipient", &options.right_recipient)?;
     let data_dir = options.data_dir.clone();
     let left_operation =
         EscrowTransactionOperation::EscrowCreate(postfiat_types::EscrowCreateOperation {
@@ -5061,11 +5074,9 @@ pub fn fx_fix_quote(options: FxFixQuoteOptions) -> io::Result<FxFixQuoteReport> 
     })
 }
 
-pub fn account_lines(options: AccountLinesOptions) -> io::Result<AccountLinesReport> {
-    validate_query_text_field("account", &options.account)?;
-    if let Some(issuer) = options.issuer.as_ref() {
-        validate_query_text_field("issuer", issuer)?;
-    }
+pub fn account_lines(mut options: AccountLinesOptions) -> io::Result<AccountLinesReport> {
+    options.account = normalize_reader_address("account", &options.account)?;
+    options.issuer = normalize_optional_reader_address("issuer", options.issuer)?;
     if let Some(asset_id) = options.asset_id.as_ref() {
         validate_issued_asset_query_id("asset_id", asset_id)?;
     }
@@ -5100,8 +5111,8 @@ pub fn account_lines(options: AccountLinesOptions) -> io::Result<AccountLinesRep
     })
 }
 
-pub fn account_assets(options: AccountAssetsOptions) -> io::Result<AccountAssetsReport> {
-    validate_query_text_field("account", &options.account)?;
+pub fn account_assets(mut options: AccountAssetsOptions) -> io::Result<AccountAssetsReport> {
+    options.account = normalize_reader_address("account", &options.account)?;
     if let Some(asset_id) = options.asset_id.as_ref() {
         validate_issued_asset_query_id("asset_id", asset_id)?;
     }
@@ -5565,8 +5576,8 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
     Ok(report)
 }
 
-pub fn issuer_assets(options: IssuerAssetsOptions) -> io::Result<IssuerAssetsReport> {
-    validate_query_text_field("issuer", &options.issuer)?;
+pub fn issuer_assets(mut options: IssuerAssetsOptions) -> io::Result<IssuerAssetsReport> {
+    options.issuer = normalize_reader_address("issuer", &options.issuer)?;
     let limit = bounded_read_query_limit(options.limit, "issuer_assets")?;
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
@@ -5625,8 +5636,8 @@ pub fn escrow_info(options: EscrowInfoOptions) -> io::Result<EscrowInfoReport> {
     })
 }
 
-pub fn account_escrows(options: AccountEscrowsOptions) -> io::Result<AccountEscrowsReport> {
-    validate_query_text_field("account", &options.account)?;
+pub fn account_escrows(mut options: AccountEscrowsOptions) -> io::Result<AccountEscrowsReport> {
+    options.account = normalize_reader_address("account", &options.account)?;
     validate_escrow_role_filter(options.role.as_deref())?;
     validate_escrow_state_filter(options.state.as_deref())?;
     let limit = bounded_read_query_limit(options.limit, "account_escrows")?;
@@ -5725,8 +5736,8 @@ fn bounded_nft_page_limit(limit: Option<usize>) -> io::Result<usize> {
     Ok(effective.min(postfiat_types::MAX_NFT_RPC_PAGE_LIMIT))
 }
 
-pub fn account_nfts(options: AccountNftsOptions) -> io::Result<AccountNftsReport> {
-    validate_query_text_field("account", &options.account)?;
+pub fn account_nfts(mut options: AccountNftsOptions) -> io::Result<AccountNftsReport> {
+    options.account = normalize_reader_address("account", &options.account)?;
     if let Some(cursor) = options.cursor.as_deref() {
         validate_nft_cursor_hex(cursor)?;
     }
@@ -5766,8 +5777,8 @@ pub fn account_nfts(options: AccountNftsOptions) -> io::Result<AccountNftsReport
     })
 }
 
-pub fn issuer_nfts(options: IssuerNftsOptions) -> io::Result<IssuerNftsReport> {
-    validate_query_text_field("issuer", &options.issuer)?;
+pub fn issuer_nfts(mut options: IssuerNftsOptions) -> io::Result<IssuerNftsReport> {
+    options.issuer = normalize_reader_address("issuer", &options.issuer)?;
     if let Some(collection_id) = options.collection_id.as_ref() {
         validate_nft_collection_query_id(collection_id)?;
     }
@@ -6001,9 +6012,9 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
 }
 
 pub fn account_bridge_holds(
-    options: AccountBridgeHoldsOptions,
+    mut options: AccountBridgeHoldsOptions,
 ) -> io::Result<AccountBridgeHoldsReport> {
-    validate_query_text_field("recipient", &options.recipient)?;
+    options.recipient = normalize_reader_address("recipient", &options.recipient)?;
     if let Some(asset_id) = options.asset_id.as_deref() {
         validate_query_text_field("asset_id", asset_id)?;
     }
@@ -6112,8 +6123,8 @@ pub fn offer_info(options: OfferInfoOptions) -> io::Result<OfferInfoReport> {
     })
 }
 
-pub fn account_offers(options: AccountOffersOptions) -> io::Result<AccountOffersReport> {
-    validate_query_text_field("account", &options.account)?;
+pub fn account_offers(mut options: AccountOffersOptions) -> io::Result<AccountOffersReport> {
+    options.account = normalize_reader_address("account", &options.account)?;
     validate_offer_state_filter(options.state.as_deref())?;
     let limit = bounded_read_query_limit(options.limit, "account_offers")?;
     let store = NodeStore::new(&options.data_dir);

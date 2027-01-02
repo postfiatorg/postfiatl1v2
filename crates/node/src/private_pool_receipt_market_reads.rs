@@ -176,16 +176,9 @@ fn final_row(record: &PrivateActionRecord, token_height: u64) -> Option<PrivateP
 /// the token's height, ordered by inclusion height (the received height for
 /// a batch refused before inclusion) and then intent id.
 pub fn private_pool_receipts(
-    options: PrivatePoolReceiptsOptions,
+    mut options: PrivatePoolReceiptsOptions,
 ) -> io::Result<PrivatePoolReceiptsReport> {
-    if let Some(address) = options.address.as_deref() {
-        if !postfiat_crypto_provider::is_canonical_address(address) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "address must be a canonical lowercase PFTL address",
-            ));
-        }
-    }
+    options.address = normalize_optional_strict_reader_address("address", options.address)?;
     if let Some(scope) = options.session_scope.as_deref() {
         if scope.is_empty() || scope.len() > MAX_TEXT_FIELD_BYTES {
             return Err(io::Error::new(

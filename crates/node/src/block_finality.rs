@@ -510,7 +510,8 @@ pub fn blocks(options: BlockQueryOptions) -> io::Result<Vec<BlockRecord>> {
     store.read_blocks_window(options.from_height, limit)
 }
 
-pub fn account_tx(options: AccountTxQueryOptions) -> io::Result<AccountTxReport> {
+pub fn account_tx(mut options: AccountTxQueryOptions) -> io::Result<AccountTxReport> {
+    options.address = normalize_reader_address("address", &options.address)?;
     validate_account_tx_query(&options)?;
     let scan_limit = bounded_read_query_limit(options.limit, "account_tx")?;
     let store = NodeStore::new(&options.data_dir);

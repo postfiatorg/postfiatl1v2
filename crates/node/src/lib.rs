@@ -326,6 +326,13 @@ mod private_action_admission;
 pub use private_action_admission::*;
 mod private_readiness_read;
 pub use private_readiness_read::*;
+mod reader_address;
+pub use reader_address::{
+    checksummed_display_address, normalize_optional_reader_address,
+    normalize_optional_strict_reader_address, normalize_reader_address,
+    normalize_strict_reader_address, reader_address_error_code,
+    INVALID_READER_ADDRESS_CHECKSUM_CODE, INVALID_READER_ADDRESS_CODE,
+};
 /// Maximum escaped batch string accepted in a fresh validator proposal or prepare vote.
 pub const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 pub const MAX_NODE_TRANSPORT_FRAME_BYTES: u64 = 4 * 1024 * 1024;

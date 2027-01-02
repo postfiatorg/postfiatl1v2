@@ -154,8 +154,20 @@ fn validate_atomic_swap_quote_asset(
 }
 
 pub fn atomic_swap_fee_quote(
-    options: AtomicSwapFeeQuoteOptions,
+    mut options: AtomicSwapFeeQuoteOptions,
 ) -> io::Result<AtomicSwapFeeQuoteReport> {
+    options.leg_0.owner = normalize_reader_address("leg_0_owner", &options.leg_0.owner)?;
+    options.leg_0.recipient =
+        normalize_reader_address("leg_0_recipient", &options.leg_0.recipient)?;
+    if !options.leg_0.issuer.is_empty() {
+        options.leg_0.issuer = normalize_reader_address("leg_0_issuer", &options.leg_0.issuer)?;
+    }
+    options.leg_1.owner = normalize_reader_address("leg_1_owner", &options.leg_1.owner)?;
+    options.leg_1.recipient =
+        normalize_reader_address("leg_1_recipient", &options.leg_1.recipient)?;
+    if !options.leg_1.issuer.is_empty() {
+        options.leg_1.issuer = normalize_reader_address("leg_1_issuer", &options.leg_1.issuer)?;
+    }
     let store = NodeStore::new(&options.data_dir);
     let (parent, genesis, ledger, mempool) = retry_admission_version(|| {
         let _lease = store.transactional_store_lease()?;
