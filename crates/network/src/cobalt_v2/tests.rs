@@ -5111,3 +5111,64 @@ fn disconnected_member_carryover_allowance_updates_when_k_changes() {
     }
     assert_eq!(recv.peers[&m1_grown_addr].charges.score, 897_500);
 }
+
+#[test]
+fn merge_retired_onto_existing_stranger_ip_keeps_max_score_and_later_seen() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    cfg.charges.drop_threshold = 512;
+    let mut table = StrangerCharges::new(cfg.charges);
+
+    let t0 = Instant::now();
+    let t_later = t0 + Duration::from_secs(30);
+    let make = |score: u128, ms: u64| {
+        let mut t = PeerChargeTracker::new(cfg.charges);
+        t.last_ms = ms;
+        t.score = score;
+        t
+    };
+
+    // Case A: existing IP entry has LOWER score (100_000) and LATER `seen` (t_later);
+    // retired member has HIGHER score (300_000) and OLDER `carried_seen` (t0).
+    // Merge must keep higher score 300_000 AND later `seen = t_later` (never wind `seen` back).
+    let ip_a = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 1));
+    table.insert_or_replace(ip_a, make(100_000, 30_000), t_later, t_later, 30_000);
+    table.merge_retired(ip_a, make(300_000, 30_000), t0, t_later, 30_000);
+    let (merged_a, seen_a) = table.get_raw(&ip_a).unwrap();
+    assert_eq!(merged_a.score, 300_000);
+    assert_eq!(
+        seen_a, t_later,
+        "merge_retired must keep later `seen` when existing score is lower"
+    );
+
+    // Case B: existing IP entry has EQUAL score (200_000) and LATER `seen` (t_later);
+    // retired member has EQUAL score (200_000) and OLDER `carried_seen` (t0).
+    let ip_b = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 2));
+    table.insert_or_replace(ip_b, make(200_000, 30_000), t_later, t_later, 30_000);
+    table.merge_retired(ip_b, make(200_000, 30_000), t0, t_later, 30_000);
+    let (merged_b, seen_b) = table.get_raw(&ip_b).unwrap();
+    assert_eq!(merged_b.score, 200_000);
+    assert_eq!(
+        seen_b, t_later,
+        "merge_retired must keep later `seen` when existing score is equal"
+    );
+
+    // Case C: existing IP entry has HIGHER score (400_000) and OLDER `seen` (t0);
+    // retired member has LOWER score (100_000) and LATER `carried_seen` (t_later).
+    let ip_c = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 3));
+    table.insert_or_replace(ip_c, make(400_000, 0), t0, t0, 0);
+    table.merge_retired(ip_c, make(100_000, 30_000), t_later, t_later, 30_000);
+    let (merged_c, seen_c) = table.get_raw(&ip_c).unwrap();
+    assert_eq!(merged_c.score, 400_000);
+    assert_eq!(
+        seen_c, t_later,
+        "merge_retired must keep later `seen` when existing score is higher"
+    );
+
+    // At t0 + 60s (t_later + 30s), all three entries remain alive because all kept `t_later`.
+    table.prune(t0 + Duration::from_secs(60), 60_000);
+    assert!(table.contains_key(&ip_a));
+    assert!(table.contains_key(&ip_b));
+    assert!(table.contains_key(&ip_c));
+    table.debug_check_invariants();
+}

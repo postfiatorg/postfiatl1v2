@@ -1966,6 +1966,27 @@ impl<'a> SlotsEngine<'a> {
             .then_some(stored_digest)
     }
 
+    /// Return true if `frame` is a `CHECK` whose unsigned payload bytes match
+    /// the stored `CHECK` for its `(time, sender)` without hashing or verifying
+    /// the signature. Used for stranger duplicate charging when `receive_parsed`
+    /// returns early without a verified digest; never used to remember digests
+    /// for `GET-MESSAGES` omission.
+    pub fn has_stored_check_payload(&self, frame: &[u8]) -> bool {
+        let chain = self.state.views[0].chain.encode();
+        let Some((time, sender, incoming_payload)) =
+            super::sync::check_frame_header_and_payload(&chain, frame)
+        else {
+            return false;
+        };
+        let Some(&(idx, _)) = self.check_frames.get(&(time, sender)) else {
+            return false;
+        };
+        self.frames.get(idx).is_some_and(|stored| {
+            super::sync::check_frame_header_and_payload(&chain, stored)
+                .is_some_and(|(_, _, stored_payload)| stored_payload == incoming_payload)
+        })
+    }
+
     /// Take the cached Appendix A message digest of a stored `CHECK` whose
     /// signature was verified by the most recent `receive`/`receive_checked`
     /// call (including valid re-signed duplicates from other signers without a

@@ -743,8 +743,8 @@ impl StrangerCharges {
         if let Some((existing, existing_seen)) = self.get_decayed(ip, now, ms) {
             if existing.score > charges.score {
                 charges.score = existing.score;
-                seen = existing_seen;
             }
+            seen = seen.max(existing_seen);
         }
         self.insert_or_replace(ip, charges, seen, now, ms);
     }
