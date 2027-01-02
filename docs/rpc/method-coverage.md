@@ -57,7 +57,7 @@ A method being listed here does not authorize exposing it remotely.
 | `pfusdc_egress_witness` | public read | Exports a bounded proof-ready pfUSDC egress witness for a withdrawal and optional prior checkpoint. |
 | `yolo_target_receipt` | public read | Returns committed YOLO target metadata, its receipt, and existing chain-finality evidence for an exact registration ID. |
 | `pfusdc_checkpoint_witness` | operator/local only | Exports a bounded checkpoint witness between exact prior and target block IDs; it is not remotely allowlisted. |
-| `pftl_uniswap_receipt_witness` | operator/local only | Exports a bounded PFTL-Uniswap receipt witness for an exact packet hash and prior checkpoint; it is not remotely allowlisted. |
+| `pftl_uniswap_receipt_witness` | operator/local only | Exports a bounded PFTL-Uniswap receipt witness for an exact packet hash and prior checkpoint; it is not remotely allowlisted. Replays the batch archive when the route has changed since the export. |
 
 ## Archive and local verification reads
 
