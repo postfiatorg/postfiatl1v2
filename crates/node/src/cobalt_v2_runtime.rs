@@ -310,8 +310,94 @@ pub struct Traffic {
 
 pub type CommitHook<'a> = Box<dyn FnMut(&CobaltV2Snapshot, &[Outbound]) + 'a>;
 
+/// Appendix A (`GET-MESSAGES`): per-connection memory duration for stored
+/// `CHECK` message digests omitted from `Start` 0 and 1 answers.
+const CHECK_MEMORY_TTL: Duration = Duration::from_secs(60);
+/// Appendix A (`GET-MESSAGES`): fixed upper bound on remembered stored `CHECK`
+/// digests per open connection; oldest entries are evicted first on overflow.
+const MAX_REMEMBERED_CHECKS_PER_PEER: usize = 4096;
+
+struct RecentChecks {
+    // Ordered strictly by first-recorded timestamp (never renewed on repetition),
+    // so expiry pops from the front in amortized O(1) and overflow drops oldest first.
+    order: VecDeque<(Digest, Instant)>,
+    set: BTreeSet<Digest>,
+}
+
+impl RecentChecks {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: BTreeSet::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(&(_, seen)) = self.order.front() {
+            if now.saturating_duration_since(seen) < CHECK_MEMORY_TTL {
+                break;
+            }
+            let (digest, _) = self.order.pop_front().unwrap();
+            self.set.remove(&digest);
+        }
+    }
+
+    fn remember(&mut self, digest: Digest, now: Instant) {
+        self.prune_expired(now);
+        if self.set.contains(&digest) {
+            // Count 60 seconds strictly from the first record; never renew.
+            return;
+        }
+        if self.order.len() >= MAX_REMEMBERED_CHECKS_PER_PEER {
+            if let Some((oldest, _)) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.set.insert(digest);
+        self.order.push_back((digest, now));
+    }
+
+    fn retain(&mut self, live: &BTreeSet<Digest>) {
+        self.order.retain(|(d, _)| live.contains(d));
+        self.set.retain(|d| live.contains(d));
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, digest: &Digest) -> bool {
+        self.set.contains(digest)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        debug_assert_eq!(self.order.len(), self.set.len());
+        self.set.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        debug_assert_eq!(self.order.len(), self.set.len());
+        self.set.len()
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+
+    #[cfg(test)]
+    fn age(&mut self, by: Duration) {
+        for (_, seen) in &mut self.order {
+            if let Some(earlier) = seen.checked_sub(by) {
+                *seen = earlier;
+            }
+        }
+    }
+}
+
 struct Peer {
     id: ValidatorId,
+    connection: std::sync::Arc<()>,
     resuming: bool,
     // Requests still owed, and completed attempts (including DONT-HAVE)
     // to skip until the next retry interval.
@@ -319,6 +405,20 @@ struct Peer {
     answered: BTreeSet<SingleTarget>,
     // Keep the authenticated request with each reply until it is queued.
     answers: VecDeque<(ReceivedFrame, VecDeque<Outbound>)>,
+    // Appendix A (`GET-MESSAGES`): bounded per-connection memory of stored
+    // CHECK message digests accepted for sending or received on this connection,
+    // expiring 60 seconds from the first record.
+    recent_checks: RecentChecks,
+}
+
+impl Peer {
+    fn remember_check(&mut self, digest: Digest, now: Instant) {
+        self.recent_checks.remember(digest, now);
+    }
+
+    fn retain_checks(&mut self, live: &BTreeSet<Digest>) {
+        self.recent_checks.retain(live);
+    }
 }
 
 struct PendingViewChange {
@@ -650,6 +750,13 @@ impl<'a> CobaltV2Node<'a> {
         self.peers.iter().map(|(&addr, p)| (addr, p.id))
     }
 
+    #[cfg(test)]
+    fn age_recent_checks(&mut self, by: Duration) {
+        for peer in self.peers.values_mut() {
+            peer.recent_checks.age(by);
+        }
+    }
+
     pub(crate) fn running(&self) -> io::Result<()> {
         if self.halted {
             return Err(io::Error::other("Cobalt v2 commit failed, reload required"));
@@ -769,6 +876,12 @@ impl<'a> CobaltV2Node<'a> {
                     for hash in dropped_hashes {
                         self.stored.remove(&hash);
                     }
+                }
+                if matches!(
+                    outcome,
+                    PruneOutcome::ChecksDropped | PruneOutcome::Compacted
+                ) {
+                    self.retain_peer_checks();
                 }
                 self.refresh_members();
                 if let Some(hook) = &mut self.after_commit_before_send {
@@ -1017,8 +1130,16 @@ impl<'a> CobaltV2Node<'a> {
         self.commit_prepared(prepared)
     }
 
+    fn retain_peer_checks(&mut self) {
+        let live = self.engine.stored_check_digests();
+        for peer in self.peers.values_mut() {
+            peer.retain_checks(&live);
+        }
+    }
+
     fn replace_log(&mut self, sends: Vec<Outbound>) -> io::Result<()> {
         self.stored.clear();
+        self.retain_peer_checks();
         // Already promised portions must finish even across pruning or
         // view changes. Their signed frames are owned by the answer queue.
         self.commit(sends, 0)
@@ -1159,7 +1280,9 @@ impl<'a> CobaltV2Node<'a> {
         let before = self.peers.len();
         let now = Instant::now();
         self.peers.retain(|&addr, peer| {
-            if self.transport.peer_id(addr) == Some(peer.id.0) {
+            if self.transport.peer_id(addr) == Some(peer.id.0)
+                && self.transport.same_connection(addr, &peer.connection)
+            {
                 return true;
             }
             if let Some(target) = self.configured_peers.get_mut(&peer.id) {
@@ -1384,14 +1507,20 @@ impl<'a> CobaltV2Node<'a> {
     }
 
     fn broadcast(&mut self, frame: &[u8]) -> io::Result<()> {
-        for &addr in self.peers.keys() {
-            enqueue(
+        let check_digest = self.engine.stored_check_digest(frame);
+        let now = Instant::now();
+        for (&addr, peer) in &mut self.peers {
+            if enqueue(
                 &mut self.transport,
                 &mut self.traffic,
                 addr,
                 frame,
                 self.chain.len(),
-            )?;
+            )? {
+                if let Some(digest) = check_digest {
+                    peer.remember_check(digest, now);
+                }
+            }
         }
         Ok(())
     }
@@ -1413,15 +1542,18 @@ impl<'a> CobaltV2Node<'a> {
         for addr in self.transport.peers() {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.peers.entry(addr) {
                 let id = ValidatorId(self.transport.peer_id(addr).unwrap());
+                let connection = self.transport.connection_token(addr).unwrap();
                 if let Some(target) = self.configured_peers.get_mut(&id) {
                     target.connection = Some((addr, Instant::now()));
                 }
                 entry.insert(Peer {
                     id,
+                    connection,
                     resuming: self.interrupted_portions.contains_key(&id),
                     open: BTreeSet::new(),
                     answered: BTreeSet::new(),
                     answers: VecDeque::new(),
+                    recent_checks: RecentChecks::new(),
                 });
                 new.push(addr);
             }
@@ -1493,20 +1625,25 @@ impl<'a> CobaltV2Node<'a> {
                 self.send_cursor(addr)?;
             }
         }
+        let now = Instant::now();
         for peer in self.peers.values_mut() {
             while let Some((request, page)) = peer.answers.front_mut() {
+                let frame = &page.front().unwrap().frame;
                 if !send_answer(
                     &mut self.transport,
                     &mut self.traffic,
                     request,
-                    &page.front().unwrap().frame,
+                    frame,
                     self.chain.len(),
                 )? {
                     break;
                 }
-                page.pop_front();
+                let sent = page.pop_front().unwrap();
                 if page.is_empty() {
                     peer.answers.pop_front();
+                }
+                if let Some(digest) = self.engine.stored_check_digest(&sent.frame) {
+                    peer.remember_check(digest, now);
                 }
             }
         }
@@ -1602,6 +1739,14 @@ impl<'a> CobaltV2Node<'a> {
         }
         if duplicate {
             self.charge(&received, PeerCharge::Duplicate)?;
+            if code == 4 && self.peers.contains_key(&addr) {
+                if let Some(digest) = self.engine.stored_check_digest(&received.frame) {
+                    self.peers
+                        .get_mut(&addr)
+                        .unwrap()
+                        .remember_check(digest, Instant::now());
+                }
+            }
             return Ok(false);
         }
         if code == 31 {
@@ -1621,11 +1766,25 @@ impl<'a> CobaltV2Node<'a> {
                 self.transport.disconnect(addr);
                 return Ok(false);
             }
-            match self.engine.receive_request_with_limit(
+            if code == 24 {
+                self.peers
+                    .get_mut(&addr)
+                    .unwrap()
+                    .recent_checks
+                    .prune_expired(Instant::now());
+            }
+            let empty_omit = BTreeSet::new();
+            let omit_checks = if code == 24 {
+                &self.peers[&addr].recent_checks.set
+            } else {
+                &empty_omit
+            };
+            match self.engine.receive_request_with_limit_omitting_checks(
                 frame,
                 sender,
                 &received.peer_key,
                 self.portion_max_bytes,
+                omit_checks,
             ) {
                 Ok(out) if !out.is_empty() => {
                     *self.traffic.received.entry(code).or_default() += 1;
@@ -1707,10 +1866,19 @@ impl<'a> CobaltV2Node<'a> {
                 return Ok(false);
             }
         };
+        let verified_check_digest = self.engine.take_verified_check_digest();
         // A fresh signature changes the stored-frame hash. Let the engine
         // process it normally before applying the same live repeat charge.
         if received.repeated_live() {
             self.charge(&received, PeerCharge::Duplicate)?;
+        }
+        if code == 4 && self.peers.contains_key(&addr) {
+            if let Some(digest) = verified_check_digest {
+                self.peers
+                    .get_mut(&addr)
+                    .unwrap()
+                    .remember_check(digest, Instant::now());
+            }
         }
         *self.traffic.received.entry(code).or_default() += 1;
         let keys_changed = self.engine.known_keys().len() != key_count;
@@ -6323,5 +6491,1528 @@ mod tests {
         drop(upgraded);
         let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         assert_eq!(reopened.engine().stored_state(), expected);
+    }
+
+    fn send_get_messages_and_collect_portion(
+        node: &mut CobaltV2Node<'_>,
+        client: &mut CobaltV2Transport<'_>,
+        addr: SocketAddr,
+        remote: &SignatureKeyPair,
+        chain: Chain,
+        first_slot: u64,
+        first_time: u64,
+        senders: Vec<ValidatorId>,
+        start: u8,
+        mark: Digest,
+    ) -> Vec<Vec<u8>> {
+        let req = Message {
+            chain,
+            sender: ValidatorId::from_public_key(&remote.public_key).unwrap(),
+            slot: 0,
+            body: MessageBody::GetMessages {
+                first_slot,
+                first_time,
+                senders,
+                start,
+                mark,
+            },
+        }
+        .encode(Some(remote))
+        .unwrap();
+        client.try_send(addr, &req).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut expected_count: Option<usize> = None;
+        let mut items = Vec::new();
+        loop {
+            node.poll().unwrap();
+            for frame in client.poll().unwrap() {
+                if frame.requested && frame.answered.is_none() {
+                    let c = kind(&frame.frame, node.chain.len());
+                    if c == 31 {
+                        let msg =
+                            Message::decode(&frame.frame, Some(&node.signer.public_key), &check)
+                                .unwrap();
+                        let MessageBody::Portion { count, .. } = msg.body else {
+                            panic!("expected PORTION");
+                        };
+                        expected_count = Some(count as usize);
+                        if count == 0 {
+                            return items;
+                        }
+                    } else {
+                        items.push(frame.frame);
+                        if expected_count == Some(items.len()) {
+                            return items;
+                        }
+                    }
+                }
+            }
+            assert!(Instant::now() < end, "timed out waiting for PORTION");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn two_member_config(
+        owner: &SignatureKeyPair,
+        other: &SignatureKeyPair,
+        extra: &[&SignatureKeyPair],
+    ) -> NodeConfig {
+        let mut cfg = config(owner);
+        let mut ids = vec![
+            ValidatorId::from_public_key(&owner.public_key).unwrap(),
+            ValidatorId::from_public_key(&other.public_key).unwrap(),
+        ];
+        for s in extra {
+            ids.push(ValidatorId::from_public_key(&s.public_key).unwrap());
+        }
+        ids.sort();
+        ids.dedup();
+        let q = ids.len() as u16;
+        let subset = EssentialSubset::new(ids, 0, q).unwrap();
+        cfg.view = TrustView::new(cfg.view.chain, cfg.view.owner, 1, 1, vec![subset]).unwrap();
+        let mut keys = vec![other.public_key.as_slice().try_into().unwrap()];
+        for s in extra {
+            keys.push(s.public_key.as_slice().try_into().unwrap());
+        }
+        cfg.known_keys = keys;
+        cfg
+    }
+
+    fn pump_nodes(nodes: &mut [&mut CobaltV2Node<'_>], rounds: usize) {
+        for _ in 0..rounds {
+            for node in nodes.iter_mut() {
+                node.poll().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn check_memory_omits_on_start_0_and_1_includes_on_start_2_and_clears_on_reconnect_and_prune() {
+        let owner = signer(101);
+        let remote = signer(102);
+        let remote_id = ValidatorId::from_public_key(&remote.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = two_member_config(&owner, &remote, &[]);
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        // Propose an amendment in slot 1 so Start = 1 has a slot message to resume after.
+        let a1 = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::Setting {
+                name: "s".into(),
+                value: 1,
+            },
+        };
+        node.propose(a1).unwrap();
+        let init_digest = Message::decode(
+            &node.engine().stored_messages()[0],
+            Some(&owner.public_key),
+            &check,
+        )
+        .unwrap()
+        .digest()
+        .unwrap();
+
+        // Connect peer, confirm handshake, and answer its initial GET-MESSAGES cleanly.
+        let (mut client, req) = peer(&mut node, &remote);
+        client
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &remote.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let req_digest = Message::decode(&req.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send_answer(&req, &empty).unwrap();
+        for _ in 0..20 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 1. Outgoing broadcast CHECK is accepted -> recorded in peer.recent_checks.
+        node.tick(2 * STEP).unwrap();
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let own_digest = node.engine().stored_check_digest(&own_check).unwrap();
+
+        // 2. Incoming stored CHECK received from peer -> also recorded in peer.recent_checks.
+        let peer_check = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs: vec![],
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send(req.addr, &peer_check).unwrap();
+        for _ in 0..30 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let peer_digest = node.engine().stored_check_digest(&peer_check).unwrap();
+        assert_eq!(node.peers.len(), 1);
+        let remembered = &node.peers.values().next().unwrap().recent_checks;
+        assert!(remembered.contains_key(&own_digest));
+        assert!(remembered.contains_key(&peer_digest));
+
+        // 3. Start = 0 omits both remembered CHECKs (still sends slot 1 INIT).
+        let got0 = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client,
+            req.addr,
+            &remote,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![remote_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(!got0.iter().any(|f| f == &own_check || f == &peer_check));
+        assert!(got0.iter().any(|f| kind(f, node.chain.len()) == 1));
+
+        // 4. Start = 1 resuming past slot 1 INIT omits both remembered CHECKs (empty portion).
+        let got1 = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client,
+            req.addr,
+            &remote,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![remote_id],
+            1,
+            init_digest,
+        );
+        assert!(got1.is_empty());
+
+        // 5. Start = 2 includes both remembered CHECKs.
+        let got2 = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client,
+            req.addr,
+            &remote,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![remote_id],
+            2,
+            Digest([0; 48]),
+        );
+        assert!(got2.contains(&own_check));
+        assert!(got2.contains(&peer_check));
+
+        // 6. A new connection starts empty and immediately receives both stored CHECKs on Start = 0.
+        drop(client);
+        for _ in 0..20 {
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (mut client2, req2) = peer(&mut node, &remote);
+        client2
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &remote.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let req2_digest = Message::decode(&req2.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty2 = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req2_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client2.try_send_answer(&req2, &empty2).unwrap();
+        for _ in 0..20 {
+            client2.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(node.peers.values().next().unwrap().recent_checks.is_empty());
+        let got_fresh = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client2,
+            req2.addr,
+            &remote,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![remote_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(got_fresh.contains(&own_check));
+        assert!(got_fresh.contains(&peer_check));
+        // Now remembered on client2 because send_answer accepted both CHECKs.
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&own_digest));
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&peer_digest));
+
+        // 7. Pruning CHECKs (Z >= 2*STEP) removes both entries from peer.recent_checks immediately.
+        node.mark_block_final_and_prune(2 * STEP, []).unwrap();
+        assert!(node.peers.values().next().unwrap().recent_checks.is_empty());
+    }
+
+    #[test]
+    fn check_memory_resends_after_60s_expiry_for_future_window_drop() {
+        let a_key = signer(111);
+        let b_key = signer(112);
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let mut a_cfg = two_member_config(&a_key, &b_key, &[]);
+        let mut b_cfg = two_member_config(&b_key, &a_key, &[]);
+        // Disable automatic 10s sync timer so we control Start = 0 requests deterministically.
+        a_cfg.sync_interval = Duration::from_secs(3600);
+        b_cfg.sync_interval = Duration::from_secs(3600);
+        a_cfg.genesis.first_time = 20 * STEP;
+        b_cfg.genesis.first_time = 2 * STEP;
+        let mut a = CobaltV2Node::create_new(a_dir.path(), a_cfg, &a_key, &check).unwrap();
+        let mut b = CobaltV2Node::create_new(b_dir.path(), b_cfg, &b_key, &check).unwrap();
+        b.advance_time(2 * STEP).unwrap();
+
+        a.connect(
+            b.local_addr().unwrap(),
+            Some(ValidatorId::from_public_key(&b_key.public_key).unwrap()),
+        )
+        .unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(a.peers.len(), 1);
+        assert_eq!(b.peers.len(), 1);
+
+        // A sends CHECK(20 * STEP = 300s) while B's clock is 30s (> 2 minutes ahead).
+        // B drops it without closing the connection; A remembers it for 60s.
+        a.tick(20 * STEP).unwrap();
+        let a_check = a
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, a.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let a_digest = a.engine().stored_check_digest(&a_check).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(a.peers.len(), 1);
+        assert_eq!(b.peers.len(), 1);
+        assert_eq!(b.engine().stored_check_digest(&a_check), None);
+        assert!(a
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&a_digest));
+
+        // B's clock advances into window; at 59s (< 60s), A still omits the CHECK on Start = 0.
+        b.advance_time(18 * STEP).unwrap();
+        a.age_recent_checks(Duration::from_secs(59));
+        let b_peer_addr = *b.peers.keys().next().unwrap();
+        b.sync(&[b_peer_addr]).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(b.engine().stored_check_digest(&a_check), None);
+
+        // Once 60s expires (+2s), Start = 0 delivers A's CHECK and B admits it.
+        a.age_recent_checks(Duration::from_secs(2));
+        b.sync(&[b_peer_addr]).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(b.engine().stored_check_digest(&a_check), Some(a_digest));
+    }
+
+    #[test]
+    fn check_memory_resends_after_60s_expiry_for_missing_signer_key_drop() {
+        let a_key = signer(121);
+        let b_key = signer(122);
+        let c_key = signer(123);
+        let c_id = ValidatorId::from_public_key(&c_key.public_key).unwrap();
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+
+        // Both A and B trust {A, B, C}, and both start WITHOUT C's Cobalt key so
+        // B's initial GET-KEY(C) gets DONT-HAVE and B stays without C's key cleanly.
+        let mut a_cfg = two_member_config(&a_key, &b_key, &[&c_key]);
+        a_cfg.known_keys = vec![b_key.public_key.as_slice().try_into().unwrap()];
+        let mut b_cfg = two_member_config(&b_key, &a_key, &[&c_key]);
+        b_cfg.known_keys = vec![a_key.public_key.as_slice().try_into().unwrap()];
+        a_cfg.sync_interval = Duration::from_secs(3600);
+        b_cfg.sync_interval = Duration::from_secs(3600);
+
+        let chain = a_cfg.view.chain.clone();
+        let mut a = CobaltV2Node::create_new(a_dir.path(), a_cfg, &a_key, &check).unwrap();
+        let mut b = CobaltV2Node::create_new(b_dir.path(), b_cfg, &b_key, &check).unwrap();
+
+        a.connect(
+            b.local_addr().unwrap(),
+            Some(ValidatorId::from_public_key(&b_key.public_key).unwrap()),
+        )
+        .unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(a.peers.len(), 1);
+        assert_eq!(b.peers.len(), 1);
+        assert!(!b.engine().known_keys().contains_key(&c_id));
+
+        // Now A learns C's key and stores C's CHECK, then broadcasts it on the open
+        // connection while B still lacks C's key.
+        let key_frame = Message {
+            chain: chain.clone(),
+            sender: c_id,
+            slot: 0,
+            body: MessageBody::Key(Box::new(c_key.public_key.as_slice().try_into().unwrap())),
+        }
+        .encode(None)
+        .unwrap();
+        a.engine.receive(&key_frame).unwrap();
+        let c_check = Message {
+            chain,
+            sender: c_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs: vec![],
+            },
+        }
+        .encode(Some(&c_key))
+        .unwrap();
+        a.engine.receive(&c_check).unwrap();
+        let c_digest = a.engine().stored_check_digest(&c_check).unwrap();
+
+        let before_unsolicited = b.traffic.unsolicited;
+        a.broadcast(&c_check).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 30);
+        // A accepted C's CHECK for sending (recorded in recent_checks); B dropped it
+        // because B lacks C's Cobalt key, without closing the connection.
+        assert_eq!(a.peers.len(), 1);
+        assert_eq!(b.peers.len(), 1);
+        assert!(b.traffic.unsolicited > before_unsolicited);
+        assert_eq!(b.engine().stored_check_digest(&c_check), None);
+        assert!(a
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&c_digest));
+
+        // Now let B re-run GET-KEY discovery on the same open connection to fetch C's key from A.
+        for peer in b.peers.values_mut() {
+            peer.answered.clear();
+        }
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert!(b.engine().known_keys().contains_key(&c_id));
+
+        // At 59s (< 60s), Start = 0 from B still omits C's CHECK.
+        a.age_recent_checks(Duration::from_secs(59));
+        let b_peer_addr = *b.peers.keys().next().unwrap();
+        b.sync(&[b_peer_addr]).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(b.engine().stored_check_digest(&c_check), None);
+
+        // After 60s expiry (+2s), Start = 0 resends C's CHECK and B admits it.
+        a.age_recent_checks(Duration::from_secs(2));
+        b.sync(&[b_peer_addr]).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(b.engine().stored_check_digest(&c_check), Some(c_digest));
+    }
+
+    #[test]
+    fn check_memory_resends_after_60s_expiry_for_later_view_join_drop() {
+        let a_key = signer(131);
+        let b_key = signer(132);
+        let c_key = signer(133);
+        let a_id = ValidatorId::from_public_key(&a_key.public_key).unwrap();
+        let b_id = ValidatorId::from_public_key(&b_key.public_key).unwrap();
+        let c_id = ValidatorId::from_public_key(&c_key.public_key).unwrap();
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+
+        let mut a_cfg = two_member_config(&a_key, &b_key, &[&c_key]);
+        // B initially has view {A, B} (does NOT trust C yet), though B holds C's key.
+        let mut b_cfg = two_member_config(&b_key, &a_key, &[]);
+        b_cfg.known_keys = vec![
+            a_key.public_key.as_slice().try_into().unwrap(),
+            c_key.public_key.as_slice().try_into().unwrap(),
+        ];
+        a_cfg.sync_interval = Duration::from_secs(3600);
+        b_cfg.sync_interval = Duration::from_secs(3600);
+
+        let chain = a_cfg.view.chain.clone();
+        let mut a = CobaltV2Node::create_new(a_dir.path(), a_cfg, &a_key, &check).unwrap();
+        let mut b = CobaltV2Node::create_new(b_dir.path(), b_cfg, &b_key, &check).unwrap();
+        let c_check = Message {
+            chain: chain.clone(),
+            sender: c_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs: vec![],
+            },
+        }
+        .encode(Some(&c_key))
+        .unwrap();
+        a.engine.receive(&c_check).unwrap();
+        let c_digest = a.engine().stored_check_digest(&c_check).unwrap();
+
+        a.connect(b.local_addr().unwrap(), Some(b_id)).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(a.peers.len(), 1);
+        assert_eq!(b.peers.len(), 1);
+
+        // A sends C's stored CHECK on the open connection; B drops it because C is not in B's view.
+        a.broadcast(&c_check).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 30);
+        assert_eq!(a.peers.len(), 1);
+        assert_eq!(b.peers.len(), 1);
+        assert_eq!(b.engine().stored_check_digest(&c_check), None);
+        assert!(a
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&c_digest));
+
+        // C joins B's view via install_view (for slot 2, while slot 1 is still open).
+        let mut members = vec![a_id, b_id, c_id];
+        members.sort();
+        let q = members.len() as u16;
+        let new_view = TrustView::new(
+            chain,
+            b_id,
+            2,
+            2,
+            vec![EssentialSubset::new(members, 0, q).unwrap()],
+        )
+        .unwrap();
+        b.install_view(new_view).unwrap();
+        assert_eq!(b.peers.len(), 1);
+
+        // At 59s (< 60s), Start = 0 from B still omits C's CHECK.
+        a.age_recent_checks(Duration::from_secs(59));
+        let b_peer_addr = *b.peers.keys().next().unwrap();
+        b.sync(&[b_peer_addr]).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(b.engine().stored_check_digest(&c_check), None);
+
+        // After 60s expiry (+2s), Start = 0 resends C's CHECK and B admits it.
+        a.age_recent_checks(Duration::from_secs(2));
+        b.sync(&[b_peer_addr]).unwrap();
+        pump_nodes(&mut [&mut a, &mut b], 40);
+        assert_eq!(b.engine().stored_check_digest(&c_check), Some(c_digest));
+    }
+
+    #[test]
+    fn check_memory_does_not_record_on_would_block() {
+        let owner = signer(141);
+        let remote = signer(142);
+        let remote_id = ValidatorId::from_public_key(&remote.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two_member_config(&owner, &remote, &[]);
+        cfg.transport.queue_depth = 1;
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        let (mut client, req) = peer(&mut node, &remote);
+        client
+            .set_known_keys([&owner.public_key.as_slice().try_into().unwrap()])
+            .unwrap();
+        let req_digest = Message::decode(&req.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send_answer(&req, &empty).unwrap();
+        for _ in 0..20 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Fill node's 1-frame outbound queue to `remote` without polling transport writes.
+        let filler = Message {
+            chain: chain.clone(),
+            sender: ValidatorId::from_public_key(&owner.public_key).unwrap(),
+            slot: 0,
+            body: MessageBody::GetKey(remote_id),
+        }
+        .encode(Some(&owner))
+        .unwrap();
+        let peer_addr = *node.peers.keys().next().unwrap();
+        node.transport.try_send(peer_addr, &filler).unwrap();
+
+        // Generating and broadcasting CHECK now hits WouldBlock -> MUST NOT record digest.
+        let before_bp = node.traffic.backpressure;
+        node.tick(2 * STEP).unwrap();
+        assert!(node.traffic.backpressure > before_bp);
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let own_digest = node.engine().stored_check_digest(&own_check).unwrap();
+        assert!(!node
+            .peers
+            .get(&peer_addr)
+            .unwrap()
+            .recent_checks
+            .contains_key(&own_digest));
+
+        // Drain the filler frame; immediate Start = 0 (0s elapsed) MUST deliver own_check.
+        for _ in 0..20 {
+            node.poll().unwrap();
+            client.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client,
+            req.addr,
+            &remote,
+            chain,
+            1,
+            2 * STEP,
+            vec![remote_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(got.contains(&own_check));
+    }
+
+    #[test]
+    fn check_memory_keyed_by_digest_not_sender_and_time() {
+        let owner = signer(151);
+        let remote = signer(152);
+        let third = signer(153);
+        let remote_id = ValidatorId::from_public_key(&remote.public_key).unwrap();
+        let third_id = ValidatorId::from_public_key(&third.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = two_member_config(&owner, &remote, &[&third]);
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        // Answerer stores CHECK_B (non-empty pairs) for (third, 2*STEP).
+        let a1 = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::Setting {
+                name: "s".into(),
+                value: 1,
+            },
+        };
+        let d1 = a1.digest().unwrap();
+        let check_b = Message {
+            chain: chain.clone(),
+            sender: third_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs: vec![(1, d1)],
+            },
+        }
+        .encode(Some(&third))
+        .unwrap();
+        node.engine.receive(&check_b).unwrap();
+        node.commit(Vec::new(), 0).unwrap();
+        let digest_b = node.engine().stored_check_digest(&check_b).unwrap();
+
+        // Connect peer `remote`.
+        let (mut client, req) = peer(&mut node, &remote);
+        client
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &third.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let req_digest = Message::decode(&req.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send_answer(&req, &empty).unwrap();
+        for _ in 0..20 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Peer sends a distinct equivocating CHECK_A (empty pairs, digest D_A != D_B) for the SAME (third, 2*STEP).
+        let check_a = Message {
+            chain: chain.clone(),
+            sender: third_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs: vec![],
+            },
+        }
+        .encode(Some(&third))
+        .unwrap();
+        let digest_a =
+            postfiat_consensus_cobalt::v2::sync::check_frame_digest(&chain.encode(), &check_a)
+                .unwrap();
+        assert_ne!(digest_a, digest_b);
+        client.try_send(req.addr, &check_a).unwrap();
+        for _ in 0..30 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // CHECK_A must NOT suppress stored CHECK_B on Start = 0 (nor if D_A is remembered).
+        assert!(!node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&digest_b));
+        node.peers
+            .values_mut()
+            .next()
+            .unwrap()
+            .remember_check(digest_a, Instant::now());
+        let got = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client,
+            req.addr,
+            &remote,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![remote_id, third_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(got.contains(&check_b));
+
+        // Now test two more subtleties on a fresh connection:
+        // (1) Forged-signature copy of stored check_b must NOT be remembered.
+        // (2) Authentic duplicate of stored check_b received on the connection IS remembered.
+        drop(client);
+        for _ in 0..20 {
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (mut client2, req2) = peer(&mut node, &remote);
+        client2
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &third.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let req2_digest = Message::decode(&req2.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty2 = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req2_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client2.try_send_answer(&req2, &empty2).unwrap();
+        for _ in 0..20 {
+            client2.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Create a forged copy of owner's own CHECK (corrupt last signature byte).
+        let owner_id = ValidatorId::from_public_key(&owner.public_key).unwrap();
+        node.tick(2 * STEP).unwrap();
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| {
+                kind(f, node.chain.len()) == 4
+                    && f.get(4 + node.chain.len()..4 + node.chain.len() + 32)
+                        == Some(owner_id.0.as_slice())
+            })
+            .unwrap()
+            .clone();
+        let own_digest = node.engine().stored_check_digest(&own_check).unwrap();
+        let mut forged_own = own_check.clone();
+        *forged_own.last_mut().unwrap() ^= 0xff;
+        assert_eq!(node.engine().stored_check_digest(&forged_own), None);
+        // Clear recent_checks from broadcast and send forged_own from client2; must NOT remember
+        // and must perform ZERO signature verifications or second parses.
+        node.peers
+            .values_mut()
+            .next()
+            .unwrap()
+            .recent_checks
+            .clear();
+        let sigs_before_forged = node.engine().metrics().sig_verifies;
+        let parses_before_forged = node.engine().metrics().parsed_frames;
+        client2.try_send(req2.addr, &forged_own).unwrap();
+        for _ in 0..20 {
+            client2.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&own_digest));
+        assert_eq!(
+            node.engine().metrics().sig_verifies,
+            sigs_before_forged,
+            "changed copy of own CHECK must perform zero signature verifications"
+        );
+        assert_eq!(
+            node.engine().metrics().parsed_frames,
+            parses_before_forged + 1,
+            "changed copy of own CHECK must not parse a second time"
+        );
+
+        // A valid re-signed copy of third's stored CHECK reuses the first verification
+        // (1 parse, 1 verify, zero second parse/verify) and remembers digest_b!
+        let resigned_check_b = Message {
+            chain: chain.clone(),
+            sender: third_id,
+            slot: 0,
+            body: MessageBody::Check {
+                time: 2 * STEP,
+                pairs: vec![(1, d1)],
+            },
+        }
+        .encode(Some(&third))
+        .unwrap();
+        assert_ne!(resigned_check_b, check_b);
+        let sigs_before_resigned = node.engine().metrics().sig_verifies;
+        let parses_before_resigned = node.engine().metrics().parsed_frames;
+        client2.try_send(req2.addr, &resigned_check_b).unwrap();
+        for _ in 0..20 {
+            client2.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            node.engine().metrics().sig_verifies,
+            sigs_before_resigned + 1
+        );
+        assert_eq!(
+            node.engine().metrics().parsed_frames,
+            parses_before_resigned + 1
+        );
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&digest_b));
+
+        // Clear recent_checks, then send the exact authentic duplicate check_b on client2:
+        // MUST remember digest_b via exact stored match (zero parses/verifies) and omit on Start = 0.
+        node.peers
+            .values_mut()
+            .next()
+            .unwrap()
+            .recent_checks
+            .clear();
+        client2.try_send(req2.addr, &check_b).unwrap();
+        for _ in 0..20 {
+            client2.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&digest_b));
+        let got_after_dup = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client2,
+            req2.addr,
+            &remote,
+            chain,
+            1,
+            2 * STEP,
+            vec![remote_id, third_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(!got_after_dup.contains(&check_b));
+        assert!(got_after_dup.contains(&own_check));
+    }
+
+    #[test]
+    fn check_memory_counts_60s_from_first_record_and_caps_per_connection_entries() {
+        // Part 1: Fixed upper bound drops oldest entries first.
+        let mut rc = RecentChecks::new();
+        let now = Instant::now();
+        let digest_of = |i: usize| {
+            let mut b = [0u8; 48];
+            b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            Digest(b)
+        };
+        for i in 0..(MAX_REMEMBERED_CHECKS_PER_PEER + 5) {
+            rc.remember(digest_of(i), now);
+        }
+        assert_eq!(rc.len(), MAX_REMEMBERED_CHECKS_PER_PEER);
+        for i in 0..5 {
+            assert!(
+                !rc.contains_key(&digest_of(i)),
+                "oldest entries must be evicted first when over cap"
+            );
+        }
+        for i in 5..(MAX_REMEMBERED_CHECKS_PER_PEER + 5) {
+            assert!(rc.contains_key(&digest_of(i)));
+        }
+
+        // Part 2: 60 seconds counts strictly from FIRST record (never renewed by repetition).
+        let owner = signer(171);
+        let remote = signer(172);
+        let remote_id = ValidatorId::from_public_key(&remote.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = two_member_config(&owner, &remote, &[]);
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        let (mut client, req) = peer(&mut node, &remote);
+        client
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &remote.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let req_digest = Message::decode(&req.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send_answer(&req, &empty).unwrap();
+        for _ in 0..20 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Record own_check at t = 0 s via broadcast.
+        node.tick(2 * STEP).unwrap();
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let own_digest = node.engine().stored_check_digest(&own_check).unwrap();
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&own_digest));
+
+        // Age 50 s, then repeat via Start = 2 (accepted for sending again at t = 50 s).
+        node.age_recent_checks(Duration::from_secs(50));
+        let got_start2 = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client,
+            req.addr,
+            &remote,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![remote_id],
+            2,
+            Digest([0; 48]),
+        );
+        assert!(got_start2.contains(&own_check));
+
+        // Age 11 s more (total 61 s from first record, only 11 s since the Start = 2 repeat):
+        // entry MUST have expired and Start = 0 MUST include own_check!
+        node.age_recent_checks(Duration::from_secs(11));
+        let got_after_61s = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client,
+            req.addr,
+            &remote,
+            chain,
+            1,
+            2 * STEP,
+            vec![remote_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(
+            got_after_61s.contains(&own_check),
+            "60s expiry must count from the first record, not the Start = 2 repeat"
+        );
+    }
+
+    #[test]
+    fn check_memory_is_isolated_between_two_open_connections() {
+        let owner = signer(173);
+        let remote1 = signer(174);
+        let remote2 = signer(175);
+        let r1_id = ValidatorId::from_public_key(&remote1.public_key).unwrap();
+        let r2_id = ValidatorId::from_public_key(&remote2.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = two_member_config(&owner, &remote1, &[&remote2]);
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        // Store owner's CHECK before either peer connects.
+        node.tick(2 * STEP).unwrap();
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+
+        // Connect BOTH remote1 and remote2 simultaneously.
+        let (mut c1, req1) = peer(&mut node, &remote1);
+        let (mut c2, req2) = peer(&mut node, &remote2);
+        for (c, r, r_id, s) in [
+            (&mut c1, &req1, r1_id, &remote1),
+            (&mut c2, &req2, r2_id, &remote2),
+        ] {
+            c.set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &remote1.public_key.as_slice().try_into().unwrap(),
+                &remote2.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+            let d = Message::decode(&r.frame, Some(&owner.public_key), &check)
+                .unwrap()
+                .digest()
+                .unwrap();
+            let empty = Message {
+                chain: chain.clone(),
+                sender: r_id,
+                slot: 0,
+                body: MessageBody::Portion {
+                    request_digest: d,
+                    count: 0,
+                    more: 0,
+                },
+            }
+            .encode(Some(s))
+            .unwrap();
+            c.try_send_answer(r, &empty).unwrap();
+        }
+        for _ in 0..20 {
+            c1.poll().unwrap();
+            c2.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(node.peers.len(), 2);
+
+        // Fetch own_check on c1 (now remembered on c1 only).
+        let got1_first = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut c1,
+            req1.addr,
+            &remote1,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![r1_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(got1_first.contains(&own_check));
+
+        // Second Start = 0 on c1 omits own_check, while Start = 0 on c2 MUST still include it!
+        let got1_second = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut c1,
+            req1.addr,
+            &remote1,
+            chain.clone(),
+            1,
+            2 * STEP,
+            vec![r1_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(!got1_second.contains(&own_check));
+
+        let got2 = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut c2,
+            req2.addr,
+            &remote2,
+            chain,
+            1,
+            2 * STEP,
+            vec![r2_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(
+            got2.contains(&own_check),
+            "second open connection must not share the first connection's CHECK memory"
+        );
+    }
+
+    #[test]
+    fn check_memory_clears_on_cob5_connection_replacement() {
+        let owner = signer(176);
+        let remote = signer(177);
+        let remote_id = ValidatorId::from_public_key(&remote.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = two_member_config(&owner, &remote, &[]);
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        let (mut client1, req1) = peer(&mut node, &remote);
+        client1
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &remote.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let d1 = Message::decode(&req1.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty1 = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: d1,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client1.try_send_answer(&req1, &empty1).unwrap();
+        for _ in 0..20 {
+            client1.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Remember own_check on client1 while keeping client1 OPEN.
+        node.tick(2 * STEP).unwrap();
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let own_digest = node.engine().stored_check_digest(&own_check).unwrap();
+        let old_addr = *node.peers.keys().next().unwrap();
+        assert!(node.peers[&old_addr]
+            .recent_checks
+            .contains_key(&own_digest));
+
+        // Open a confirmed INBOUND replacement connection client2 for the SAME remote identity
+        // while client1 is still alive (COB-5 (1) connection replacement).
+        let mut client2 = CobaltV2Transport::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            TransportConfig::default(),
+            node.chain.clone(),
+            &remote,
+            BTreeSet::<ValidatorId>::new(),
+        )
+        .unwrap();
+        client2
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &remote.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let node_addr = node.local_addr().unwrap();
+        let c2_remote = client2.connect(node_addr).unwrap();
+        drive_until(|| {
+            client2.poll().unwrap();
+            node.poll().unwrap();
+            client2.peer_id(c2_remote).is_some()
+        });
+        // Send protected confirmation frame (GetKey) so node's inbound handshake completes
+        // and replaces client1 under COB-5 (1).
+        let confirm = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::GetKey(remote_id),
+        }
+        .encode(None)
+        .unwrap();
+        client2.try_send(c2_remote, &confirm).unwrap();
+        let mut req2 = None;
+        drive_until(|| {
+            node.poll().unwrap();
+            for f in client2.poll().unwrap() {
+                if kind(&f.frame, node.chain.len()) == 24 {
+                    req2 = Some(f);
+                }
+            }
+            req2.is_some() && node.peers.keys().any(|&a| a != old_addr)
+        });
+        let req2 = req2.unwrap();
+        let d2 = Message::decode(&req2.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty2 = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: d2,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client2.try_send_answer(&req2, &empty2).unwrap();
+        for _ in 0..20 {
+            client2.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(node.peers.len(), 1);
+        let new_addr = *node.peers.keys().next().unwrap();
+        assert_ne!(new_addr, old_addr);
+        assert!(
+            node.peers[&new_addr].recent_checks.is_empty(),
+            "replaced connection must start with empty CHECK memory"
+        );
+        let got = send_get_messages_and_collect_portion(
+            &mut node,
+            &mut client2,
+            c2_remote,
+            &remote,
+            chain,
+            1,
+            2 * STEP,
+            vec![remote_id],
+            0,
+            Digest([0; 48]),
+        );
+        assert!(got.contains(&own_check));
+        let _ = client1;
+    }
+
+    #[test]
+    fn check_memory_does_not_record_on_send_answer_would_block() {
+        let owner = signer(178);
+        let remote = signer(179);
+        let remote_id = ValidatorId::from_public_key(&remote.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two_member_config(&owner, &remote, &[]);
+        // queue_depth = 1 forces send_answer to queue PORTION and hit WouldBlock on the CHECK item.
+        cfg.transport.queue_depth = 1;
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        // Store own_check BEFORE remote connects so broadcast does not record it.
+        node.tick(2 * STEP).unwrap();
+        let own_check = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let own_digest = node.engine().stored_check_digest(&own_check).unwrap();
+
+        let (mut client, req) = peer(&mut node, &remote);
+        client
+            .set_known_keys([
+                &owner.public_key.as_slice().try_into().unwrap(),
+                &remote.public_key.as_slice().try_into().unwrap(),
+            ])
+            .unwrap();
+        let req_digest = Message::decode(&req.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send_answer(&req, &empty).unwrap();
+        for _ in 0..20 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Send Start = 0 GET-MESSAGES from client.
+        let gm = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::GetMessages {
+                first_slot: 1,
+                first_time: 2 * STEP,
+                senders: vec![remote_id],
+                start: 0,
+                mark: Digest([0; 48]),
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send(req.addr, &gm).unwrap();
+        // Flush client -> node once, then poll node so PORTION fills queue_depth=1 and
+        // own_check hits WouldBlock in send_answer (remaining in peer.answers).
+        let mut saw_pending_check = false;
+        for _ in 0..30 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            let p = node.peers.values().next().unwrap();
+            if !p.answers.is_empty() {
+                assert!(
+                    !p.recent_checks.contains_key(&own_digest),
+                    "send_answer hitting WouldBlock must NOT record CHECK digest yet"
+                );
+                saw_pending_check = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            saw_pending_check,
+            "expected own_check to remain queued after PORTION filled queue_depth = 1"
+        );
+
+        // Now drain both sides until the portion completes; once send_answer accepts own_check,
+        // recent_checks MUST record own_digest!
+        let mut got_check = false;
+        for _ in 0..40 {
+            node.poll().unwrap();
+            for f in client.poll().unwrap() {
+                if f.frame == own_check {
+                    got_check = true;
+                }
+            }
+            if got_check && node.peers.values().next().unwrap().answers.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_check);
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&own_digest));
+    }
+
+    #[test]
+    fn check_memory_clears_on_compacted_and_replace_log() {
+        let owner = signer(180);
+        let remote = signer(181);
+        let remote_id = ValidatorId::from_public_key(&remote.public_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // Single-member view so owner can ratify slot 1 locally while remote connects as a listener.
+        let mut cfg = config(&owner);
+        cfg.genesis.catalog.switches.insert("flag".into(), false);
+        cfg.known_keys = vec![remote.public_key.as_slice().try_into().unwrap()];
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        let (mut client, req) = peer(&mut node, &remote);
+        let req_digest = Message::decode(&req.frame, Some(&owner.public_key), &check)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let empty = Message {
+            chain: chain.clone(),
+            sender: remote_id,
+            slot: 0,
+            body: MessageBody::Portion {
+                request_digest: req_digest,
+                count: 0,
+                more: 0,
+            },
+        }
+        .encode(Some(&remote))
+        .unwrap();
+        client.try_send_answer(&req, &empty).unwrap();
+        for _ in 0..20 {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Part A: PruneOutcome::Compacted via mark_block_final_and_prune on a ratified slot + CHECK.
+        let a = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::RuleSwitch {
+                name: "flag".into(),
+                enabled: true,
+            },
+        };
+        let v = Value {
+            amendment_digest: a.digest().unwrap(),
+            time: 2 * STEP,
+        };
+        node.propose(a.clone()).unwrap();
+        node.operator_yes(a).unwrap();
+        node.tick(2 * STEP).unwrap();
+        node.deliver_binary_coin(1, 0, 0, true).unwrap();
+        let check1 = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let d1 = node.engine().stored_check_digest(&check1).unwrap();
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&d1));
+        let rebuilds_before = node.engine().metrics().rebuilds;
+        node.mark_block_final_and_prune(2 * STEP, [(1, v)]).unwrap();
+        assert_eq!(
+            node.engine().metrics().rebuilds,
+            rebuilds_before + 1,
+            "slot prune must take the PruneOutcome::Compacted path"
+        );
+        assert!(
+            node.peers.values().next().unwrap().recent_checks.is_empty(),
+            "PruneOutcome::Compacted must clear pruned CHECKs from recent_checks"
+        );
+
+        // Part B: replace_log path directly (used on view-change / full log replacement).
+        node.tick(3 * STEP).unwrap();
+        let check2 = node
+            .engine()
+            .stored_messages()
+            .iter()
+            .find(|f| kind(f, node.chain.len()) == 4)
+            .unwrap()
+            .clone();
+        let d2 = node.engine().stored_check_digest(&check2).unwrap();
+        assert!(node
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .recent_checks
+            .contains_key(&d2));
+        node.engine.mark_block_final(3 * STEP, []).unwrap();
+        node.engine.prune_finalized().unwrap();
+        node.replace_log(Vec::new()).unwrap();
+        assert!(
+            node.peers.values().next().unwrap().recent_checks.is_empty(),
+            "replace_log must clear pruned CHECKs from recent_checks"
+        );
+        let _ = client;
     }
 }
