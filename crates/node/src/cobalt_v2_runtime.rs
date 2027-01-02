@@ -731,7 +731,8 @@ impl<'a> CobaltV2Node<'a> {
                 debug_assert!(dropped_hashes.is_empty());
                 Ok(())
             }
-            PreparedPersistence::FinalXOnly(final_x) => {
+            PreparedPersistence::FinalXOnly(final_x) if self.store.supports_final_x_sidecar() => {
+                debug_assert!(prepared.sends().is_empty());
                 self.halted = true;
                 self.store.commit_final_x(*final_x)?;
                 let (outcome, dropped_hashes) = self.engine.apply_prepared_mark_and_prune(prepared);
@@ -740,7 +741,7 @@ impl<'a> CobaltV2Node<'a> {
                 self.halted = false;
                 Ok(())
             }
-            PreparedPersistence::Commit => {
+            PreparedPersistence::FinalXOnly(_) | PreparedPersistence::Commit => {
                 let snapshot =
                     encode_snapshot(prepared.full_stored_state(&self.engine)).map_err(invalid)?;
                 let sends = prepared.sends().to_vec();
@@ -6075,7 +6076,6 @@ mod tests {
             // Advance 5 blocks where only final_x_ms changes (z_ms and listed unchanged).
             // Each block must write only the 88-byte sidecar while leaving cobalt-v2.snapshot untouched.
             let mut checkpoint_writes = Vec::new();
-            let t0 = Instant::now();
             for _ in 0..5 {
                 current_x += 250;
                 let before_metrics = node.engine().metrics();
@@ -6096,14 +6096,10 @@ mod tests {
                 assert_eq!(node.engine().metrics(), before_metrics);
                 checkpoint_writes.push(delta);
             }
-            let elapsed_us = t0.elapsed().as_micros();
             assert_eq!(
                 sha3_256_bytes(&std::fs::read(dir.path().join("cobalt-v2.snapshot")).unwrap()),
                 snap_hash_before,
                 "cobalt-v2.snapshot must remain byte-for-byte unchanged across FinalXOnly updates"
-            );
-            eprintln!(
-                "FINAL_X_CHECKPOINT slots={target_slots} snapshot_bytes={snap_len} per_block_written={checkpoint_writes:?} total_5_blocks_us={elapsed_us}"
             );
             per_block_bytes.push((target_slots, snap_len, checkpoint_writes));
 
@@ -6267,5 +6263,65 @@ mod tests {
         let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         assert_eq!(reopened.engine().stored_state(), expected);
         assert!(reopened.engine().supports(&p16));
+    }
+
+    #[test]
+    fn v5_store_upgrade_does_one_full_v6_commit_before_first_final_x_sidecar() {
+        let owner = signer(99);
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || config(&owner);
+
+        // Create a live store with final_block_z and final_x_ms committed, then rewrite
+        // its snapshot header back to format v5 (\x05) with a valid checksum to simulate
+        // upgrading an existing v5 node.
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
+        node.mark_block_final_and_prune_at(30_000, 30_000, [])
+            .unwrap();
+        drop(node);
+
+        let snap_path = dir.path().join("cobalt-v2.snapshot");
+        let mut bytes = std::fs::read(&snap_path).unwrap();
+        assert!(bytes.starts_with(b"PFT-Cobalt-v2\x06"));
+        bytes[13] = 0x05;
+        let data_len = bytes.len() - 32;
+        let cs = sha3_256_bytes(&bytes[..data_len]);
+        bytes[data_len..].copy_from_slice(&cs);
+        std::fs::write(&snap_path, &bytes).unwrap();
+        assert!(!dir.path().join("cobalt-v2.final-x").exists());
+
+        // Reopen the v5 snapshot: first FinalXOnly block must do ONE full v6 commit
+        // (upgrading cobalt-v2.snapshot to \x06 with no sidecar written yet).
+        let mut upgraded =
+            CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let before_first = upgraded.store_written_bytes();
+        upgraded
+            .mark_block_final_and_prune_at(30_250, 30_000, [])
+            .unwrap();
+        assert!(
+            upgraded.store_written_bytes() - before_first > 88,
+            "first final_x-only block on a v5 snapshot must perform one full v6 commit"
+        );
+        assert!(std::fs::read(&snap_path)
+            .unwrap()
+            .starts_with(b"PFT-Cobalt-v2\x06"));
+        assert!(!dir.path().join("cobalt-v2.final-x").exists());
+
+        // Subsequent FinalXOnly block now uses the 88-byte sidecar.
+        let before_second = upgraded.store_written_bytes();
+        upgraded
+            .mark_block_final_and_prune_at(30_500, 30_000, [])
+            .unwrap();
+        assert_eq!(upgraded.store_written_bytes() - before_second, 88);
+        assert_eq!(
+            std::fs::metadata(dir.path().join("cobalt-v2.final-x"))
+                .unwrap()
+                .len(),
+            88
+        );
+
+        let expected = upgraded.engine().stored_state();
+        drop(upgraded);
+        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(reopened.engine().stored_state(), expected);
     }
 }
