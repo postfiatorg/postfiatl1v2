@@ -342,7 +342,21 @@ def endpoint_monitor(endpoint: dict[str, Any]) -> dict[str, Any]:
         for result in methods
         if isinstance(result.get("latency_ms"), (int, float))
     ]
-    metrics = method_response(method_by_name(endpoint, "metrics"))
+    metrics_call = method_by_name(endpoint, "metrics")
+    metrics = method_response(metrics_call)
+    observed = metrics.get("observed_unix_ms")
+    requested = metrics_call.get("requested_unix_ms")
+    latency = metrics_call.get("latency_ms")
+    # This node's clock minus the middle of our own request to it, so that the
+    # doctor reading the endpoints one after another is not counted as skew.
+    clock_offset_ms = (
+        round(observed - (requested + latency / 2))
+        if type(observed) is int
+        and type(requested) is int
+        and type(latency) in (int, float)
+        and math.isfinite(latency)
+        else None
+    )
     receipts_result = method_result(method_by_name(endpoint, "receipts"))
     account = method_response(method_by_name(endpoint, "account"))
     account_tx = method_response(method_by_name(endpoint, "account_tx"))
@@ -403,6 +417,7 @@ def endpoint_monitor(endpoint: dict[str, Any]) -> dict[str, Any]:
         "validator_count": summary.get("validator_count"),
         "write_posture": summary.get("write_posture"),
         "observed_unix_ms": metrics.get("observed_unix_ms"),
+        "clock_offset_ms": clock_offset_ms,
         "consensus": {
             "block_certificate_count": consensus_metrics.get("block_certificate_count"),
             "block_certificate_vote_count": consensus_metrics.get(
@@ -560,6 +575,14 @@ def monitor_checks(
         for monitor in monitors
         if isinstance(monitor.get("observed_unix_ms"), int)
     ]
+    clock_offsets = [
+        monitor.get("clock_offset_ms")
+        for monitor in monitors
+        if isinstance(monitor.get("observed_unix_ms"), int)
+    ]
+    # Older doctor reports have no request times: keep comparing the clocks as read.
+    if clock_offsets and all(type(offset) is int for offset in clock_offsets):
+        observed_clocks = clock_offsets
     validator_clock_skew_ms = (
         max(observed_clocks) - min(observed_clocks)
         if len(observed_clocks) >= 2

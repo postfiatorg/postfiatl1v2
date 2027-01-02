@@ -449,6 +449,7 @@ def run_method(
         request_path=request_path,
         args=args,
     )
+    requested_unix_ms = time.time_ns() // 1_000_000
     try:
         response_bytes, latency_ms = send_rpc(
             endpoint=endpoint,
@@ -474,6 +475,7 @@ def run_method(
             "method": method,
             "ok": True,
             "latency_ms": latency_ms,
+            "requested_unix_ms": requested_unix_ms,
             "response_bytes": len(response_bytes),
             "request_file": rel(request_path),
             "response_file": rel(response_path),
