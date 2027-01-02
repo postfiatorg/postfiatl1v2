@@ -1,0 +1,25 @@
+{
+ "coin": "Example: half on Binance",
+ "as_of": "invented for this example",
+ "source": "invented for this example",
+ "holdings": [
+  {
+   "name": "Margin on Binance",
+   "venue": "binance",
+   "kind": "exchange",
+   "value": 45
+  },
+  {
+   "name": "Unnamed exchange",
+   "venue": "unnamed",
+   "kind": "exchange",
+   "value": 10
+  },
+  {
+   "name": "Coins on chain",
+   "venue": "",
+   "kind": "on_chain",
+   "value": 45
+  }
+ ]
+}

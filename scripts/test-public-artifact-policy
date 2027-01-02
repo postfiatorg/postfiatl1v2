@@ -125,6 +125,9 @@ EXPECTED = {
     "crates/ethereum-contracts/test/fixtures/tier4-bb2ea0595/PFTLFinalityVerifierV1.bin": "c7c5889f4d81e0fc6a10520eb151b25781e1ada042b0407ba4c4e5300fd262af",
     "crates/ethereum-contracts/test/fixtures/tier4-bb2ea0595/PfUsdcIngressAnchorV1.bin": "d09661a323b910576bee1f5d2f99da4d6eba2ef7b4f0189b81fa61aacdda8d49",
     "docs/assets/navcoin-export-fork.png": "e74bac971bf81d6204471c8506c344bf029eb129d1f9d4d675d4cf578cdce442",
+    # Hash-pinned hourly prices for the November 2022 replay, rebuilt from public
+    # archives by `nav_credit_spread.py replay --refetch`.
+    "tools/nav-credit-spread/replay/inputs.csv.gz": "dc60d0cde15276edfd1045daa7f9abc5e2ed98005af027b350be4d217b825578",
 }
 
 

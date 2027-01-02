@@ -1,0 +1,13 @@
+{
+ "coin": "B24",
+ "as_of": "2026-12-25",
+ "source": "https://tasknode.postfiat.org/#l1-wallet/navcoins/b24",
+ "holdings": [
+  {
+   "name": "Schwab account",
+   "venue": "schwab",
+   "kind": "exchange",
+   "value": 1
+  }
+ ]
+}
