@@ -57,6 +57,7 @@ pub const RELEASE_KEYSET_ROTATION_CONTEXT: &str = "postfiat-l1-v2/release-keyset
 /// state are excluded too.
 pub const DEFAULT_BACKUP_EXCLUDES: &[&str] = &[
     crate::CONSENSUS_V2_SAFETY_DIR,
+    crate::KEPT,
     crate::CONSENSUS_V2_QC_DIR,
     "block_proposal_vote_locks",
     "transport_votes",
@@ -3879,6 +3880,9 @@ mod tests {
     #[test]
     fn the_backup_holds_no_key_and_no_vote_record_and_keeps_owner_and_mode() {
         let fixture = Fixture::new("backup");
+        let kept = fixture.options.data_dir.join(crate::KEPT);
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("1.0.Prepare.vote"), b"kept").unwrap();
         let hooks = fixture.hooks();
         let report = execute_upgrade(&fixture.options, &hooks);
         assert_eq!(report.exit_code, UPGRADE_EXIT_OK, "{report:?}");

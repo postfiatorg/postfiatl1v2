@@ -307,6 +307,24 @@ pub fn create_consensus_v2_prepare_vote(
     key_file: &Path,
     validator_id: &str,
 ) -> io::Result<ConsensusV2Vote> {
+    create_consensus_v2_prepare_vote_for_collection(
+        data_dir,
+        proposal,
+        timeout_certificate,
+        key_file,
+        validator_id,
+        false,
+    )
+}
+
+pub fn create_consensus_v2_prepare_vote_for_collection(
+    data_dir: &Path,
+    proposal: &ConsensusV2Proposal,
+    timeout_certificate: Option<&ConsensusV2TimeoutCertificate>,
+    key_file: &Path,
+    validator_id: &str,
+    keep: bool,
+) -> io::Result<ConsensusV2Vote> {
     crate::storage_vote_guard::require_unambiguous_storage_for_vote(
         data_dir,
         proposal.round.height,
@@ -328,6 +346,7 @@ pub fn create_consensus_v2_prepare_vote(
         &graph,
         |authorized_domain, authorized_validators, _| {
             sign_consensus_v2_vote(
+                keep,
                 data_dir,
                 key_file,
                 validator_id,
@@ -360,6 +379,22 @@ pub fn create_consensus_v2_precommit_vote(
     key_file: &Path,
     validator_id: &str,
 ) -> io::Result<ConsensusV2Vote> {
+    create_consensus_v2_precommit_vote_for_collection(
+        data_dir,
+        prepare_qc,
+        key_file,
+        validator_id,
+        false,
+    )
+}
+
+pub fn create_consensus_v2_precommit_vote_for_collection(
+    data_dir: &Path,
+    prepare_qc: &ConsensusV2QuorumCertificate,
+    key_file: &Path,
+    validator_id: &str,
+    keep: bool,
+) -> io::Result<ConsensusV2Vote> {
     crate::storage_vote_guard::require_unambiguous_storage_for_vote(
         data_dir,
         prepare_qc.round.height,
@@ -374,6 +409,7 @@ pub fn create_consensus_v2_precommit_vote(
         prepare_qc,
         |authorized_domain, authorized_validators, _| {
             sign_consensus_v2_vote(
+                keep,
                 data_dir,
                 key_file,
                 validator_id,
@@ -553,6 +589,18 @@ pub fn create_consensus_v2_timeout_vote(
                 graph,
             )
             .map_err(ordering_error)?;
+            if crate::NodeStore::new(data_dir)
+                .read_genesis()
+                .is_ok_and(|g| g.validator_profile.is_some())
+            {
+                trace_vote_time(
+                    "timeout",
+                    validator_id,
+                    round,
+                    vote.phase,
+                    std::time::SystemTime::now(),
+                );
+            }
             Ok(vote)
         },
     )
@@ -585,13 +633,21 @@ pub fn assemble_consensus_v2_commit(
     )
 }
 
+#[derive(Default)]
+struct ReplyHistory {
+    first: Option<ConsensusV2Vote>,
+    reported: bool,
+}
+
+type ReplySlots = BTreeMap<(ConsensusV2Phase, String), std::sync::Arc<Mutex<ReplyHistory>>>;
+
 /// One coordinator's snapshot for validating replies and building both QCs.
 /// Never supplied by a peer, persisted, or used to authorize a signature.
 pub struct ConsensusV2VoteRound {
     data_dir: std::path::PathBuf,
     height: u64,
     context: (ConsensusV2Domain, ConsensusV2ValidatorSet),
-    verified: Mutex<BTreeMap<(ConsensusV2Phase, String), ConsensusV2Vote>>,
+    verified: Mutex<ReplySlots>,
 }
 
 impl ConsensusV2VoteRound {
@@ -622,20 +678,51 @@ impl ConsensusV2VoteRound {
 
     /// Share successful response checks with early quorum counting. The domain,
     /// scheme and keys are immutable for this instance. Keep at most one full
-    /// signed vote per committee member per phase, and verify outside the lock.
+    /// signed vote per member per phase. Serialize verification only for that voter.
     /// Certification and commit verification still run independently.
     pub fn verify_reply(&self, vote: &ConsensusV2Vote) -> io::Result<()> {
+        self.record_reply(vote, false)
+    }
+
+    pub fn record_reply(&self, vote: &ConsensusV2Vote, watch: bool) -> io::Result<()> {
         if vote.round.height != self.height {
             return Err(invalid_data("vote round height mismatch"));
         }
         let key = (vote.phase, vote.validator.clone());
-        let verified = || self.verified.lock().unwrap_or_else(|e| e.into_inner());
-        if verified().get(&key) == Some(vote) {
+        // Do not allocate entries for unverified, peer-chosen names.
+        let (domain, validators) = self.context();
+        if !validators
+            .validators
+            .iter()
+            .any(|v| v.validator_id == vote.validator)
+        {
+            return Err(invalid_data("unknown vote signer"));
+        }
+        let slot = self
+            .verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut history = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if history.first.as_ref() == Some(vote) {
             return Ok(());
         }
-        let (domain, validators) = self.context();
         verify_consensus_v2_vote(domain, validators, vote).map_err(ordering_error)?;
-        verified().insert(key, vote.clone());
+        let ReplyHistory { first, reported } = &mut *history;
+        let first = first.get_or_insert_with(|| vote.clone());
+        if watch && first.round == vote.round && first.block != vote.block {
+            if !*reported {
+                *reported = true;
+                let evidence = serde_json::to_string(&[&*first, vote]).map_err(invalid_data)?;
+                drop(history);
+                eprintln!("WARN conflicting signed votes {evidence}");
+            }
+            return Err(invalid_data(
+                "conflicting vote after this validator's first answer",
+            ));
+        }
         Ok(())
     }
 
@@ -835,7 +922,22 @@ fn check_signer_key(
     Ok(())
 }
 
+pub fn trace_vote_time(
+    event: &str,
+    validator: &str,
+    round: ConsensusV2Round,
+    phase: ConsensusV2Phase,
+    at: std::time::SystemTime,
+) {
+    let unix_ms = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    eprintln!("vote_time event={event} unix_ms={unix_ms} height={} view={} phase={phase:?} validator={validator}", round.height, round.view);
+}
+
 fn sign_consensus_v2_vote(
+    keep: bool,
     data_dir: &Path,
     key_file: &Path,
     validator_id: &str,
@@ -860,10 +962,33 @@ fn sign_consensus_v2_vote(
     let message = consensus_v2_vote_signing_bytes(&vote).map_err(ordering_error)?;
     vote.signature.signature_hex =
         bytes_to_hex(&signer.sign(&key.node_id, CONSENSUS_V2_VOTE_CONTEXT, &message)?);
+    if keep {
+        trace_vote_time(
+            "signed",
+            validator_id,
+            round,
+            phase,
+            std::time::SystemTime::now(),
+        );
+    }
     if phase == ConsensusV2Phase::Prepare {
         crate::crash_injection::cut("C2b", data_dir, Some(round.height), Some(round.view));
+    } else {
+        crate::crash_injection::cut("C2d", data_dir, Some(round.height), Some(round.view));
     }
     verify_consensus_v2_vote(&vote.domain, validators, &vote).map_err(ordering_error)?;
+    if keep {
+        let path = crate::kept_vote_path(data_dir, &vote.domain, round, phase);
+        let write = || -> io::Result<()> {
+            std::fs::create_dir_all(path.parent().expect("kept votes directory"))?;
+            let tmp = path.with_extension("vote.tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&vote).map_err(invalid_data)?)?;
+            std::fs::rename(tmp, &path)
+        };
+        if let Err(error) = write() {
+            eprintln!("WARN could not keep vote {}: {error}", path.display());
+        }
+    }
     Ok(vote)
 }
 
