@@ -502,6 +502,91 @@ class MonitorSnapshotTest(unittest.TestCase):
             self.assertEqual(report["recent_receipts"]["accepted_count"], 1)
             self.assertEqual(report["recent_receipts"]["rejected_count"], 1)
 
+    def run_main_with_doctor(self, root: Path, fake_doctor) -> int:  # noqa: ANN001
+        """Run main() with the script's `subprocess` replaced, so `run_local`
+        starts `fake_doctor` instead of scripts/testnet-rpc-doctor."""
+        subprocess_module = mock.Mock(run=fake_doctor, PIPE=-1)
+        with mock.patch.dict(
+            self.module["run_local"].__globals__, {"subprocess": subprocess_module}
+        ):
+            return self.module["main"]([
+                "--endpoint", "validator-0=127.0.0.1:1",
+                "--endpoint", "validator-1=127.0.0.1:2",
+                "--no-build",
+                "--log-dir", str(root / "logs"),
+                "--alert-spool-dir", str(root / "alerts"),
+                "--output", str(root / "snapshot.json"),
+            ])
+
+    def test_failed_rpc_doctor_report_still_writes_critical_snapshot_and_alert(self) -> None:
+        # testnet-rpc-doctor writes its report and exits 1 when doctor_ok is
+        # false (here validator-1 does not answer). The snapshot must still be
+        # written as critical with rpc_doctor_failed, and one alert spooled.
+        calls: list[list[str]] = []
+
+        def fake_doctor(command, **kwargs):  # noqa: ANN001, ANN202
+            calls.append(command)
+            output = Path(command[command.index("--output") + 1])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps({
+                "doctor_ok": False,
+                "checks": {
+                    "doctor_ok": False,
+                    "all_endpoints_ok": False,
+                    "chain_consistent": True,
+                    "registry_root_consistent": True,
+                },
+                "endpoints": [
+                    {"summary": {"label": "validator-0", "ok": True, "block_height": 3}, "methods": []},
+                    {"summary": {"label": "validator-1", "ok": False}, "methods": []},
+                ],
+            }))
+            return mock.Mock(returncode=1, stdout="testnet_rpc_doctor_status=failed\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code = self.run_main_with_doctor(root, fake_doctor)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "scripts/testnet-rpc-doctor")
+            report = json.loads((root / "snapshot.json").read_text())
+            self.assertIs(report["doctor_ok"], False)
+            self.assertIs(report["monitor_ok"], False)
+            self.assertEqual(report["checks"]["status"], "critical")
+            self.assertIn("rpc_doctor_failed", report["checks"]["criticals"])
+            self.assertEqual(report["checks"]["online_endpoint_count"], 1)
+            alerts = list((root / "alerts").iterdir())
+            self.assertEqual(len(alerts), 1)
+            event = json.loads(alerts[0].read_text())
+            self.assertEqual(event["severity"], "critical")
+            self.assertIn("rpc_doctor_failed", event["criticals"])
+
+    def test_rpc_doctor_failure_without_report_still_raises_and_ignores_stale_report(self) -> None:
+        # A doctor that exits non-zero without writing a report (usage error,
+        # missing postfiat-rpc-sdk) still raises, even when a passing report from
+        # an earlier run sits at the same path: that stale report is never read.
+
+        def fake_doctor(command, **kwargs):  # noqa: ANN001, ANN202
+            return mock.Mock(
+                returncode=1,
+                stdout="",
+                stderr="postfiat-rpc-sdk binary missing: target/debug/postfiat-rpc-sdk\n",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stale = root / "logs" / "rpc-doctor.json"
+            stale.parent.mkdir(parents=True)
+            stale.write_text(json.dumps({
+                "doctor_ok": True,
+                "checks": {"doctor_ok": True, "chain_consistent": True, "registry_root_consistent": True},
+                "endpoints": [],
+            }))
+            with self.assertRaisesRegex(RuntimeError, "postfiat-rpc-sdk binary missing"):
+                self.run_main_with_doctor(root, fake_doctor)
+            self.assertFalse((root / "snapshot.json").exists())
+            self.assertFalse((root / "alerts").exists())
+
     def test_alert_event_spool_is_private_durable_and_contains_semantics(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             spool = Path(temporary) / "alerts"

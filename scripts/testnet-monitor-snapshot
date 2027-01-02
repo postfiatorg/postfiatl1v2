@@ -895,7 +895,16 @@ def main(argv: list[str]) -> int:
             command.extend(["--account-tx-to-height", str(args.account_tx_to_height)])
     if args.no_build:
         command.append("--no-build")
-    run_local(command)
+    # testnet-rpc-doctor writes its report and then exits 1 when doctor_ok is
+    # false (an endpoint down, lagging or disagreeing); monitor_checks turns that
+    # report into the rpc_doctor_failed critical. A failure that wrote no report
+    # still raises. Remove an earlier run's report first so it is never read.
+    doctor_report.unlink(missing_ok=True)
+    try:
+        run_local(command)
+    except RuntimeError:
+        if not doctor_report.is_file():
+            raise
     doctor = load_json(doctor_report)
     account_tx_history = (
         run_account_tx_history(args)
