@@ -3552,43 +3552,73 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                     let other_bound = other_cap_n.max(1);
                     let polls = (prio_bound.max(other_bound) * 4).max(32);
 
-                    for poll_idx in 1..=polls {
-                        // Optional transient peer that breaks off mid-pass after
-                        // consuming partial I/O, verifying Disconnected eviction.
-                        let prio_drop_key =
-                            if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
-                                next_high_key += 1;
-                                Some(next_high_key)
-                            } else {
-                                None
-                            };
-                        let other_drop_key =
-                            if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
-                                next_high_key += 1;
-                                Some(next_high_key)
-                            } else {
-                                None
-                            };
+                    let mut prio_drop_w =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
+                    let mut prio_drop_r =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
+                    let mut other_drop_w =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
+                    let mut other_drop_r =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
 
-                        let mut prio_keys = prio_persistent.clone();
-                        prio_keys.extend_from_slice(&prio_faulty);
-                        if let Some(dk) = prio_drop_key {
-                            prio_keys.push(dk);
+                    for poll_idx in 1..=polls {
+                        // Separate write and read active sets so each mid-pass
+                        // drop peer stays queued until it reaches the front,
+                        // consumes `peer_cap - 1` bytes, and disconnects.
+                        let mut prio_w_keys = prio_persistent.clone();
+                        prio_w_keys.extend_from_slice(&prio_faulty);
+                        if let Some(dk) = prio_drop_w {
+                            prio_w_keys.push(dk);
                         }
-                        let mut other_keys = other_persistent.clone();
-                        other_keys.extend_from_slice(&other_faulty);
-                        if let Some(dk) = other_drop_key {
-                            other_keys.push(dk);
+                        let mut other_w_keys = other_persistent.clone();
+                        other_w_keys.extend_from_slice(&other_faulty);
+                        if let Some(dk) = other_drop_w {
+                            other_w_keys.push(dk);
+                        }
+
+                        let mut prio_r_keys = prio_persistent.clone();
+                        prio_r_keys.extend_from_slice(&prio_faulty);
+                        if let Some(dk) = prio_drop_r {
+                            prio_r_keys.push(dk);
+                        }
+                        let mut other_r_keys = other_persistent.clone();
+                        other_r_keys.extend_from_slice(&other_faulty);
+                        if let Some(dk) = other_drop_r {
+                            other_r_keys.push(dk);
                         }
 
                         let mut prio_served_this_poll: BTreeSet<u32> = BTreeSet::new();
                         let mut other_served_this_poll: BTreeSet<u32> = BTreeSet::new();
+                        let mut prio_drop_w_fired = false;
+                        let mut other_drop_w_fired = false;
+                        let mut prio_drop_r_fired = false;
+                        let mut other_drop_r_fired = false;
 
                         // Separate write pass via shared production function
                         let mut total_written = 0usize;
                         run_two_class_budgeted_pass(
-                            &prio_keys,
-                            &other_keys,
+                            &prio_w_keys,
+                            &other_w_keys,
                             &mut pw_queue,
                             &mut sw_queue,
                             POLL_WRITE_BUDGET,
@@ -3598,9 +3628,14 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                                 if peer_cap == 0 {
                                     return TurnResult::Exhausted;
                                 }
-                                if Some(key) == prio_drop_key || Some(key) == other_drop_key {
-                                    let partial = (64 * 1024).min(peer_cap);
+                                if Some(key) == prio_drop_w || Some(key) == other_drop_w {
+                                    let partial = peer_cap.saturating_sub(1);
                                     total_written += partial;
+                                    if Some(key) == prio_drop_w {
+                                        prio_drop_w_fired = true;
+                                    } else {
+                                        other_drop_w_fired = true;
+                                    }
                                     return TurnResult::Disconnected {
                                         io_used: partial,
                                         received_bytes: 0,
@@ -3622,7 +3657,9 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                                 } else {
                                     other_served_this_poll.insert(key);
                                 }
-                                if demand > 0 && moved > 0 {
+                                // Only count genuine service turns (not a 1-byte
+                                // remnant left behind by a disconnecting peer).
+                                if demand > 0 && moved > 1 {
                                     let (last_map, gap_map) = if is_priority {
                                         (&mut prio_last_w, &mut prio_max_gap_w)
                                     } else {
@@ -3644,8 +3681,8 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                         // Separate read pass via shared production function
                         let mut total_read = 0usize;
                         run_two_class_budgeted_pass(
-                            &prio_keys,
-                            &other_keys,
+                            &prio_r_keys,
+                            &other_r_keys,
                             &mut pr_queue,
                             &mut sr_queue,
                             POLL_READ_BUDGET,
@@ -3655,9 +3692,14 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                                 if peer_cap == 0 {
                                     return TurnResult::Exhausted;
                                 }
-                                if Some(key) == prio_drop_key || Some(key) == other_drop_key {
-                                    let partial = (64 * 1024).min(peer_cap);
+                                if Some(key) == prio_drop_r || Some(key) == other_drop_r {
+                                    let partial = peer_cap.saturating_sub(1);
                                     total_read += partial;
+                                    if Some(key) == prio_drop_r {
+                                        prio_drop_r_fired = true;
+                                    } else {
+                                        other_drop_r_fired = true;
+                                    }
                                     return TurnResult::Disconnected {
                                         io_used: partial,
                                         received_bytes: 0,
@@ -3679,7 +3721,7 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                                 } else {
                                     other_served_this_poll.insert(key);
                                 }
-                                if demand > 0 && moved > 0 {
+                                if demand > 0 && moved > 1 {
                                     let (last_map, gap_map) = if is_priority {
                                         (&mut prio_last_r, &mut prio_max_gap_r)
                                     } else {
@@ -3697,6 +3739,23 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                             },
                         );
                         assert!(total_read <= POLL_READ_BUDGET);
+
+                        if prio_drop_w_fired {
+                            next_high_key += 1;
+                            prio_drop_w = Some(next_high_key);
+                        }
+                        if other_drop_w_fired {
+                            next_high_key += 1;
+                            other_drop_w = Some(next_high_key);
+                        }
+                        if prio_drop_r_fired {
+                            next_high_key += 1;
+                            prio_drop_r = Some(next_high_key);
+                        }
+                        if other_drop_r_fired {
+                            next_high_key += 1;
+                            other_drop_r = Some(next_high_key);
+                        }
 
                         // Every faulty peer that was served reconnects with a
                         // strictly higher key for the next poll.
@@ -3718,7 +3777,11 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                         let (w_dem, r_dem) = prio_loads[&key];
                         if w_dem > 0 {
                             let last = prio_last_w.get(&key).copied().unwrap_or(0);
-                            let gap = prio_max_gap_w.get(&key).copied().unwrap_or(usize::MAX);
+                            let gap = prio_max_gap_w
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
                             assert!(
                                 last > 0 && gap <= prio_bound,
                                 "priority peer {key} (n={n_prio}, others={n_other}) write starved: last={last} gap={gap} bound={prio_bound}"
@@ -3726,7 +3789,11 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                         }
                         if r_dem > 0 {
                             let last = prio_last_r.get(&key).copied().unwrap_or(0);
-                            let gap = prio_max_gap_r.get(&key).copied().unwrap_or(usize::MAX);
+                            let gap = prio_max_gap_r
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
                             assert!(
                                 last > 0 && gap <= prio_bound,
                                 "priority peer {key} (n={n_prio}, others={n_other}) read starved: last={last} gap={gap} bound={prio_bound}"
@@ -3737,7 +3804,11 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                         let (w_dem, r_dem) = other_loads[&key];
                         if w_dem > 0 {
                             let last = other_last_w.get(&key).copied().unwrap_or(0);
-                            let gap = other_max_gap_w.get(&key).copied().unwrap_or(usize::MAX);
+                            let gap = other_max_gap_w
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
                             assert!(
                                 last > 0 && gap <= other_bound,
                                 "stranger peer {key} (n={n_other}, prio={n_prio}) write starved: last={last} gap={gap} bound={other_bound}"
@@ -3745,7 +3816,11 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
                         }
                         if r_dem > 0 {
                             let last = other_last_r.get(&key).copied().unwrap_or(0);
-                            let gap = other_max_gap_r.get(&key).copied().unwrap_or(usize::MAX);
+                            let gap = other_max_gap_r
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
                             assert!(
                                 last > 0 && gap <= other_bound,
                                 "stranger peer {key} (n={n_other}, prio={n_prio}) read starved: last={last} gap={gap} bound={other_bound}"
@@ -3756,6 +3831,73 @@ fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
             }
         }
     }
+}
+
+#[test]
+fn run_class_pass_keeps_truncated_peer_at_front_after_disconnected_peers_spend_budget() {
+    let mut queue = VecDeque::new();
+    let active = [1u32, 2, 3, 10, 11];
+    let mut budget = STRANGER_POLL_BUDGET_RESERVE;
+    let bad_chunk = (budget - 1) / 3;
+    let bad_last = (budget - 1) - bad_chunk * 2;
+
+    run_class_pass(
+        &active,
+        &mut queue,
+        &mut budget,
+        POLL_RECEIVED_BYTES_BUDGET,
+        PEER_IO_BUDGET_PER_POLL,
+        |key, peer_cap, _recv_rem| match key {
+            1 | 2 => TurnResult::Disconnected {
+                io_used: bad_chunk.min(peer_cap),
+                received_bytes: 0,
+            },
+            3 => TurnResult::Disconnected {
+                io_used: bad_last.min(peer_cap),
+                received_bytes: 0,
+            },
+            10 => {
+                assert_eq!(peer_cap, 1, "peer 10 should see only 1 byte left");
+                TurnResult::Served {
+                    io_used: 1,
+                    received_bytes: 1,
+                }
+            }
+            other => panic!("unexpected turn for peer {other}"),
+        },
+    );
+
+    assert_eq!(budget, 0);
+    assert_eq!(
+        queue,
+        VecDeque::from([10, 11]),
+        "peer 10 was truncated below turn_cap by earlier disconnected peers and must stay at the front"
+    );
+
+    // On the next poll with a fresh 1 MiB reserve, peer 10 gets the full turn_cap
+    // and rotates behind peer 11 so it cannot pin the front.
+    let mut next_budget = STRANGER_POLL_BUDGET_RESERVE;
+    let mut next_order = Vec::new();
+    run_class_pass(
+        &[10u32, 11],
+        &mut queue,
+        &mut next_budget,
+        POLL_RECEIVED_BYTES_BUDGET,
+        PEER_IO_BUDGET_PER_POLL,
+        |key, peer_cap, _recv_rem| {
+            if peer_cap == 0 {
+                return TurnResult::Exhausted;
+            }
+            next_order.push((key, peer_cap));
+            TurnResult::Served {
+                io_used: peer_cap,
+                received_bytes: peer_cap,
+            }
+        },
+    );
+    assert_eq!(next_order, vec![(10, STRANGER_POLL_BUDGET_RESERVE)]);
+    assert_eq!(next_budget, 0);
+    assert_eq!(queue, VecDeque::from([11, 10]));
 }
 
 #[test]

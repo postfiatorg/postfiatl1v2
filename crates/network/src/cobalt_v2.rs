@@ -95,7 +95,7 @@ fn run_class_pass<K: Ord + Copy>(
 ) -> usize {
     sync_class_queue(queue, active_keys);
     let turns = queue.len();
-    let mut any_served = false;
+    let turn_cap = peer_io_limit.min(*io_budget);
     let mut received_used = 0usize;
     for _ in 0..turns {
         let Some(&key) = queue.front() else {
@@ -122,21 +122,13 @@ fn run_class_pass<K: Ord + Copy>(
             } => {
                 *io_budget = io_budget.saturating_sub(io_used);
                 received_used = received_used.saturating_add(received_bytes);
-                if io_used >= peer_cap && peer_cap < peer_io_limit {
-                    // Cut short by the remaining class budget: stay at the front
-                    // unless this first live peer alone consumed a class budget
-                    // smaller than `peer_io_limit` (e.g. the 1 MiB stranger
-                    // reserve), in which case rotate it to the back so it cannot
-                    // pin the front.
-                    if !any_served {
-                        queue.pop_front();
-                        queue.push_back(key);
-                    }
+                if io_used >= peer_cap && peer_cap < turn_cap {
+                    // Somebody before this peer (including a disconnected peer)
+                    // spent budget and cut this turn short: keep it at the front.
                     break;
                 }
                 queue.pop_front();
                 queue.push_back(key);
-                any_served = true;
             }
         }
     }
