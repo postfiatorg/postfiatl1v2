@@ -40,8 +40,70 @@ fn invalid(_: impl std::fmt::Debug) -> io::Error {
 
 const QUANTUM: usize = 64 * 1024;
 const PEER_IO_BUDGET_PER_POLL: usize = 4 * 1024 * 1024;
-const POLL_IO_BUDGET: usize = 16 * 1024 * 1024;
+const POLL_WRITE_BUDGET: usize = 16 * 1024 * 1024;
+const POLL_READ_BUDGET: usize = 16 * 1024 * 1024;
 const POLL_RECEIVED_BYTES_BUDGET: usize = 16 * 1024 * 1024;
+/// Portion of each poll budget reserved for non-priority peers (strangers)
+/// when any are connected, so a catching-up validator can always make
+/// forward progress even while priority peers saturate their share.
+const STRANGER_POLL_BUDGET_RESERVE: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerTurnOutcome {
+    /// Disconnected before or during this turn; skip without affecting rotation.
+    Skipped,
+    /// Peer got its full turn (finished pending work or used a full per-peer cap).
+    Full,
+    /// Peer exhausted a clipped remaining class budget (< per-peer cap).
+    Truncated,
+    /// Class budget or received-bytes cap was already exhausted before this peer ran.
+    Exhausted,
+}
+
+fn class_poll_budgets(total_budget: usize, has_others: bool) -> (usize, usize) {
+    let reserve = if has_others {
+        STRANGER_POLL_BUDGET_RESERVE.min(total_budget)
+    } else {
+        0
+    };
+    (total_budget - reserve, reserve)
+}
+
+/// Serve peers in `[0..len)` starting at `*cursor % len` and advance `*cursor`
+/// to the first peer that did not get a full turn (or `(start + 1) % len` when
+/// every live peer got a full turn). If the first live peer alone consumes a
+/// class budget smaller than the per-peer cap (e.g. the stranger reserve),
+/// advance past it so it cannot pin the cursor.
+fn run_budgeted_class_pass(
+    len: usize,
+    cursor: &mut usize,
+    mut serve: impl FnMut(usize) -> PeerTurnOutcome,
+) {
+    if len == 0 {
+        return;
+    }
+    let start = *cursor % len;
+    let mut any_served = false;
+    let mut next_cursor = None;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        match serve(idx) {
+            PeerTurnOutcome::Skipped => {}
+            PeerTurnOutcome::Full => {
+                any_served = true;
+            }
+            PeerTurnOutcome::Truncated => {
+                next_cursor = Some(if !any_served { (idx + 1) % len } else { idx });
+                break;
+            }
+            PeerTurnOutcome::Exhausted => {
+                next_cursor = Some(idx);
+                break;
+            }
+        }
+    }
+    *cursor = next_cursor.unwrap_or((start + 1) % len);
+}
 
 /// COB-5 (1): once a frame begins, allow at least timeout (10s) plus 1 second
 /// per 65,536 bytes of declared plaintext length to finish it.
@@ -551,8 +613,10 @@ pub struct CobaltV2Transport<'a> {
     active_coin_keys: usize,
     start: Instant,
     scratch: Box<[u8; QUANTUM]>,
-    member_poll_cursor: usize,
-    stranger_poll_cursor: usize,
+    priority_write_cursor: usize,
+    priority_read_cursor: usize,
+    stranger_write_cursor: usize,
+    stranger_read_cursor: usize,
     charge_drops: u64,
     stranger_charges: StrangerCharges,
     identity_mismatches: Vec<(SocketAddr, ValidatorId)>,
@@ -596,8 +660,10 @@ impl<'a> CobaltV2Transport<'a> {
             peers: BTreeMap::new(),
             start: Instant::now(),
             scratch: Box::new([0; QUANTUM]),
-            member_poll_cursor: 0,
-            stranger_poll_cursor: 0,
+            priority_write_cursor: 0,
+            priority_read_cursor: 0,
+            stranger_write_cursor: 0,
+            stranger_read_cursor: 0,
             charge_drops: 0,
             stranger_charges: BTreeMap::new(),
             identity_mismatches: Vec::new(),
@@ -1213,35 +1279,10 @@ impl<'a> CobaltV2Transport<'a> {
         self.accept(now)?;
         let ms = now.duration_since(self.start).as_millis() as u64;
         let mut received = Vec::new();
-        let mut disconnected = Vec::new();
-        let mut member_addrs = Vec::new();
-        let mut stranger_addrs = Vec::new();
+        let mut disconnected = BTreeSet::new();
+        let mut priority_addrs = Vec::new();
+        let mut other_addrs = Vec::new();
         for (&addr, p) in &self.peers {
-            if self.view_members.contains(&p.id) {
-                member_addrs.push(addr);
-            } else {
-                stranger_addrs.push(addr);
-            }
-        }
-        if !member_addrs.is_empty() {
-            let start = self.member_poll_cursor % member_addrs.len();
-            member_addrs.rotate_left(start);
-        }
-        if !stranger_addrs.is_empty() {
-            let start = self.stranger_poll_cursor % stranger_addrs.len();
-            stranger_addrs.rotate_left(start);
-        }
-        let mut poll_budget = POLL_IO_BUDGET;
-        let mut received_bytes = 0usize;
-        let mut members_served = 0usize;
-        let mut strangers_served = 0usize;
-        let ordered = member_addrs
-            .iter()
-            .copied()
-            .map(|addr| (addr, true))
-            .chain(stranger_addrs.iter().copied().map(|addr| (addr, false)));
-        for (addr, member) in ordered {
-            let p = self.peers.get_mut(&addr).unwrap();
             let in_frame = p.incoming.len() > 0;
             let read_limit = if in_frame {
                 self.config.timeout
@@ -1270,38 +1311,106 @@ impl<'a> CobaltV2Transport<'a> {
                 || p.last_write
                     .is_some_and(|t| now.duration_since(t) >= self.config.timeout)
             {
-                disconnected.push(addr);
+                disconnected.insert(addr);
                 continue;
             }
-            if poll_budget == 0 {
-                continue;
+            // COB-9 (c)-(d): dealers and active coin holders outside view_members
+            // still belong in the priority service class (`gets_scaled_charges`),
+            // while member-only charges below keep using `view_members`.
+            if self.gets_scaled_charges(&p.id) {
+                priority_addrs.push(addr);
+            } else {
+                other_addrs.push(addr);
             }
-            let can_read = received_bytes < POLL_RECEIVED_BYTES_BUDGET;
-            if can_read {
-                if member {
-                    members_served += 1;
-                } else {
-                    strangers_served += 1;
-                }
+        }
+
+        // 1. Write pass: separate write budget and start cursor per class,
+        // reserving a slice for strangers so they can always progress.
+        let has_others = !other_addrs.is_empty();
+        let (mut priority_write_budget, stranger_write_reserve) =
+            class_poll_budgets(POLL_WRITE_BUDGET, has_others);
+        let write_peer = |peers: &mut BTreeMap<SocketAddr, Peer>,
+                          disconnected: &mut BTreeSet<SocketAddr>,
+                          addr: SocketAddr,
+                          class_budget: &mut usize|
+         -> PeerTurnOutcome {
+            if disconnected.contains(&addr) {
+                return PeerTurnOutcome::Skipped;
             }
-            let mut peer_write_budget = PEER_IO_BUDGET_PER_POLL.min(poll_budget);
+            if *class_budget == 0 {
+                return PeerTurnOutcome::Exhausted;
+            }
+            let p = peers.get_mut(&addr).unwrap();
+            let peer_cap = PEER_IO_BUDGET_PER_POLL.min(*class_budget);
+            let mut peer_write_budget = peer_cap;
             let before_write = peer_write_budget;
             let write_res = p.write_once(now, &mut peer_write_budget);
-            poll_budget = poll_budget.saturating_sub(before_write - peer_write_budget);
+            *class_budget = class_budget.saturating_sub(before_write - peer_write_budget);
             if write_res.is_err() {
-                disconnected.push(addr);
-                continue;
+                disconnected.insert(addr);
+                return PeerTurnOutcome::Skipped;
             }
-            if !can_read {
-                continue;
+            if peer_write_budget == 0 && peer_cap < PEER_IO_BUDGET_PER_POLL {
+                PeerTurnOutcome::Truncated
+            } else {
+                PeerTurnOutcome::Full
             }
+        };
+        let mut pw_cursor = self.priority_write_cursor;
+        run_budgeted_class_pass(priority_addrs.len(), &mut pw_cursor, |idx| {
+            write_peer(
+                &mut self.peers,
+                &mut disconnected,
+                priority_addrs[idx],
+                &mut priority_write_budget,
+            )
+        });
+        self.priority_write_cursor = pw_cursor;
+
+        let mut stranger_write_budget = stranger_write_reserve + priority_write_budget;
+        let mut sw_cursor = self.stranger_write_cursor;
+        run_budgeted_class_pass(other_addrs.len(), &mut sw_cursor, |idx| {
+            write_peer(
+                &mut self.peers,
+                &mut disconnected,
+                other_addrs[idx],
+                &mut stranger_write_budget,
+            )
+        });
+        self.stranger_write_cursor = sw_cursor;
+
+        // 2. Read pass: separate read I/O and received-bytes budgets and start
+        // cursors per class, independent of the write pass.
+        let (mut priority_read_budget, stranger_read_reserve) =
+            class_poll_budgets(POLL_READ_BUDGET, has_others);
+        let (priority_received_cap, stranger_received_reserve) =
+            class_poll_budgets(POLL_RECEIVED_BYTES_BUDGET, has_others);
+        let mut priority_received_bytes = 0usize;
+        let mut pr_cursor = self.priority_read_cursor;
+        let mut read_peer = |addr: SocketAddr,
+                             class_read_budget: &mut usize,
+                             class_received_bytes: &mut usize,
+                             class_received_cap: usize|
+         -> PeerTurnOutcome {
+            if disconnected.contains(&addr) {
+                return PeerTurnOutcome::Skipped;
+            }
+            let p = self.peers.get_mut(&addr).unwrap();
+            if *class_received_bytes >= class_received_cap
+                || (*class_read_budget == 0 && p.first.is_none())
+            {
+                return PeerTurnOutcome::Exhausted;
+            }
+            let member = self.view_members.contains(&p.id);
             // Drain a bounded burst of small votes when a validator is
             // consuming them as one atomic batch. Share one read budget across
             // the inner loop and cap total bytes queued in `received`.
-            let mut peer_read_budget = PEER_IO_BUDGET_PER_POLL.min(poll_budget);
+            let peer_cap = PEER_IO_BUDGET_PER_POLL.min(*class_read_budget);
+            let mut peer_read_budget = peer_cap;
             let mut budget = QUANTUM;
+            let mut peer_disconnected = false;
             for _ in 0..8 {
-                if received_bytes >= POLL_RECEIVED_BYTES_BUDGET {
+                if *class_received_bytes >= class_received_cap {
                     break;
                 }
                 if peer_read_budget == 0 && p.first.is_none() {
@@ -1309,7 +1418,8 @@ impl<'a> CobaltV2Transport<'a> {
                 }
                 let before_read = peer_read_budget;
                 let read = p.read_once(now, &mut self.scratch, &mut peer_read_budget);
-                poll_budget = poll_budget.saturating_sub(before_read - peer_read_budget);
+                *class_read_budget =
+                    class_read_budget.saturating_sub(before_read - peer_read_budget);
                 match read {
                     Ok(Some(frame)) => {
                         p.first_received.get_or_insert(now);
@@ -1320,14 +1430,16 @@ impl<'a> CobaltV2Transport<'a> {
                             &self.keys,
                             engine,
                         ) else {
-                            disconnected.push(addr);
+                            disconnected.insert(addr);
+                            peer_disconnected = true;
                             break;
                         };
                         // A frame in progress may finish under COB-5 (1). Only
                         // a verified PORTION starts the inter-frame deadline.
                         p.requests.note_peer_activity(now);
                         if p.requests.expired(now, self.config.timeout) {
-                            disconnected.push(addr);
+                            disconnected.insert(addr);
+                            peer_disconnected = true;
                             break;
                         }
                         let requested = matches!(reply, Reply::Single(..) | Reply::Portion { .. });
@@ -1398,15 +1510,16 @@ impl<'a> CobaltV2Transport<'a> {
                         ) == ChargeResult::ShouldDrop
                         {
                             self.charge_drops += 1;
-                            disconnected.push(addr);
+                            disconnected.insert(addr);
+                            peer_disconnected = true;
                             break;
                         }
-                        received_bytes = received_bytes.saturating_add(frame.len());
+                        *class_received_bytes = class_received_bytes.saturating_add(frame.len());
                         budget = budget.saturating_sub(frame.len());
                         let drain = engine.is_some()
                             && !portion_complete
                             && budget > 0
-                            && received_bytes < POLL_RECEIVED_BYTES_BUDGET
+                            && *class_received_bytes < class_received_cap
                             && matches!(
                                 requests::kind(&frame, &self.local.chain),
                                 Some(1..=13 | 15 | 16)
@@ -1432,30 +1545,43 @@ impl<'a> CobaltV2Transport<'a> {
                     }
                     Ok(None) => break,
                     Err(_) => {
-                        disconnected.push(addr);
+                        disconnected.insert(addr);
+                        peer_disconnected = true;
                         break;
                     }
                 }
             }
-        }
-        if !member_addrs.is_empty() && members_served > 0 {
-            let step = if members_served == member_addrs.len() {
-                1
+            if peer_disconnected {
+                PeerTurnOutcome::Skipped
+            } else if peer_read_budget == 0 && peer_cap < PEER_IO_BUDGET_PER_POLL {
+                PeerTurnOutcome::Truncated
             } else {
-                members_served
-            };
-            self.member_poll_cursor =
-                (self.member_poll_cursor.wrapping_add(step)) % member_addrs.len();
-        }
-        if !stranger_addrs.is_empty() && strangers_served > 0 {
-            let step = if strangers_served == stranger_addrs.len() {
-                1
-            } else {
-                strangers_served
-            };
-            self.stranger_poll_cursor =
-                (self.stranger_poll_cursor.wrapping_add(step)) % stranger_addrs.len();
-        }
+                PeerTurnOutcome::Full
+            }
+        };
+        run_budgeted_class_pass(priority_addrs.len(), &mut pr_cursor, |idx| {
+            read_peer(
+                priority_addrs[idx],
+                &mut priority_read_budget,
+                &mut priority_received_bytes,
+                priority_received_cap,
+            )
+        });
+        let mut stranger_read_budget = stranger_read_reserve + priority_read_budget;
+        let stranger_received_cap = stranger_received_reserve
+            + priority_received_cap.saturating_sub(priority_received_bytes);
+        let mut stranger_received_bytes = 0usize;
+        let mut sr_cursor = self.stranger_read_cursor;
+        run_budgeted_class_pass(other_addrs.len(), &mut sr_cursor, |idx| {
+            read_peer(
+                other_addrs[idx],
+                &mut stranger_read_budget,
+                &mut stranger_received_bytes,
+                stranger_received_cap,
+            )
+        });
+        self.priority_read_cursor = pr_cursor;
+        self.stranger_read_cursor = sr_cursor;
         for addr in disconnected {
             self.remove_peer(addr, now);
         }
