@@ -76,12 +76,29 @@ impl FrameReader {
         buf: &mut [u8; QUANTUM],
         max_frame_bytes: usize,
     ) -> io::Result<Option<Vec<u8>>> {
+        let mut budget = QUANTUM;
+        self.read_with_budget(stream, session, buf, max_frame_bytes, &mut budget)
+    }
+
+    pub fn read_with_budget(
+        &mut self,
+        stream: &mut TcpStream,
+        session: &mut Session,
+        buf: &mut [u8],
+        max_frame_bytes: usize,
+        read_budget: &mut usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let cap = (*read_budget).min(buf.len());
+        if cap == 0 {
+            return Ok(None);
+        }
         let target = self.target.max(PREFIX);
-        let count = (target - self.bytes.len()).min(QUANTUM);
+        let count = (target - self.bytes.len()).min(cap);
         let n = read_some(stream, &mut buf[..count])?;
         if n == 0 {
             return Ok(None);
         }
+        *read_budget -= n;
         if self.bytes.capacity() >= max_frame_bytes / 2
             && self.bytes.len() + n > self.bytes.capacity()
         {
@@ -92,14 +109,15 @@ impl FrameReader {
             return Ok(None);
         }
         if target == PREFIX {
-            let n = body_len(&self.bytes)?;
-            if n > max_frame_bytes {
+            let body = body_len(&self.bytes)?;
+            if body > max_frame_bytes {
                 return Err(ErrorKind::InvalidData.into());
             }
-            self.target = PREFIX + n + TAG_BYTES;
+            self.target = PREFIX + body + TAG_BYTES;
             return Ok(None);
         }
         self.target = 0;
-        session.open(std::mem::take(&mut self.bytes)).map(Some)
+        let frame = session.open(std::mem::take(&mut self.bytes))?;
+        Ok(Some(frame))
     }
 }

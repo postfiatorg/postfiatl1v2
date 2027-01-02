@@ -256,7 +256,8 @@ fn slow_maximum_frame_resets_both_timers_and_stalled_partial_read_expires() {
     let start = Instant::now();
     let mut now = start;
     loop {
-        now += Duration::from_millis(20);
+        let before_written = a.peers[&remote].written;
+        let before_incoming = b.peers[&other].incoming.len();
         a.poll_at(now).unwrap();
         let received = b.poll_at(now).unwrap();
         assert!(a.peers.contains_key(&remote) && b.peers.contains_key(&other));
@@ -264,6 +265,16 @@ fn slow_maximum_frame_resets_both_timers_and_stalled_partial_read_expires() {
             assert_eq!(event.frame, data);
             break;
         }
+        let moved = a.peers[&remote].written.saturating_sub(before_written).max(
+            b.peers[&other]
+                .incoming
+                .len()
+                .saturating_sub(before_incoming),
+        );
+        // Advance synthetic clock proportionally to bytes moved (~35 s across 64 MiB)
+        // so both fast and slow loopbacks exercise the > 20 s timer-reset window reliably.
+        let step_ms = ((moved as u128 * 35_000) / COBALT_V2_MAX_FRAME_BYTES as u128) as u64;
+        now += Duration::from_millis(step_ms.max(1));
         assert!(now.duration_since(start) < Duration::from_secs(120));
         std::thread::yield_now();
     }
@@ -1123,11 +1134,12 @@ fn opposite_dial_after_reply_but_before_first_frame_keeps_lower_id() {
         for i in 0..2 {
             let request = confirmation(&nodes[i]);
             nodes[i].try_send(addresses[1 - i], &request).unwrap();
+            let mut write_budget = PEER_IO_BUDGET_PER_POLL;
             nodes[i]
                 .peers
                 .get_mut(&addresses[1 - i])
                 .unwrap()
-                .write_once(Instant::now())
+                .write_once(Instant::now(), &mut write_budget)
                 .unwrap();
         }
         until(|| {
@@ -3154,4 +3166,1097 @@ fn review_964_r2_point2a_shared_ip_prevents_penalty_laundering_and_unbanning() {
         recv2.charge_drops() >= 2
     });
     assert!(recv2.peers().next().is_none());
+}
+
+fn large_check_frame(sender_idx: usize, time: u64, pairs_count: usize) -> Vec<u8> {
+    let pairs: Vec<(u64, Digest)> = (0..pairs_count)
+        .map(|i| {
+            let mut d = [0u8; 48];
+            d[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            d[8] = sender_idx as u8;
+            (1u64, Digest(d))
+        })
+        .collect();
+    message(sender_idx, 0, MessageBody::Check { time, pairs })
+        .encode(Some(key(sender_idx)))
+        .unwrap()
+}
+
+#[test]
+fn large_portion_drains_within_bounded_polls_and_delivers_trailing_live_vote() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    a.set_view_members(BTreeSet::from([id(1)]));
+    b.set_view_members(BTreeSet::from([id(0)]));
+    let (remote, other) = connect(&mut a, &mut b);
+    answer_confirmation(&mut a, &mut b, other);
+
+    // Send a GET-MESSAGES request from a -> b so b answers with a ~14.7 MiB PORTION
+    // (4 x 3.50 MiB CHECKs) followed immediately by a small trailing live vote.
+    let request = get_messages(0);
+    a.try_send(remote, &request.encode(Some(key(0))).unwrap())
+        .unwrap();
+    let mut req_event = None;
+    until(|| {
+        a.poll().unwrap();
+        req_event = b.poll().unwrap().pop();
+        req_event.is_some()
+    });
+    let req_event = req_event.unwrap();
+
+    // 65,535 pairs per CHECK matches the confirmed-flood max CHECK size (~3.50 MiB each).
+    let mut checks: Vec<Vec<u8>> = (1..=4u64)
+        .map(|k| large_check_frame(1, k * 15_000, 65_535))
+        .collect();
+    let header = portion(1, &request, checks.len() as u32);
+    let trailing_vote = vote(1, 1);
+
+    b.try_send_answer(&req_event, &header).unwrap();
+    for check in &checks {
+        b.try_send_answer(&req_event, check).unwrap();
+    }
+    b.try_send(other, &trailing_vote).unwrap();
+
+    // With QUANTUM = 64 KiB/poll, 14.74 MiB required >= 225 polls per direction.
+    // With IO_BUDGET_PER_POLL = 4 MiB, the entire PORTION + trailing live vote
+    // must drain within <= 48 poll rounds without stalling behind the portion.
+    let mut polls = 0usize;
+    let mut received = Vec::new();
+    while received.len() < 6 && polls < 48 {
+        b.poll().unwrap();
+        received.extend(a.poll().unwrap().into_iter().map(|e| e.frame));
+        polls += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut expected = vec![header];
+    expected.append(&mut checks);
+    expected.push(trailing_vote);
+    assert_eq!(
+        received.len(),
+        expected.len(),
+        "14.7 MiB portion + trailing live vote must drain within 48 polls (took {polls} polls)"
+    );
+    assert_eq!(received, expected);
+    assert!(a.peers.contains_key(&remote) && b.peers.contains_key(&other));
+}
+
+#[test]
+fn large_repeated_live_duplicates_drop_proportionally_to_frame_size() {
+    // Match the 6-validator COB-20 allowance (K = 6 => drop_threshold = 552, decay_per_sec = 138).
+    let mut cfg = TransportConfig::default();
+    cfg.charges = cfg.charges.for_coin_keys(6);
+    let mut receiver = server(0, cfg);
+    let mut flooder = server(1, TransportConfig::default());
+    receiver.set_view_members(BTreeSet::from([id(1)]));
+    let (remote, other) = connect(&mut receiver, &mut flooder);
+    answer_confirmation(&mut receiver, &mut flooder, other);
+
+    // 0. Exact byte-weighted DuplicateBytes arithmetic (small, boundary, 3.50 MiB, fatal weight).
+    let base_k6 = PeerChargeConfig::default().for_coin_keys(6);
+    let mut tracker = PeerChargeTracker::new(base_k6);
+    let bpp = base_k6.bytes_per_point as usize;
+    assert_eq!(
+        tracker.charge(PeerCharge::DuplicateBytes(4_800), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        tracker.score, 16_000,
+        "small duplicate <= bytes_per_point must cost exact 16 pts"
+    );
+    assert_eq!(
+        tracker.charge(PeerCharge::DuplicateBytes(bpp), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        tracker.score, 32_000,
+        "exact bytes_per_point boundary stays 1 chunk (16 pts)"
+    );
+    assert_eq!(
+        tracker.charge(PeerCharge::DuplicateBytes(bpp + 1), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        tracker.score, 64_000,
+        "bytes_per_point + 1 crosses into 2 chunks (32 pts)"
+    );
+    let mut large_tracker = PeerChargeTracker::new(base_k6);
+    let max_check_len = 3_674_734usize;
+    assert_eq!(
+        large_tracker.charge(PeerCharge::DuplicateBytes(max_check_len), 0),
+        ChargeResult::Keep
+    );
+    assert_eq!(
+        large_tracker.score,
+        16 * 15 * 1000,
+        "3.50 MiB duplicate must cost 15 * 16 = 240 pts"
+    );
+
+    // 1. Small live duplicate (<= 256 KiB) preserves the exact 1 + 16 point scale.
+    let small = vote(1, 1);
+    let small_first = deliver_at(&mut receiver, &mut flooder, other, &small, Instant::now());
+    assert_eq!(
+        receiver
+            .charge(&small_first, PeerCharge::Duplicate)
+            .unwrap(),
+        ChargeResult::Keep
+    );
+    let small_repeat = deliver_at(&mut receiver, &mut flooder, other, &small, Instant::now());
+    assert_eq!(
+        receiver
+            .charge(&small_repeat, PeerCharge::Duplicate)
+            .unwrap(),
+        ChargeResult::Keep
+    );
+    assert!(
+        receiver.peers[&remote].charges.score <= 18_000,
+        "two small live frames (first + 1 repeat) must stay at most 1 + 1 + 16 = 18 pts"
+    );
+
+    // 1b. First-time valid 3.50 MiB live CHECKs cost 1 point each (no extra_live_bytes),
+    // so a returning honest member sending 64 missed large CHECKs is never false-dropped.
+    let mut returning_receiver = server(0, cfg);
+    let mut returning_member = server(1, TransportConfig::default());
+    returning_receiver.set_view_members(BTreeSet::from([id(1)]));
+    let (ret_remote, ret_other) = connect(&mut returning_receiver, &mut returning_member);
+    answer_confirmation(&mut returning_receiver, &mut returning_member, ret_other);
+    let mut returning_cfg = cfg;
+    returning_cfg.charges.decay_per_sec = 0;
+    returning_receiver
+        .peers
+        .get_mut(&ret_remote)
+        .unwrap()
+        .charges
+        .update_config(returning_cfg.charges, 0);
+    // Deliver 4 distinct 3.50 MiB valid CHECKs and assert exact 1 point each (not 14+ each).
+    for k in 1..=4u64 {
+        let chk = large_check_frame(1, k * 15_000, 65_535);
+        let ev = deliver_at(
+            &mut returning_receiver,
+            &mut returning_member,
+            ret_other,
+            &chk,
+            Instant::now(),
+        );
+        assert_eq!(
+            returning_receiver.charge(&ev, PeerCharge::Valid).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(
+        returning_receiver.peers[&ret_remote].charges.score, 4_000,
+        "four distinct 3.50 MiB valid CHECKs must cost exactly 4 points (1 pt each)"
+    );
+    assert_eq!(returning_receiver.charge_drops(), 0);
+    drop((returning_receiver, returning_member));
+
+    // 2. Repeated 3.50 MiB live CHECK duplicates must drop within <= 3 repeats
+    // under K = 6 instead of letting a liar sustain 28+ MiB/s at 17 pts/frame.
+    let max_check = large_check_frame(1, 15_000, 65_535);
+    let first = deliver_at(
+        &mut receiver,
+        &mut flooder,
+        other,
+        &max_check,
+        Instant::now(),
+    );
+    assert_eq!(
+        receiver.charge(&first, PeerCharge::Duplicate).unwrap(),
+        ChargeResult::Keep
+    );
+    let mut dropped_on_repeat = None;
+    for attempt in 1..=3 {
+        flooder.try_send(other, &max_check).unwrap();
+        let mut got = None;
+        until(|| {
+            let _ = flooder.poll();
+            got = receiver.poll().unwrap().pop();
+            got.is_some() || receiver.charge_drops() > 0
+        });
+        if receiver.charge_drops() > 0 {
+            dropped_on_repeat = Some(attempt);
+            break;
+        }
+        let ev = got.unwrap();
+        if receiver.charge(&ev, PeerCharge::Duplicate).unwrap() == ChargeResult::ShouldDrop {
+            dropped_on_repeat = Some(attempt);
+            break;
+        }
+    }
+    assert!(
+        dropped_on_repeat.is_some(),
+        "repeated 3.50 MiB live CHECK duplicates must exceed drop_threshold within 3 repeats"
+    );
+    assert_eq!(receiver.charge_drops(), 1);
+}
+
+#[test]
+fn poll_scheduler_serves_every_peer_across_1_to_32_peers_and_load_mixes() {
+    #[derive(Clone, Copy)]
+    enum Mix {
+        AllHeavy,
+        AllLight,
+        AlternatingHeavyLight,
+        HeavyWritesMixedReads,
+        TailLightBehindHeavy,
+        HalfIdleHalfHeavy,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChurnMode {
+        Fixed,
+        /// Served churning peers reconnect with a monotonically HIGHER key
+        /// every poll (which starves honest peers under an address cursor),
+        /// while one peer also breaks off mid-pass (`TurnResult::Disconnected`).
+        HighKeyReconnectAndMidPassDrop,
+    }
+
+    let load_for = |mix: Mix, idx: usize, n: usize| -> (usize, usize) {
+        let heavy = PEER_IO_BUDGET_PER_POLL;
+        let light = 64 * 1024;
+        match mix {
+            Mix::AllHeavy => (heavy, heavy),
+            Mix::AllLight => (light, light),
+            Mix::AlternatingHeavyLight => {
+                if idx.is_multiple_of(2) {
+                    (heavy, heavy)
+                } else {
+                    (light, light)
+                }
+            }
+            Mix::HeavyWritesMixedReads => {
+                let r = if idx.is_multiple_of(3) {
+                    heavy
+                } else if idx % 3 == 1 {
+                    light
+                } else {
+                    0
+                };
+                (heavy, r)
+            }
+            Mix::TailLightBehindHeavy => {
+                if idx + 1 == n {
+                    (light, light)
+                } else {
+                    (heavy, heavy)
+                }
+            }
+            Mix::HalfIdleHalfHeavy => {
+                if idx < n / 2 {
+                    (0, 0)
+                } else {
+                    (heavy, heavy)
+                }
+            }
+        }
+    };
+
+    let mixes = [
+        Mix::AllHeavy,
+        Mix::AllLight,
+        Mix::AlternatingHeavyLight,
+        Mix::HeavyWritesMixedReads,
+        Mix::TailLightBehindHeavy,
+        Mix::HalfIdleHalfHeavy,
+    ];
+
+    // Drive the EXACT shared `run_two_class_budgeted_pass` FIFO scheduler used
+    // by `poll_inner` across 1..=32 persistent peers, priority/stranger splits,
+    // 6 load mixes, and both fixed sets and adversarial high-key reconnect +
+    // mid-pass disconnect churn (including 7 faulty members out of 24).
+    for total in 1..=32usize {
+        let splits: Vec<(usize, usize)> = if total == 1 {
+            vec![(1, 0), (0, 1)]
+        } else {
+            let mut s = vec![
+                (total, 0),
+                (0, total),
+                (total - 1, 1),
+                (total / 2, total - total / 2),
+            ];
+            if total >= 4 {
+                s.push((total - 3, 3));
+            }
+            s
+        };
+        for (n_prio, n_other) in splits {
+            for mix in mixes {
+                for churn in [ChurnMode::Fixed, ChurnMode::HighKeyReconnectAndMidPassDrop] {
+                    let mut pw_queue: VecDeque<u32> = VecDeque::new();
+                    let mut pr_queue: VecDeque<u32> = VecDeque::new();
+                    let mut sw_queue: VecDeque<u32> = VecDeque::new();
+                    let mut sr_queue: VecDeque<u32> = VecDeque::new();
+
+                    // Standing honest peers occupy low keys; reconnecting churn
+                    // peers always come back with strictly HIGHER keys.
+                    let prio_persistent: Vec<u32> = (0..n_prio).map(|i| 10 + i as u32).collect();
+                    let other_persistent: Vec<u32> = (0..n_other).map(|i| 100 + i as u32).collect();
+                    let prio_loads: BTreeMap<u32, (usize, usize)> = prio_persistent
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| (k, load_for(mix, i, n_prio.max(1))))
+                        .collect();
+                    let other_loads: BTreeMap<u32, (usize, usize)> = other_persistent
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| (k, load_for(mix, i, n_other.max(1))))
+                        .collect();
+
+                    let n_prio_faulty =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
+                            7.min(n_prio)
+                        } else {
+                            0
+                        };
+                    let n_other_faulty =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
+                            2
+                        } else {
+                            0
+                        };
+                    let mut next_high_key = 10_000u32;
+                    let mut prio_faulty: Vec<u32> = (0..n_prio_faulty)
+                        .map(|_| {
+                            next_high_key += 1;
+                            next_high_key
+                        })
+                        .collect();
+                    let mut other_faulty: Vec<u32> = (0..n_other_faulty)
+                        .map(|_| {
+                            next_high_key += 1;
+                            next_high_key
+                        })
+                        .collect();
+
+                    let mut prio_last_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut prio_last_r: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_last_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_last_r: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut prio_max_gap_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut prio_max_gap_r: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_max_gap_w: BTreeMap<u32, usize> = BTreeMap::new();
+                    let mut other_max_gap_r: BTreeMap<u32, usize> = BTreeMap::new();
+
+                    // Active class size includes standing peers plus churning peers
+                    // (+1 for the mid-pass drop peer when churn is active).
+                    let prio_cap_n = n_prio
+                        + n_prio_faulty
+                        + usize::from(
+                            churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0,
+                        );
+                    let other_cap_n = n_other
+                        + n_other_faulty
+                        + usize::from(
+                            churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0,
+                        );
+                    let prio_bound = prio_cap_n.div_ceil(3).max(1);
+                    let other_bound = other_cap_n.max(1);
+                    let polls = (prio_bound.max(other_bound) * 4).max(32);
+
+                    let mut prio_drop_w =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
+                    let mut prio_drop_r =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_prio > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
+                    let mut other_drop_w =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
+                    let mut other_drop_r =
+                        if churn == ChurnMode::HighKeyReconnectAndMidPassDrop && n_other > 0 {
+                            next_high_key += 1;
+                            Some(next_high_key)
+                        } else {
+                            None
+                        };
+
+                    for poll_idx in 1..=polls {
+                        // Separate write and read active sets so each mid-pass
+                        // drop peer stays queued until it reaches the front,
+                        // consumes `peer_cap - 1` bytes, and disconnects.
+                        let mut prio_w_keys = prio_persistent.clone();
+                        prio_w_keys.extend_from_slice(&prio_faulty);
+                        if let Some(dk) = prio_drop_w {
+                            prio_w_keys.push(dk);
+                        }
+                        let mut other_w_keys = other_persistent.clone();
+                        other_w_keys.extend_from_slice(&other_faulty);
+                        if let Some(dk) = other_drop_w {
+                            other_w_keys.push(dk);
+                        }
+
+                        let mut prio_r_keys = prio_persistent.clone();
+                        prio_r_keys.extend_from_slice(&prio_faulty);
+                        if let Some(dk) = prio_drop_r {
+                            prio_r_keys.push(dk);
+                        }
+                        let mut other_r_keys = other_persistent.clone();
+                        other_r_keys.extend_from_slice(&other_faulty);
+                        if let Some(dk) = other_drop_r {
+                            other_r_keys.push(dk);
+                        }
+
+                        let mut prio_served_this_poll: BTreeSet<u32> = BTreeSet::new();
+                        let mut other_served_this_poll: BTreeSet<u32> = BTreeSet::new();
+                        let mut prio_drop_w_fired = false;
+                        let mut other_drop_w_fired = false;
+                        let mut prio_drop_r_fired = false;
+                        let mut other_drop_r_fired = false;
+
+                        // Separate write pass via shared production function
+                        let mut total_written = 0usize;
+                        run_two_class_budgeted_pass(
+                            &prio_w_keys,
+                            &other_w_keys,
+                            &mut pw_queue,
+                            &mut sw_queue,
+                            POLL_WRITE_BUDGET,
+                            None,
+                            PEER_IO_BUDGET_PER_POLL,
+                            |key, peer_cap, _recv_rem, is_priority| {
+                                if peer_cap == 0 {
+                                    return TurnResult::Exhausted;
+                                }
+                                if Some(key) == prio_drop_w || Some(key) == other_drop_w {
+                                    let partial = peer_cap.saturating_sub(1);
+                                    total_written += partial;
+                                    if Some(key) == prio_drop_w {
+                                        prio_drop_w_fired = true;
+                                    } else {
+                                        other_drop_w_fired = true;
+                                    }
+                                    return TurnResult::Disconnected {
+                                        io_used: partial,
+                                        received_bytes: 0,
+                                    };
+                                }
+                                let demand = if is_priority {
+                                    prio_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.0)
+                                } else {
+                                    other_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.0)
+                                };
+                                let moved = demand.min(peer_cap);
+                                total_written += moved;
+                                if is_priority {
+                                    prio_served_this_poll.insert(key);
+                                } else {
+                                    other_served_this_poll.insert(key);
+                                }
+                                // Only count genuine service turns (not a 1-byte
+                                // remnant left behind by a disconnecting peer).
+                                if demand > 0 && moved > 1 {
+                                    let (last_map, gap_map) = if is_priority {
+                                        (&mut prio_last_w, &mut prio_max_gap_w)
+                                    } else {
+                                        (&mut other_last_w, &mut other_max_gap_w)
+                                    };
+                                    let prev = last_map.insert(key, poll_idx).unwrap_or(0);
+                                    let gap = poll_idx - prev;
+                                    let entry = gap_map.entry(key).or_default();
+                                    *entry = (*entry).max(gap);
+                                }
+                                TurnResult::Served {
+                                    io_used: moved,
+                                    received_bytes: 0,
+                                }
+                            },
+                        );
+                        assert!(total_written <= POLL_WRITE_BUDGET);
+
+                        // Separate read pass via shared production function
+                        let mut total_read = 0usize;
+                        run_two_class_budgeted_pass(
+                            &prio_r_keys,
+                            &other_r_keys,
+                            &mut pr_queue,
+                            &mut sr_queue,
+                            POLL_READ_BUDGET,
+                            Some(POLL_RECEIVED_BYTES_BUDGET),
+                            PEER_IO_BUDGET_PER_POLL,
+                            |key, peer_cap, _recv_rem, is_priority| {
+                                if peer_cap == 0 {
+                                    return TurnResult::Exhausted;
+                                }
+                                if Some(key) == prio_drop_r || Some(key) == other_drop_r {
+                                    let partial = peer_cap.saturating_sub(1);
+                                    total_read += partial;
+                                    if Some(key) == prio_drop_r {
+                                        prio_drop_r_fired = true;
+                                    } else {
+                                        other_drop_r_fired = true;
+                                    }
+                                    return TurnResult::Disconnected {
+                                        io_used: partial,
+                                        received_bytes: 0,
+                                    };
+                                }
+                                let demand = if is_priority {
+                                    prio_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.1)
+                                } else {
+                                    other_loads
+                                        .get(&key)
+                                        .map_or(PEER_IO_BUDGET_PER_POLL, |l| l.1)
+                                };
+                                let moved = demand.min(peer_cap);
+                                total_read += moved;
+                                if is_priority {
+                                    prio_served_this_poll.insert(key);
+                                } else {
+                                    other_served_this_poll.insert(key);
+                                }
+                                if demand > 0 && moved > 1 {
+                                    let (last_map, gap_map) = if is_priority {
+                                        (&mut prio_last_r, &mut prio_max_gap_r)
+                                    } else {
+                                        (&mut other_last_r, &mut other_max_gap_r)
+                                    };
+                                    let prev = last_map.insert(key, poll_idx).unwrap_or(0);
+                                    let gap = poll_idx - prev;
+                                    let entry = gap_map.entry(key).or_default();
+                                    *entry = (*entry).max(gap);
+                                }
+                                TurnResult::Served {
+                                    io_used: moved,
+                                    received_bytes: moved,
+                                }
+                            },
+                        );
+                        assert!(total_read <= POLL_READ_BUDGET);
+
+                        if prio_drop_w_fired {
+                            next_high_key += 1;
+                            prio_drop_w = Some(next_high_key);
+                        }
+                        if other_drop_w_fired {
+                            next_high_key += 1;
+                            other_drop_w = Some(next_high_key);
+                        }
+                        if prio_drop_r_fired {
+                            next_high_key += 1;
+                            prio_drop_r = Some(next_high_key);
+                        }
+                        if other_drop_r_fired {
+                            next_high_key += 1;
+                            other_drop_r = Some(next_high_key);
+                        }
+
+                        // Every faulty peer that was served reconnects with a
+                        // strictly higher key for the next poll.
+                        for fk in &mut prio_faulty {
+                            if prio_served_this_poll.contains(fk) {
+                                next_high_key += 1;
+                                *fk = next_high_key;
+                            }
+                        }
+                        for fk in &mut other_faulty {
+                            if other_served_this_poll.contains(fk) {
+                                next_high_key += 1;
+                                *fk = next_high_key;
+                            }
+                        }
+                    }
+
+                    for &key in &prio_persistent {
+                        let (w_dem, r_dem) = prio_loads[&key];
+                        if w_dem > 0 {
+                            let last = prio_last_w.get(&key).copied().unwrap_or(0);
+                            let gap = prio_max_gap_w
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
+                            assert!(
+                                last > 0 && gap <= prio_bound,
+                                "priority peer {key} (n={n_prio}, others={n_other}) write starved: last={last} gap={gap} bound={prio_bound}"
+                            );
+                        }
+                        if r_dem > 0 {
+                            let last = prio_last_r.get(&key).copied().unwrap_or(0);
+                            let gap = prio_max_gap_r
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
+                            assert!(
+                                last > 0 && gap <= prio_bound,
+                                "priority peer {key} (n={n_prio}, others={n_other}) read starved: last={last} gap={gap} bound={prio_bound}"
+                            );
+                        }
+                    }
+                    for &key in &other_persistent {
+                        let (w_dem, r_dem) = other_loads[&key];
+                        if w_dem > 0 {
+                            let last = other_last_w.get(&key).copied().unwrap_or(0);
+                            let gap = other_max_gap_w
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
+                            assert!(
+                                last > 0 && gap <= other_bound,
+                                "stranger peer {key} (n={n_other}, prio={n_prio}) write starved: last={last} gap={gap} bound={other_bound}"
+                            );
+                        }
+                        if r_dem > 0 {
+                            let last = other_last_r.get(&key).copied().unwrap_or(0);
+                            let gap = other_max_gap_r
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .max(polls + 1 - last);
+                            assert!(
+                                last > 0 && gap <= other_bound,
+                                "stranger peer {key} (n={n_other}, prio={n_prio}) read starved: last={last} gap={gap} bound={other_bound}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn run_class_pass_keeps_truncated_peer_at_front_after_disconnected_peers_spend_budget() {
+    let mut queue = VecDeque::new();
+    let active = [1u32, 2, 3, 10, 11];
+    let mut budget = STRANGER_POLL_BUDGET_RESERVE;
+    let bad_chunk = (budget - 1) / 3;
+    let bad_last = (budget - 1) - bad_chunk * 2;
+
+    run_class_pass(
+        &active,
+        &mut queue,
+        &mut budget,
+        POLL_RECEIVED_BYTES_BUDGET,
+        PEER_IO_BUDGET_PER_POLL,
+        |key, peer_cap, _recv_rem| match key {
+            1 | 2 => TurnResult::Disconnected {
+                io_used: bad_chunk.min(peer_cap),
+                received_bytes: 0,
+            },
+            3 => TurnResult::Disconnected {
+                io_used: bad_last.min(peer_cap),
+                received_bytes: 0,
+            },
+            10 => {
+                assert_eq!(peer_cap, 1, "peer 10 should see only 1 byte left");
+                TurnResult::Served {
+                    io_used: 1,
+                    received_bytes: 1,
+                }
+            }
+            other => panic!("unexpected turn for peer {other}"),
+        },
+    );
+
+    assert_eq!(budget, 0);
+    assert_eq!(
+        queue,
+        VecDeque::from([10, 11]),
+        "peer 10 was truncated below turn_cap by earlier disconnected peers and must stay at the front"
+    );
+
+    // On the next poll with a fresh 1 MiB reserve, peer 10 gets the full turn_cap
+    // and rotates behind peer 11 so it cannot pin the front.
+    let mut next_budget = STRANGER_POLL_BUDGET_RESERVE;
+    let mut next_order = Vec::new();
+    run_class_pass(
+        &[10u32, 11],
+        &mut queue,
+        &mut next_budget,
+        POLL_RECEIVED_BYTES_BUDGET,
+        PEER_IO_BUDGET_PER_POLL,
+        |key, peer_cap, _recv_rem| {
+            if peer_cap == 0 {
+                return TurnResult::Exhausted;
+            }
+            next_order.push((key, peer_cap));
+            TurnResult::Served {
+                io_used: peer_cap,
+                received_bytes: peer_cap,
+            }
+        },
+    );
+    assert_eq!(next_order, vec![(10, STRANGER_POLL_BUDGET_RESERVE)]);
+    assert_eq!(next_budget, 0);
+    assert_eq!(queue, VecDeque::from([11, 10]));
+}
+
+#[test]
+fn poll_prioritizes_scaled_coin_participants_and_reserves_budget_for_strangers() {
+    let peer_keys: Vec<SignatureKeyPair> = (0u8..8)
+        .map(|i| signature::keygen_from_seed(MlDsa87, &[20 + i; 32]).unwrap())
+        .collect();
+    let peer_ids: Vec<ValidatorId> = peer_keys
+        .iter()
+        .map(|k| sha3_256_bytes(&k.public_key))
+        .collect();
+    // 0 is a coin participant NOT in view_members (COB-9 (c)-(d));
+    // 1..6 are view_members; 6..8 are true strangers.
+    let coin_holder_id = peer_ids[0];
+    let mut hub = server(0, TransportConfig::default());
+    hub.set_view_members(peer_ids[1..6].iter().copied().collect());
+    hub.set_coin_participants(BTreeSet::from([coin_holder_id]));
+    assert!(hub.gets_scaled_charges(&coin_holder_id));
+    assert!(!hub.view_members.contains(&coin_holder_id));
+
+    let make_check_for = |k: &SignatureKeyPair, vid: ValidatorId| -> Vec<u8> {
+        let pairs: Vec<(u64, Digest)> = (0..65_535usize)
+            .map(|i| {
+                let mut d = [0u8; 48];
+                d[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                d[8] = vid[0];
+                (1u64, Digest(d))
+            })
+            .collect();
+        Message {
+            chain: Chain::decode(&[0; 53]).unwrap(),
+            sender: Id(vid),
+            slot: 0,
+            body: MessageBody::Check {
+                time: 15_000,
+                pairs,
+            },
+        }
+        .encode(Some(k))
+        .unwrap()
+    };
+
+    // Connect strangers BEFORE priority peers so strangers hold lower SocketAddrs.
+    let mut strangers: Vec<(CobaltV2Transport<'_>, SocketAddr, SocketAddr, Vec<u8>)> = (6..8)
+        .map(|i| {
+            let mut peer = CobaltV2Transport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                TransportConfig::default(),
+                vec![0; 53],
+                &peer_keys[i],
+                BTreeSet::<ValidatorId>::new(),
+            )
+            .unwrap();
+            let (remote, hub_addr) = connect(&mut peer, &mut hub);
+            let chk = make_check_for(&peer_keys[i], peer_ids[i]);
+            (peer, remote, hub_addr, chk)
+        })
+        .collect();
+    let mut priority: Vec<(CobaltV2Transport<'_>, SocketAddr, SocketAddr, Vec<u8>)> = (0..6)
+        .map(|i| {
+            let mut peer = CobaltV2Transport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                TransportConfig::default(),
+                vec![0; 53],
+                &peer_keys[i],
+                BTreeSet::<ValidatorId>::new(),
+            )
+            .unwrap();
+            let (remote, hub_addr) = connect(&mut peer, &mut hub);
+            let chk = make_check_for(&peer_keys[i], peer_ids[i]);
+            (peer, remote, hub_addr, chk)
+        })
+        .collect();
+
+    // Saturate priority writes (15 MiB) AND queue write-only traffic to both
+    // strangers so stranger_write_queue uses the 1 MiB stranger reserve on
+    // strangers[0] and rotates strangers[1] to the front for the next poll.
+    let hub_check = make_check_for(key(0), id(0));
+    hub.stranger_write_queue = VecDeque::from([strangers[0].2, strangers[1].2]);
+    for (_, _, hub_addr, _) in priority.iter().chain(strangers.iter()) {
+        hub.try_send(*hub_addr, &hub_check).unwrap();
+    }
+    let _ = hub.poll().unwrap();
+    assert_eq!(
+        hub.stranger_write_queue.front().copied(),
+        Some(strangers[1].2),
+        "stranger_write_queue must rotate when strangers are only written to under priority write load"
+    );
+    for _ in 0..16 {
+        let _ = hub.poll();
+        for (peer, _, _, _) in priority.iter_mut().chain(strangers.iter_mut()) {
+            let _ = peer.poll();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Saturate all 6 priority peers (5 view_members + 1 non-member coin participant)
+    // AND both strangers with 2 x 3.50 MiB frames each.
+    for (peer, remote, _, chk) in strangers.iter_mut().chain(priority.iter_mut()) {
+        peer.try_send(*remote, chk).unwrap();
+        peer.try_send(*remote, chk).unwrap();
+    }
+    for _ in 0..8 {
+        for (peer, _, _, _) in strangers.iter_mut().chain(priority.iter_mut()) {
+            let _ = peer.poll();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Put coin_holder at the front of priority_read_queue so it MUST deliver
+    // in the very first contested batch (impossible if misclassified into
+    // stranger_read_queue on the 1 MiB stranger reserve).
+    hub.priority_read_queue = priority.iter().map(|p| p.2).collect();
+    hub.stranger_read_queue.clear();
+    let mut delivered_by_peer: BTreeMap<ValidatorId, usize> = BTreeMap::new();
+    let mut first_batch_priority = 0usize;
+    let mut first_batch_has_coin_holder = false;
+    let mut stranger_progress_during_priority_load = false;
+    let mut max_received_bytes = 0usize;
+    let mut polls = 0usize;
+    while delivered_by_peer.values().sum::<usize>() < 16 && polls < 64 {
+        for (peer, _, _, _) in strangers.iter_mut().chain(priority.iter_mut()) {
+            let _ = peer.poll();
+        }
+        let batch = hub.poll().unwrap();
+        let batch_bytes: usize = batch.iter().map(|e| e.frame.len()).sum();
+        max_received_bytes = max_received_bytes.max(batch_bytes);
+        if first_batch_priority == 0 && !batch.is_empty() {
+            first_batch_priority = batch
+                .iter()
+                .filter(|e| hub.gets_scaled_charges(&e.peer_id))
+                .count();
+            first_batch_has_coin_holder = batch.iter().any(|e| e.peer_id == coin_holder_id);
+        }
+        let prio_done_before: usize = peer_ids[0..6]
+            .iter()
+            .map(|id| delivered_by_peer.get(id).copied().unwrap_or(0))
+            .sum();
+        for ev in batch {
+            *delivered_by_peer.entry(ev.peer_id).or_default() += 1;
+            if !hub.gets_scaled_charges(&ev.peer_id) && prio_done_before < 12 {
+                stranger_progress_during_priority_load = true;
+            }
+        }
+        polls += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let max_frame = priority[0].3.len();
+    assert!(
+        max_received_bytes <= POLL_RECEIVED_BYTES_BUDGET + 2 * max_frame,
+        "single poll received {max_received_bytes} B, exceeding cap"
+    );
+    assert!(
+        first_batch_priority >= 3,
+        "priority class (view_members + coin_participants) must receive primary share first"
+    );
+    assert!(
+        first_batch_has_coin_holder,
+        "non-member coin participant must be served in the first contested priority batch"
+    );
+    assert!(
+        stranger_progress_during_priority_load,
+        "reserved stranger budget must allow a stranger to finish a frame while priority peers are busy"
+    );
+    assert_eq!(delivered_by_peer.get(&coin_holder_id).copied(), Some(2));
+    assert_eq!(delivered_by_peer.values().sum::<usize>(), 16);
+}
+
+#[test]
+fn poll_for_shares_inner_read_budget_across_small_and_large_frames() {
+    use postfiat_consensus_cobalt::v2::{
+        slots::{GenesisConfig, RuleCatalog, CHECK_INTERVAL_MS},
+        wire::{CoinKey, EssentialSubset, TrustView, Value},
+    };
+    let view = TrustView::new(
+        Chain::decode(&[0; 53]).unwrap(),
+        Id(id(1)),
+        1,
+        1,
+        vec![EssentialSubset::new(vec![Id(id(0))], 0, 1).unwrap()],
+    )
+    .unwrap();
+    let pk: PublicKey = key(0).public_key.as_slice().try_into().unwrap();
+    let engine = SlotsEngine::new(
+        view,
+        key(1),
+        &[pk],
+        GenesisConfig {
+            start_digest: Digest([0; 48]),
+            first_time: CHECK_INTERVAL_MS,
+            find_delay_ms: 0,
+            rule_switch_delay_ms: 0,
+            initial_validators: BTreeMap::from([(
+                Id(id(0)),
+                postfiat_consensus_cobalt::v2::wire::ValidatorKeys::new(pk, [1; 64]),
+            )]),
+            initial_coin_subsets: BTreeMap::new(),
+            initial_coin_keys: BTreeSet::from([(
+                Id(id(0)),
+                CoinKey::new([0x80; 96], &|_| true).unwrap(),
+            )]),
+            catalog: RuleCatalog::default(),
+        },
+        &|_| true,
+    )
+    .unwrap();
+
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    // Use a 128 KiB per-peer poll limit so all test bytes (~134 KiB) sit fully
+    // inside the kernel loopback buffer before `b.poll_for` runs; resetting the
+    // inner loop's read budget per iteration would then complete all 4 frames in
+    // one poll and fail the assertion deterministically.
+    let small_peer_limit = 128 * 1024;
+    b.peer_io_budget_per_poll = small_peer_limit;
+    b.set_view_members(BTreeSet::from([id(0)]));
+    let (remote, other) = connect(&mut a, &mut b);
+
+    // 3 small valid slot votes (~14.3 KiB) + 1 valid ValueCont just under 128 KiB
+    // (~120 KiB) so big ALONE fits in 128 KiB while small + big > 128 KiB.
+    let small_votes: Vec<Vec<u8>> = (1..=3).map(|slot| vote(0, slot)).collect();
+    let values: Vec<Value> = (0..2_060u64)
+        .map(|i| {
+            let mut d = [0u8; 48];
+            d[..8].copy_from_slice(&i.to_be_bytes());
+            Value {
+                amendment_digest: Digest(d),
+                time: CHECK_INTERVAL_MS,
+            }
+        })
+        .collect();
+    let big = message(0, 1, MessageBody::ValueCont { round: 1, values })
+        .encode(Some(key(0)))
+        .unwrap();
+    let small_total: usize = small_votes.iter().map(Vec::len).sum();
+    let big_len = big.len();
+    assert!(
+        big_len + PREFIX + TAG_BYTES < small_peer_limit,
+        "large frame wire size ({}) must fit inside one 128 KiB budget on its own",
+        big_len + PREFIX + TAG_BYTES
+    );
+    assert!(
+        small_total + big_len > small_peer_limit,
+        "small ({small_total} B) + large ({big_len} B) must exceed 128 KiB so shared inner read budget bites"
+    );
+
+    for f in small_votes.iter().chain([&big]) {
+        a.try_send(remote, f).unwrap();
+    }
+    for _ in 0..16 {
+        let _ = a.poll();
+        if a.peers.values().all(|p| p.outgoing.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        a.peers.values().all(|p| p.outgoing.is_empty()),
+        "sender must have flushed all frames into loopback before b.poll_for runs"
+    );
+    // Let loopback deliver the flushed segments into b's receive buffer.
+    std::thread::sleep(Duration::from_millis(5));
+
+    // First `poll_for` drains the 3 small votes and spends the rest of the shared
+    // 128 KiB budget partially reading `big`, so `big` MUST NOT complete on poll 1.
+    let first_batch = b.poll_for(&engine).unwrap();
+    assert_eq!(b.charge_drops(), 0);
+    assert_eq!(
+        first_batch.len(),
+        3,
+        "first poll_for must deliver the 3 small votes without completing the ~120 KiB frame"
+    );
+    assert!(
+        first_batch.iter().all(|e| e.frame.len() != big_len),
+        "shared 128 KiB inner read budget must prevent completing small + ~120 KiB in one poll_for"
+    );
+    assert!(
+        b.peers[&other].incoming.len() > 0,
+        "large frame must be partially buffered after spending the remainder of the 128 KiB budget"
+    );
+
+    // Next `poll_for` finishes `big` cleanly.
+    let second_batch = b.poll_for(&engine).unwrap();
+    assert_eq!(b.charge_drops(), 0);
+    assert!(
+        second_batch.iter().any(|e| e.frame.len() == big_len),
+        "partially read ~120 KiB frame must finish on the second poll_for"
+    );
+}
+
+#[test]
+fn read_with_budget_bills_bytes_before_returning_frame_error() {
+    use super::session::{FrameReader, Session};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut writer = TcpStream::connect(addr).unwrap();
+    let (mut reader_stream, _) = listener.accept().unwrap();
+    reader_stream.set_nonblocking(true).unwrap();
+
+    // Case 1: oversized length prefix (> max_frame_bytes) must still charge the 4 bytes read.
+    let mut session = Session::new(&[0x11; 32], &[0x22; 48], false).unwrap();
+    let mut reader = FrameReader::default();
+    let mut scratch = [0u8; QUANTUM];
+    let oversized_len = (COBALT_V2_MAX_FRAME_BYTES as u32) + 1;
+    writer.write_all(&oversized_len.to_be_bytes()).unwrap();
+    let mut budget = 1024usize;
+    let err = reader
+        .read_with_budget(
+            &mut reader_stream,
+            &mut session,
+            &mut scratch,
+            COBALT_V2_MAX_FRAME_BYTES,
+            &mut budget,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        budget,
+        1024 - 4,
+        "oversized prefix bytes must be billed before returning Err"
+    );
+
+    // Case 2: corrupted AEAD frame must charge all payload+tag bytes read before session.open fails.
+    let mut reader2 = FrameReader::default();
+    let mut session2 = Session::new(&[0x11; 32], &[0x22; 48], false).unwrap();
+    let mut bad_frame = Vec::with_capacity(4 + 16 + 16);
+    bad_frame.extend_from_slice(&16u32.to_be_bytes());
+    bad_frame.extend_from_slice(&[0xaa; 32]); // 16 body + 16 bad tag
+    writer.write_all(&bad_frame).unwrap();
+    let mut budget2 = 1024usize;
+    // First call reads the 4-byte prefix.
+    assert!(reader2
+        .read_with_budget(
+            &mut reader_stream,
+            &mut session2,
+            &mut scratch,
+            COBALT_V2_MAX_FRAME_BYTES,
+            &mut budget2,
+        )
+        .unwrap()
+        .is_none());
+    // Second call reads the 32-byte body+tag and fails in session.open.
+    let err2 = reader2
+        .read_with_budget(
+            &mut reader_stream,
+            &mut session2,
+            &mut scratch,
+            COBALT_V2_MAX_FRAME_BYTES,
+            &mut budget2,
+        )
+        .unwrap_err();
+    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        budget2,
+        1024 - bad_frame.len(),
+        "corrupted frame bytes must be billed before returning Err"
+    );
 }

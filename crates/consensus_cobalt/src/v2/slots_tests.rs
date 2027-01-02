@@ -6458,3 +6458,546 @@ fn review_964_r2_point3_slot_state_apply_sets_rules_known_false_on_illegal_pq_st
         "unchanged 4 -> 4 amendment must keep rules_known = true"
     );
 }
+
+#[test]
+fn in_window_check_fast_paths_skip_reparse_and_preserve_portion_checks() {
+    use crate::v2::sync::{OpenPortion, PortionFrame};
+    use crate::v2::wire::MAX_MESSAGE_BYTES;
+
+    let mut local = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let mut peer = SlotsEngine::new(
+        uniform(1),
+        &six().keys[1],
+        &six().public,
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let t0 = 2 * STEP;
+    local.advance_time(t0);
+    peer.advance_time(t0);
+
+    // Build a multi-pair in-window CHECK from validator 2 (trusted by both local=0 and peer=1)
+    // and an out-of-window CHECK (> +2 min).
+    let pairs: Vec<(u64, Digest)> = (0..2_000u64)
+        .map(|i| {
+            let mut d = [0u8; 48];
+            d[..8].copy_from_slice(&i.to_be_bytes());
+            (1, Digest(d))
+        })
+        .collect();
+    let in_window_check = frame(
+        2,
+        0,
+        Check {
+            time: t0 + STEP,
+            pairs: pairs.clone(),
+        },
+    );
+    let out_of_window_check = frame(
+        2,
+        0,
+        Check {
+            time: t0 + MAX_FUTURE_CHECK_MS + STEP,
+            pairs,
+        },
+    );
+    let slot_vote = frame(
+        2,
+        1,
+        Init(Amendment {
+            chain: chain(),
+            slot: 1,
+            previous: START,
+            body: AmendmentBody::Setting {
+                name: "fee".into(),
+                value: 1,
+            },
+        }),
+    );
+
+    // Admit the in-window CHECK and slot vote into both engines.
+    local.receive(&in_window_check).unwrap();
+    local.receive(&slot_vote).unwrap();
+    peer.receive(&in_window_check).unwrap();
+    peer.receive(&slot_vote).unwrap();
+    assert!(peer.stored_messages().contains(&in_window_check));
+    assert!(peer.stored_messages().contains(&slot_vote));
+
+    // 1. discarded_gossip must NOT parse in-window CHECKs (fails without fast path),
+    // while still parsing and returning valid out-of-window CHECKs so peer_marks observes them.
+    let before_discard = local.metrics().parsed_frames;
+    assert!(local
+        .discarded_gossip(six().ids[1], &in_window_check)
+        .is_none());
+    assert_eq!(
+        local.metrics().parsed_frames,
+        before_discard,
+        "in-window CHECK must bypass ParsedFrame::parse in discarded_gossip"
+    );
+    let observed = local.discarded_gossip(six().ids[1], &out_of_window_check);
+    assert!(matches!(
+        observed,
+        Some(Message {
+            body: Check { time, .. },
+            ..
+        }) if time == t0 + MAX_FUTURE_CHECK_MS + STEP
+    ));
+
+    // 2. answer_get_messages_with_limit must build the canonical PORTION without reparsing stored frames.
+    let req_bytes = local.get_messages_request_for(six().ids[1]).unwrap();
+    let req_msg = Message::decode(&req_bytes, Some(&six().public[0]), &|_| true).unwrap();
+    let before_answer = peer.metrics().parsed_frames;
+    let answer = peer
+        .answer_get_messages_with_limit(&req_msg, MAX_MESSAGE_BYTES)
+        .unwrap();
+    assert_eq!(
+        peer.metrics().parsed_frames,
+        before_answer,
+        "answer_get_messages_with_limit must compute positions without reparsing stored frames"
+    );
+    assert!(
+        answer.iter().any(|o| o.frame == in_window_check)
+            && answer.iter().any(|o| o.frame == slot_vote),
+        "PORTION must include both the slot vote and the in-window CHECK"
+    );
+
+    // 3. OpenPortion::receive_portion_frame_for must take the StoredCheck fast path for the
+    // already-stored CHECK while still checking keys, order, and tampering.
+    let mut open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    let mut saw_stored_check = false;
+    for (idx, item) in answer.iter().enumerate() {
+        let is_check = item.frame == in_window_check;
+        let res = open
+            .receive_portion_frame_for(
+                &item.frame,
+                &six().public[1],
+                |sender| local.known_keys().get(&sender).map(Box::as_ref),
+                Some(&local),
+            )
+            .unwrap();
+        if is_check {
+            assert!(
+                matches!(res, PortionFrame::StoredCheck { sender, time } if sender == six().ids[2] && time == t0 + STEP),
+                "already-stored CHECK in portion should return StoredCheck (idx={idx})"
+            );
+            saw_stored_check = true;
+        }
+    }
+    assert!(saw_stored_check);
+    assert!(open.complete());
+
+    // 4. Negative checks on OpenPortion::receive_portion_frame_for:
+    let header_two = frame(
+        1,
+        0,
+        Portion {
+            request_digest: req_msg.digest().unwrap(),
+            count: 2,
+            more: 0,
+        },
+    );
+    // (a) Missing sender key from lookup must still fail WrongSigner.
+    let mut missing_key_open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    missing_key_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert_eq!(
+        missing_key_open
+            .receive_portion_frame_for(&in_window_check, &six().public[1], |_| None, Some(&local))
+            .unwrap_err(),
+        Error::WrongSigner
+    );
+
+    // (b) Wrong sender key from lookup must fall through to full verify and fail WrongSigner.
+    let mut bad_key_open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    bad_key_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert_eq!(
+        bad_key_open
+            .receive_portion_frame_for(
+                &in_window_check,
+                &six().public[1],
+                |_| Some(&six().public[3]),
+                Some(&local),
+            )
+            .unwrap_err(),
+        Error::WrongSigner
+    );
+
+    // (c) Duplicate / non-rising position inside the same portion must still fail InvalidValueSet.
+    let mut dup_pos_open = OpenPortion::new(req_msg.clone(), six().ids[1]).unwrap();
+    dup_pos_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert!(matches!(
+        dup_pos_open
+            .receive_portion_frame_for(
+                &in_window_check,
+                &six().public[1],
+                |sender| local.known_keys().get(&sender).map(Box::as_ref),
+                Some(&local),
+            )
+            .unwrap(),
+        PortionFrame::StoredCheck { .. }
+    ));
+    assert_eq!(
+        dup_pos_open
+            .receive_portion_frame_for(
+                &in_window_check,
+                &six().public[1],
+                |sender| local.known_keys().get(&sender).map(Box::as_ref),
+                Some(&local),
+            )
+            .unwrap_err(),
+        Error::InvalidValueSet
+    );
+
+    // (d) Tampered byte in the stored CHECK must fall through to full verification and fail Signature.
+    let mut tampered = in_window_check.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let mut tampered_open = OpenPortion::new(req_msg, six().ids[1]).unwrap();
+    tampered_open
+        .receive_portion_frame_for(&header_two, &six().public[1], |_| None, Some(&local))
+        .unwrap();
+    assert!(matches!(
+        tampered_open.receive_portion_frame_for(
+            &tampered,
+            &six().public[1],
+            |sender| local.known_keys().get(&sender).map(Box::as_ref),
+            Some(&local),
+        ),
+        Err(Error::Signature(_))
+    ));
+}
+
+#[test]
+fn stored_frame_position_matches_position_for_every_stored_kind_and_rejects_bad_prefix() {
+    use crate::v2::sync::{position, stored_frame_position};
+    let chain_bytes = chain().encode();
+    let amend = Amendment {
+        chain: chain(),
+        slot: 2,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: "fee".into(),
+            value: 5,
+        },
+    };
+    let d = amend.digest().unwrap();
+    let v = Value {
+        amendment_digest: d,
+        time: 2 * STEP,
+    };
+    let secret =
+        postfiat_crypto_provider::cobalt_coin::CoinSecretShare::from_bytes(&[7u8; 32]).unwrap();
+    let ck = CoinKey::new(secret.public_key().unwrap(), &|_| true).unwrap();
+    let coin_tag = Digest([0x33; 48]);
+    let real_sig = secret.sign_tag(&coin_tag.0).unwrap();
+    let sub_d = subset(&six().ids, 1, 5).digest(&chain());
+    let bodies: Vec<(u64, MessageBody)> = vec![
+        (2, Init(amend.clone())),
+        (
+            2,
+            Echo {
+                proposer: six().ids[2],
+                amendment_digest: d,
+            },
+        ),
+        (
+            2,
+            Ready {
+                proposer: six().ids[2],
+                amendment_digest: d,
+            },
+        ),
+        (
+            0,
+            Check {
+                time: 2 * STEP,
+                pairs: vec![(2, d)],
+            },
+        ),
+        (
+            2,
+            Accept {
+                amendment_digest: d,
+                time: 2 * STEP,
+            },
+        ),
+        (2, ValueInit { round: 1, value: v }),
+        (2, ValueElect { round: 0, value: v }),
+        (2, ValueFinish { round: 0, value: v }),
+        (
+            2,
+            ValueCont {
+                round: 0,
+                values: vec![v],
+            },
+        ),
+        (
+            2,
+            BinaryInit {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        ),
+        (
+            2,
+            BinaryAux {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        ),
+        (
+            2,
+            BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        ),
+        (
+            2,
+            BinaryConf {
+                cob10_round: 0,
+                round: 0,
+                set: BitSet::Both,
+            },
+        ),
+        (
+            2,
+            Share {
+                tag: coin_tag,
+                public_key: ck.clone(),
+                subset_digest: sub_d,
+                place: 1,
+                share: real_sig,
+            },
+        ),
+        (
+            2,
+            Coin {
+                tag: coin_tag,
+                public_key: ck,
+                signature: real_sig,
+            },
+        ),
+        (0, MessageBody::Amendment(amend)),
+    ];
+    assert_eq!(bodies.len(), 16, "must cover all 16 stored message kinds");
+
+    let mut senders = vec![six().ids[2], six().ids[3]];
+    senders.sort();
+    for (slot, body) in bodies {
+        let raw = frame(2, slot, body);
+        let decoded = Message::decode(&raw, Some(&six().public[2]), &|_| true).unwrap();
+        let digest = decoded.digest().unwrap();
+        for (start, mark) in [
+            (0u8, Digest([0; 48])),
+            (1u8, Digest([0; 48])),
+            (1u8, digest),
+            (2u8, Digest([0; 48])),
+            (2u8, digest),
+        ] {
+            let req = Message {
+                chain: chain(),
+                sender: six().ids[0],
+                slot: 0,
+                body: GetMessages {
+                    first_slot: 2,
+                    first_time: 2 * STEP,
+                    senders: senders.clone(),
+                    start,
+                    mark,
+                },
+            };
+            let expected = position(&req, six().ids[1], &decoded).unwrap();
+            let actual = stored_frame_position(&req, six().ids[1], &chain_bytes, &raw).unwrap();
+            assert_eq!(
+                actual,
+                expected,
+                "stored_frame_position mismatch for code={} start={}",
+                decoded.body.type_code(),
+                start
+            );
+        }
+        // Mismatched 4-byte length prefix must be rejected with Error::Length.
+        let mut bad_prefix = raw.clone();
+        bad_prefix[3] ^= 0x01;
+        let req0 = Message {
+            chain: chain(),
+            sender: six().ids[0],
+            slot: 0,
+            body: GetMessages {
+                first_slot: 1,
+                first_time: STEP,
+                senders: senders.clone(),
+                start: 0,
+                mark: Digest([0; 48]),
+            },
+        };
+        assert_eq!(
+            stored_frame_position(&req0, six().ids[1], &chain_bytes, &bad_prefix).unwrap_err(),
+            Error::Length
+        );
+    }
+}
+
+#[test]
+fn receive_portion_frame_for_works_after_pruning_and_cold_restart() {
+    use crate::v2::sync::{OpenPortion, PortionFrame};
+    use crate::v2::wire::MAX_MESSAGE_BYTES;
+
+    let mut local = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let mut peer = SlotsEngine::new(
+        uniform(1),
+        &six().keys[1],
+        &six().public,
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let t_old = STEP;
+    let t_mid = 2 * STEP;
+    let t_keep = 3 * STEP;
+    local.advance_time(t_keep);
+    peer.advance_time(t_keep);
+
+    // Admit two older CHECKs (one dropped via slot compaction, one dropped in place via
+    // ChecksDropped) plus a surviving CHECK, and ratify Slot 1 so both pruning paths shift
+    // `self.frames` indices.
+    let old_check = frame(
+        2,
+        0,
+        Check {
+            time: t_old,
+            pairs: vec![],
+        },
+    );
+    let mid_check = frame(
+        2,
+        0,
+        Check {
+            time: t_mid,
+            pairs: vec![(1, Digest([0x55; 48]))],
+        },
+    );
+    let keep_check = frame(
+        2,
+        0,
+        Check {
+            time: t_keep,
+            pairs: vec![(2, Digest([0xaa; 48]))],
+        },
+    );
+    let a1 = Amendment {
+        chain: chain(),
+        slot: 1,
+        previous: START,
+        body: AmendmentBody::Setting {
+            name: "fee".into(),
+            value: 3,
+        },
+    };
+    let v1 = val(&a1, t_old);
+    for eng in [&mut local, &mut peer] {
+        eng.receive(&old_check).unwrap();
+        eng.receive(&mid_check).unwrap();
+        eng.receive(&keep_check).unwrap();
+        eng.receive(&frame(1, 1, Init(a1.clone()))).unwrap();
+        for body in [
+            ValueFinish {
+                round: 1,
+                value: v1,
+            },
+            BinaryMessage::Finish { bit: true }.into_body(1),
+            finish(false),
+            accept(v1),
+        ] {
+            for i in 1..=4 {
+                eng.receive(&frame(i, 1, body.clone())).unwrap();
+            }
+        }
+    }
+    // 1. Prune Slot 1 and expired CHECK at t_old (full slot compaction), keeping mid_check & keep_check.
+    local.mark_block_final(t_old, [(1, v1)]).unwrap();
+    local.prune_finalized().unwrap();
+    assert!(local.is_pruned(1));
+    assert!(!local.stored_messages().contains(&old_check));
+    assert!(local.stored_messages().contains(&mid_check));
+    assert!(local.stored_messages().contains(&keep_check));
+
+    // 2. Advance final_x_ms without pruning another slot so mid_check is dropped in place
+    // (PruneOutcome::ChecksDropped, zero reparsing), verifying check_frames index remapping.
+    let parsed_before_in_place = local.metrics().parsed_frames;
+    local.mark_block_final(t_mid, []).unwrap();
+    local.prune_finalized().unwrap();
+    assert_eq!(local.metrics().parsed_frames, parsed_before_in_place);
+    assert!(!local.stored_messages().contains(&mid_check));
+    assert!(local.stored_messages().contains(&keep_check));
+
+    let check_portion = |eng: &SlotsEngine<'_>| {
+        let req_bytes = eng.get_messages_request_for(six().ids[1]).unwrap();
+        let req_msg = Message::decode(&req_bytes, Some(&six().public[0]), &|_| true).unwrap();
+        let answer = peer
+            .answer_get_messages_with_limit(&req_msg, MAX_MESSAGE_BYTES)
+            .unwrap();
+        let mut open = OpenPortion::new(req_msg, six().ids[1]).unwrap();
+        let mut saw_stored = false;
+        for item in &answer {
+            let res = open
+                .receive_portion_frame_for(
+                    &item.frame,
+                    &six().public[1],
+                    |sender| eng.known_keys().get(&sender).map(Box::as_ref),
+                    Some(eng),
+                )
+                .unwrap();
+            if item.frame == keep_check {
+                assert!(matches!(
+                    res,
+                    PortionFrame::StoredCheck { sender, time }
+                        if sender == six().ids[2] && time == t_keep
+                ));
+                saw_stored = true;
+            }
+        }
+        assert!(saw_stored);
+        assert!(open.complete());
+    };
+
+    // 1. After slot pruning + expired CHECK removal (`check_frames` re-indexed).
+    check_portion(&local);
+
+    // 2. After cold restart from snapshot (`SlotsEngine::from_stored_state`).
+    let snapshot = local.stored_state();
+    let (restarted, _) = SlotsEngine::from_stored_state(
+        genesis(),
+        &six().keys[0],
+        &six().public,
+        &snapshot,
+        &|_| true,
+    )
+    .unwrap();
+    assert!(restarted.is_pruned(1));
+    check_portion(&restarted);
+}

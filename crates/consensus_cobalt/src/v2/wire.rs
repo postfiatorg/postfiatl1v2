@@ -239,6 +239,10 @@ impl Digest {
         Self::tagged(START_COIN_TAG, &bytes)
     }
 
+    pub(crate) fn message_payload(payload: &[u8]) -> Self {
+        Self::tagged(MESSAGE_TAG, payload)
+    }
+
     fn tagged(tag: &str, bytes: &[u8]) -> Self {
         Self(
             hash_bytes(tag, bytes)
