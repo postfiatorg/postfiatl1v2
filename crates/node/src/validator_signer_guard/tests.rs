@@ -2134,6 +2134,84 @@ pub(super) mod fastpay_rule {
         assert!(err.contains("validator_signer_double_sign"), "{err}");
     }
 
+    /// Issue #384, step 4: keep only the entries `keep` accepts, in a new
+    /// file renamed over `lanes.wal`. Step 2, refusing every order that closes
+    /// at or below the pruned height, is not built here.
+    fn compact_lanes(directory: &Path, keep: impl Fn(&str, &str) -> bool) {
+        let old = std::fs::read_to_string(directory.join("lanes.wal")).unwrap();
+        let mut compacted = Vec::new();
+        for line in old.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            let entries: fastpay::Entries =
+                serde_json::from_value(record["entries"].clone()).unwrap();
+            let entries: fastpay::Entries = entries
+                .into_iter()
+                .filter(|(key, value)| keep(key, value))
+                .collect();
+            if !entries.is_empty() {
+                compacted.extend(fastpay::FastPayLedger::encode(entries).unwrap().0);
+            }
+        }
+        let new = directory.join("lanes.wal.new");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new)
+            .unwrap()
+            .write_all(&compacted)
+            .unwrap();
+        std::fs::rename(new, directory.join("lanes.wal")).unwrap();
+    }
+
+    /// Dropping an order's entries once its recovery window has closed lets
+    /// the key sign a second order for the same input. Under redemption v1 the
+    /// first certificate is still payable then, so the input entries stay.
+    #[test]
+    fn input_entries_must_outlive_the_recovery_window() {
+        let closing = |input: &str, to: &str, close: u64| {
+            let mut order = order(input, 1, to);
+            order.recovery.valid_from_height = close - 8;
+            order.recovery.expires_at_height = close - 4;
+            order.recovery.recovery_closes_at_height = close;
+            order.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&order);
+            order
+        };
+        let paid = closing("coin-1", "alice", 10);
+        let open = closing("coin-2", "alice", 40);
+        let second = closing("coin-1", "mallory", 40);
+        let pruned_through = 20;
+        assert!(paid.recovery.recovery_closes_at_height <= pruned_through);
+        assert!(second.recovery.recovery_closes_at_height > pruned_through);
+        for keep_inputs in [false, true] {
+            let d = Directory::new();
+            let guard = d.open(true);
+            vote(&guard, &paid).unwrap();
+            vote(&guard, &open).unwrap();
+            assert!(vote(&guard, &second)
+                .unwrap_err()
+                .contains("validator_signer_double_sign"));
+            drop(guard);
+            let closed = paid.recovery.lock_id.as_str();
+            compact_lanes(&d.state(), |key, value| {
+                let of_closed_lock = value == closed || key.ends_with(closed);
+                !of_closed_lock || (keep_inputs && key.starts_with("input|"))
+            });
+            let guard = d.open(false);
+            assert_eq!(guard.fastpay_entries(), if keep_inputs { 3 } else { 2 });
+            // An order that is still open keeps its input either way.
+            assert!(vote(&guard, &closing("coin-2", "mallory", 41))
+                .unwrap_err()
+                .contains("validator_signer_double_sign"));
+            let answer = vote(&guard, &second);
+            if keep_inputs {
+                assert!(answer.unwrap_err().contains("validator_signer_double_sign"));
+            } else {
+                answer.expect("the key signs both orders for coin-1");
+            }
+        }
+    }
+
     #[test]
     fn root_profile_signer_guard_allows_up_to_64_inputs_and_refuses_65() {
         let d = Directory::new();

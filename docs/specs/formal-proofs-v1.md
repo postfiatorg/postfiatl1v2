@@ -23,11 +23,11 @@ table and `scripts/generate-lean-inventory --check` to check it without writing.
 | `cobalt-v2` | 295 | 333 | 1 | — |
 | `consensus-v2` | 193 | 453 | 10 | [`lean_consensus_v2_conformance`](../../crates/node/tests/lean_consensus_v2_conformance.rs) |
 | `fastpay-epoch` | 183 | 387 | 1 | — |
-| `fastpay-v3` | 150 | 615 | 14 | [`lean_fastpay_v3_conformance`](../../crates/execution/tests/lean_fastpay_v3_conformance.rs) |
+| `fastpay-v3` | 159 | 662 | 15 | [`lean_fastpay_v3_conformance`](../../crates/execution/tests/lean_fastpay_v3_conformance.rs) |
 | `fee-schedule-v1` | 18 | 166 | 6 | [`lean_fee_schedule_v1_conformance`](../../crates/execution/tests/lean_fee_schedule_v1_conformance.rs) |
 | `navcoin-vault` | 109 | 362 | 18 | [`lean_navcoin_vault_conformance`](../../crates/execution/tests/lean_navcoin_vault_conformance.rs) |
 | `PFSH02` | 120 | 125 | 7 | [`lean_pfsh02_conformance`](../../tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs) |
-| **10 suites** | **1,437** | **3,512** | **101** | |
+| **10 suites** | **1,446** | **3,559** | **102** | |
 
 The fee comparison covers **24** canonical fee and proof-unit pairs.
 

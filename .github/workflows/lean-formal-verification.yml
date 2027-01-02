@@ -61,6 +61,7 @@ on:
       - "crates/node/src/fee_schedule_v1.rs"
       - "crates/node/src/validator_signer.rs"
       - "crates/node/src/validator_signer_guard.rs"
+      - "crates/node/src/validator_signer_guard/fastpay.rs"
       - "crates/node/tests/lean_consensus_v2_conformance.rs"
       - "crates/ordering_fast/src/consensus_v2.rs"
       - "crates/ordering_fast/src/consensus_v2/compact.rs"
