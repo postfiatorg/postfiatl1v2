@@ -36,6 +36,9 @@ pub enum PruneOutcome {
 pub enum PreparedPersistence {
     /// Durable state is unchanged; skip disk commit.
     None,
+    /// Only `final_x_ms` advanced while `final_block_z` and all other durable
+    /// fields are unchanged; persist via `CobaltV2DiskStore::commit_final_x`.
+    FinalXOnly(u64),
     /// Durable state changed; persist via `CobaltV2DiskStore::commit`.
     Commit,
 }
@@ -985,12 +988,13 @@ impl<'a> SlotsEngine<'a> {
                 persistence: PreparedPersistence::Commit,
             });
         }
-        let changed = self.state.final_block_z != Some(z)
-            || self.state.final_x_ms != Some(x)
+        let other_changed = self.state.final_block_z != Some(z)
             || new_used_through != self.state.used_through
             || !new_listed.is_empty();
-        let persistence = if changed {
+        let persistence = if other_changed {
             PreparedPersistence::Commit
+        } else if self.state.final_x_ms != Some(x) {
+            PreparedPersistence::FinalXOnly(x)
         } else {
             PreparedPersistence::None
         };
@@ -1093,11 +1097,11 @@ impl<'a> SlotsEngine<'a> {
             self.state.used_through
         };
         let base = PreparedBaseSnapshot::capture(self);
-        let mark_changed = mark_z.is_some()
+        let non_x_mark_changed = mark_z.is_some()
             && (self.state.final_block_z != mark_z
-                || self.state.final_x_ms != mark_x
                 || new_used_through != self.state.used_through
                 || !new_listed.is_empty());
+        let final_x_changed = mark_z.is_some() && self.state.final_x_ms != mark_x;
         let needs_yes_activation = mark_x
             .is_some_and(|x| self.would_advance_in_force(x, &new_listed))
             && self.open_slot_has_yes();
@@ -1165,12 +1169,18 @@ impl<'a> SlotsEngine<'a> {
                                    dropped_indices: Vec<usize>,
                                    next_last_pruned_check: Option<u64>,
                                    clear_dirty_amendments: bool| {
-            let any_durable_change = mark_changed
+            let full_commit_needed = needs_yes_activation
+                || non_x_mark_changed
                 || checks_through_advances
                 || !dropped_indices.is_empty()
                 || next_last_pruned_check != self.state.last_pruned_check;
-            let persistence = if any_durable_change {
+            let persistence = if full_commit_needed {
                 PreparedPersistence::Commit
+            } else if final_x_changed {
+                match mark_x {
+                    Some(x) => PreparedPersistence::FinalXOnly(x),
+                    None => PreparedPersistence::Commit,
+                }
             } else {
                 PreparedPersistence::None
             };
