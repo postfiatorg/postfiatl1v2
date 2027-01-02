@@ -2842,6 +2842,7 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
             timings.write_validator_registry_ms = apply_batch_elapsed_ms(stage_start);
         }
         let stage_start = std::time::Instant::now();
+        crate::prune_kept_votes(store.data_dir(), journal.height, &genesis);
         append_account_tx_index_after_durable_commit(store, &genesis, &journal);
         super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
             store,
@@ -2877,6 +2878,7 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
     timings.remove_journal_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
+    crate::prune_kept_votes(store.data_dir(), journal.height, &genesis);
     append_account_tx_index_after_durable_commit(store, &genesis, &journal);
     super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
         store, &genesis, &journal, None,
@@ -3300,10 +3302,14 @@ pub(super) fn recover_ordered_commit_journal_locked(
         }
     }
     store.remove_ordered_commit_journal()?;
+    if let StoredOrderedCommitJournal::Full(full) = &journal {
+        crate::prune_kept_votes(store.data_dir(), full.height, &store.read_genesis()?);
+    }
     if let StoredOrderedCommitJournal::Delta(journal) = &journal {
         // The recovered block is durable now; the append is a no-op when the
         // index already ends at it.
         let genesis = store.read_genesis()?;
+        crate::prune_kept_votes(store.data_dir(), journal.height, &genesis);
         append_account_tx_index_after_durable_commit(store, &genesis, journal);
         super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
             store, &genesis, journal, None,

@@ -57,7 +57,7 @@ mod imp {
     pub(super) fn expected_cutpoint_for_case(case: &str) -> Option<&'static str> {
         match case {
             "C1a" | "C1b" => Some("wal_synced_pre_sign"),
-            "C2a" | "C2b" | "C2c" => Some("signed_pre_send"),
+            "C2a" | "C2b" | "C2c" | "C2d" => Some("signed_pre_send"),
             "C3a" | "C3b" => Some("locked_pre_reproposal"),
             "C4a" | "C4b-local" | "C4b-received" | "C4c" | "C4c-all" => {
                 Some("mid_timeout_qc_formation")

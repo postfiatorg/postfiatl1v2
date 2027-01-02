@@ -6,6 +6,11 @@
 //! (d) in each, no two validators hold different blocks at one height.
 
 use super::*;
+
+#[cfg(all(feature = "new-devnet-accounts", debug_assertions, target_os = "linux"))]
+pub(crate) fn start_heartbeat_policy(dir: &Path) {
+    register_inbox(dir, 60_000, 0).unwrap();
+}
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;

@@ -941,6 +941,69 @@ fn consensus_v2_artifact_prefix(domain: &ConsensusV2Domain) -> String {
     format!("epoch-{}-{}", domain.committee_epoch, domain.committee_root)
 }
 
+// Keep the delivery cache separate from the unbounded safety notes.
+pub(crate) const KEPT: &str = "consensus-v2-kept-votes";
+
+/// Read the watermark and the corresponding published bytes as one snapshot.
+/// Never let a reader observe the interval between the note and rename.
+pub fn kept_vote_bytes(
+    dir: &Path,
+    domain: &ConsensusV2Domain,
+    round: ConsensusV2Round,
+    phase: ConsensusV2Phase,
+    proposer_collects: bool,
+) -> io::Result<Option<Vec<u8>>> {
+    with_safety_guard(dir, round.height, || {
+        let state = read_consensus_v2_safety_state(dir, domain, round.height)?;
+        let prior = match phase {
+            ConsensusV2Phase::Prepare => state.highest_prepare_round,
+            ConsensusV2Phase::Precommit => state.highest_precommit_round,
+        };
+        let path = kept_vote_path(dir, domain, round, phase);
+        if prior.is_some_and(|r| r >= round) && (proposer_collects || path.exists()) {
+            std::fs::read(path).map(Some)
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+pub fn kept_vote_path(
+    dir: &Path,
+    domain: &ConsensusV2Domain,
+    round: ConsensusV2Round,
+    phase: ConsensusV2Phase,
+) -> PathBuf {
+    dir.join(KEPT).join(format!(
+        "{}.{}.{}.{phase:?}.vote",
+        round.height,
+        consensus_v2_artifact_prefix(domain),
+        round.view
+    ))
+}
+
+pub(crate) fn prune_kept_votes(dir: &Path, height: u64, genesis: &postfiat_types::Genesis) {
+    if genesis.validator_profile.is_none() {
+        return;
+    }
+    let Ok(files) = std::fs::read_dir(dir.join(KEPT)) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if (name.ends_with(".vote") || name.ends_with(".vote.tmp"))
+            && name
+                .split('.')
+                .next()
+                .and_then(|h| h.parse::<u64>().ok())
+                .is_some_and(|h| h < height)
+        {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 fn consensus_v2_safety_path(data_dir: &Path, domain: &ConsensusV2Domain, height: u64) -> PathBuf {
     data_dir.join(CONSENSUS_V2_SAFETY_DIR).join(format!(
         "{}-height-{height}.json",
