@@ -1,0 +1,72 @@
+{
+  "schema": "postfiat.recovery_phrase_vectors.v1",
+  "description": "Public recovery phrases and the wallets they give in the packaged browser module. Never fund one. Hashes cover the exact bytes of each backup. wallet-web/src/lib/wasm-recovery-phrase.test.js and crates/rpc_sdk/tests/root_accounts/recovery_phrase.rs both run every case. Specification: docs/specs/wallet-v1.md section 3.4.",
+  "cases": [
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "passphrase": "",
+      "chain_id": "postfiat-devnet-2",
+      "genesis_hash": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+      "protocol_version": 1,
+      "account_index": 0,
+      "address": "pfeFf3cf836f9986Ac23faC6f7990BB35abb325a065e860Ba95081B9CAf5fB86ed",
+      "root_backup_sha256": "a88b205589a321b2fa9d425d5bfc64961098b26135959851c34eebd48452844c",
+      "everyday_backup_sha256": "416133ec2bee63e9a2d51b15282c9377043803941f12bf14fe74ad417c5c94b3"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "passphrase": "TREZOR",
+      "chain_id": "postfiat-devnet-2",
+      "genesis_hash": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+      "protocol_version": 1,
+      "account_index": 0,
+      "address": "pfFa44f13Fb8471F9B209Fc0B075CB0B86133AD4E7f437FDa076a8A59Be8A64579",
+      "root_backup_sha256": "0d42203a3694bf0f9d2ff5ebdf3fccaeb8843dfdf89bb59a56a5b9ed1d0597c1",
+      "everyday_backup_sha256": "adf0568316ec4f046e704f92a9130e25789086c53901db6ce59a1e8f940c35ba"
+    },
+    {
+      "phrase": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote",
+      "passphrase": "",
+      "chain_id": "postfiat-devnet-2",
+      "genesis_hash": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+      "protocol_version": 1,
+      "account_index": 1,
+      "address": "pffFEe484B5D23bfC6E134884503c250AE73B034ebF6719ba8657B9Cb35B2ecFaf",
+      "root_backup_sha256": "15b42c7c815b2a7e88189c6f5675d2243e6e001c27bf04261eff6f35ced0dd49",
+      "everyday_backup_sha256": "d7dab10517f0b1826a06b3736d964d4b7ab1249b94b4f5fb1dd6672681585548"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "passphrase": "",
+      "chain_id": "postfiat-devnet-3",
+      "genesis_hash": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+      "protocol_version": 1,
+      "account_index": 0,
+      "address": "pf4D34F50b7B33e8907D58D900cAE38f3b915bD3bDE88C1c5C5A13487D66df3a3d",
+      "root_backup_sha256": "e72d4beb5155276641d8332778c88c4418e5fef73fe4de1a26d7049e12576593",
+      "everyday_backup_sha256": "b2ca63a9987f666b39e9ffcc32ad1af9ff56b329a639b3965d60e74563f15927"
+    },
+    {
+      "phrase": "hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple dilemma loan word shrug inflict delay length",
+      "passphrase": "",
+      "chain_id": "postfiat-devnet-2",
+      "genesis_hash": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+      "protocol_version": 1,
+      "account_index": 0,
+      "address": "pf46e93cda3Bb9fa7e7BA36DA523dF907C4064ACf598804D9a387a6043fF8224ca",
+      "root_backup_sha256": "163eda94230d1bd0ae278bbd2870a880683b099424c57db06c79478aae98a408",
+      "everyday_backup_sha256": "342d28c4d273fa3f5d3a1c58ab2b3d9b4d5c5027ad9c24698d8ff1be435b9d18"
+    },
+    {
+      "phrase": "  Hamster  diagram  private  dutch  cause  delay  private  meat  slide  toddler  razor  book  happy  fancy  gospel  tennis  maple  dilemma  loan  word  shrug  inflict  delay  length\n",
+      "passphrase": "Straße ① Å",
+      "chain_id": "postfiat-devnet-2",
+      "genesis_hash": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+      "protocol_version": 1,
+      "account_index": 7,
+      "address": "pfd5Af8FB6a0D5cAC77F2d7CE0B10F03030f66a9C9612d152A7A4414b794A2DCE5",
+      "root_backup_sha256": "f191bd9a2b7abcec9bddc88c82a323218c1ca547ec51e8c93c231bc388a3694e",
+      "everyday_backup_sha256": "3ec1a4a19f90c54af34ec57c53f8fb5c46d12ef92963a81c3cf5e5973a490e8e"
+    }
+  ]
+}

@@ -2,6 +2,10 @@
 use postfiat_execution::{execute_asset_transaction, genesis_hash};
 use postfiat_types::root_accounts::{ChainHash, RootAddress, EVERYDAY};
 use postfiat_types::{Account, Genesis, LedgerState, SignedAssetTransaction};
+
+#[path = "root_accounts/recovery_phrase.rs"]
+mod recovery_phrase;
+
 #[test]
 fn spec_address_vectors_and_strict_text() {
     let pk = std::array::from_fn(|i| i as u8);

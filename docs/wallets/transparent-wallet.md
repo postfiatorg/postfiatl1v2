@@ -12,8 +12,12 @@ Transparent wallet flows use post-quantum account authorization.
 - transaction finality through read RPC;
 - receipt and account history lookup.
 
-Recovery phrase support is planned as a BIP39 UX layer over the same ML-DSA
-wallet backup path. It should generate 24-word phrases by default, import
+Root accounts have 24-word recovery phrases in the offline
+`postfiat-root-account` command
+([runbook](../runbooks/sdk-wallet-flow.md#recovery-phrase-for-the-offline-wallet)).
+
+For the ML-DSA wallet backup path, recovery phrase support is planned as a BIP39
+UX layer. It should generate 24-word phrases by default, import
 common BIP39 phrases, and preview MetaMask/Phantom-compatible addresses without
 claiming those wallets can sign native PostFiat transactions.
 

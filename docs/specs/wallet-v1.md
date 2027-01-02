@@ -208,7 +208,7 @@ Wallet tests pin private intent field order and owned-order length encoding, exe
 
 ### 3.4 English BIP-39 derivation
 
-**Mnemonic validation.** The unified and Option D paths share `bip39_seed64_from_nfkd`. `bip39` 2.2.2 uses the English parser with zeroization enabled and `unicode-normalization` 0.1.26 supplies NFKD.
+**Mnemonic validation.** The unified path uses `bip39_seed64_from_nfkd`. Option D uses `inputs` in `crates/rpc_sdk/src/root_accounts/phrase.rs`, shared with `postfiat-root-account`, which applies the same steps. `bip39` 2.2.2 uses the English parser with zeroization enabled and `unicode-normalization` 0.1.26 supplies NFKD.
 
 1. NFKD-normalize both inputs in Rust. Split the phrase on whitespace, require exactly 24 English words with 256 entropy bits and eight checksum bits and cap the normalized passphrase at 4,096 UTF-8 bytes. Join words with one space and lowercase the phrase. `Mnemonic::parse_in_normalized(English, …)` rejects unknown words and a bad SHA-256 checksum before stretching.
 2. Run the local PBKDF2-HMAC-SHA-512 implementation for 2,048 rounds with the canonical phrase as password and UTF-8 `"mnemonic" ‖ normalized_passphrase` as salt. XOR the chain for block index `00000001` to obtain 64 bytes. Empty passphrase is valid. A different passphrase changes the derived identity.
@@ -217,7 +217,8 @@ Wallet tests pin private intent field order and owned-order length encoding, exe
 
 Literature reference [3], [Generating the mnemonic and From mnemonic to seed](https://bips.dev/39/#generating-the-mnemonic), defines the 256/8/264/24 row and PBKDF2. The minimum is local policy. Literature reference [2], [CKDpriv, hardened indices](https://bips.dev/32/#private-parent-key--private-child-key), motivates secret-only derivation. This HKDF scheme has no BIP-32 public child operation. Literature reference [4], FIPS 204 Algorithms 1 and 6, covers ML-DSA key generation from 32 bytes.
 
-**Exact signing inputs.** In `derive_role_key_bytes`, let `F(x)` be the
+**Exact signing inputs.** In `derive_role_key_bytes`, and for Option D in
+the SDK's `child_key`, let `F(x)` be the
 four-byte big-endian byte length followed by x. For chain-bound signing
 roles the HKDF salt is the literal `postfiat/unified-bip39-kdf/v1/hkdf-salt`.
 The v1 label in the salt is intentional. For account i and key index j,

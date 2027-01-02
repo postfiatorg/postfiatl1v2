@@ -1,10 +1,16 @@
 # Wallet Mnemonic Creation And Import Design
 
-Status: design v0
+Status: design v0, not built as written
 Date: 2026-05-21
 
-On `main` (checked on 25 November 2026) this design is not implemented: no
-BIP-39 mnemonic code exists in `crates/` or `python/`.
+On `main` (checked on 24 December 2026) 24-word phrases exist in two places: the
+browser wallet module (`crates/wallet_wasm`) and, for root accounts, the offline
+`postfiat-root-account` command
+([runbook](../runbooks/sdk-wallet-flow.md#recovery-phrase-for-the-offline-wallet)).
+Both use the derivation in `docs/specs/wallet-v1.md` section 3.4, not the one
+below. Where the two documents differ, follow `wallet-v1.md`. The SDK commands,
+Python helpers, shorter phrases and MetaMask or Phantom previews described here
+do not exist.
 
 This document defines the mnemonic support PostFiat should add on top of the
 current transparent ML-DSA wallet flow. It is a wallet UX and key-derivation

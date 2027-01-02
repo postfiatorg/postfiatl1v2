@@ -104,11 +104,13 @@ Consequences for custody:
   extended public key. Each deposit address must be generated inside the custody
   boundary and then registered for watching by address
   ([Wallet Exchange Custody Model](../specs/wallet-exchange-custody-model.md)).
-- **Mnemonic phrases are a design, not a protocol rule.** BIP39 phrase support
-  is specified in [Wallet Mnemonic Design](../specs/wallet-mnemonic-design.md)
-  and [Recovery Phrase Design](../wallets/recovery-phrase-design.md) as a
-  wallet layer over the same master seed. Confirm what the wallet you use
-  actually implements.
+- **Mnemonic phrases are a wallet feature, not a protocol rule.** The offline
+  root account wallet derives both of its keys from 24 words
+  ([runbook](../runbooks/sdk-wallet-flow.md#recovery-phrase-for-the-offline-wallet)).
+  For this master seed, phrases are still a design, in
+  [Wallet Mnemonic Design](../specs/wallet-mnemonic-design.md)
+  and [Recovery Phrase Design](../wallets/recovery-phrase-design.md). Confirm
+  what the wallet you use actually implements.
 
 The backup file holds the master seed in plaintext JSON. It is a
 controlled-testnet compatibility format, not a production custody format
