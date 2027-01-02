@@ -66,6 +66,16 @@ pub(super) fn check(dir: &Path, height: u64, hash: &str, item: &Retained) -> Res
 }
 
 pub(crate) fn retain(dir: &Path, hash: &str, proposal: &str, batch: &str) -> Result<(), String> {
+    retain_vote(false, dir, hash, proposal, batch)
+}
+
+pub(crate) fn retain_vote(
+    replay: bool,
+    dir: &Path,
+    hash: &str,
+    proposal: &str,
+    batch: &str,
+) -> Result<(), String> {
     let item = Retained {
         proposal: serde_json::from_str(proposal).map_err(|e| e.to_string())?,
         batch: batch.into(),
@@ -76,6 +86,9 @@ pub(crate) fn retain(dir: &Path, hash: &str, proposal: &str, batch: &str) -> Res
     let bytes = serde_json::to_vec(&item).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > transport_frame_limit(dir) {
         return Err("prepared batch exceeds frame".into());
+    }
+    if replay && std::fs::read(&file).is_ok_and(|old| old == bytes) {
+        return Ok(());
     }
     std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
     postfiat_storage::atomic_write(file, bytes).map_err(|e| e.to_string())

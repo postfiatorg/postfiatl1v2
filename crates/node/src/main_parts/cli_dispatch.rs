@@ -1,5 +1,5 @@
 #[cfg(test)]
-use postfiat_node::{assemble_consensus_v2_commit, certify_and_persist_consensus_v2_votes};
+use postfiat_node::{create_consensus_v2_precommit_vote, create_consensus_v2_prepare_vote, assemble_consensus_v2_commit, certify_and_persist_consensus_v2_votes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -67,7 +67,6 @@ use postfiat_node::{
     create_block_vote_for_verified_proposal, create_block_vote_with_timings,
     create_bridge_domain_batch, create_bridge_pause_batch, create_bridge_transfer_batch,
     create_cobalt_authority_transition, create_cobalt_authority_transition_batch,
-    create_consensus_v2_precommit_vote, create_consensus_v2_prepare_vote,
     create_consensus_v2_proposal_for_block, create_deployment_manifest,
     create_deployment_publisher_private_key, create_fastpay_recovery_governance_bootstrap,
     create_fastswap_governance_bootstrap, create_governance_batch,

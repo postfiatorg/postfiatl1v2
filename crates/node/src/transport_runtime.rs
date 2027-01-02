@@ -2787,6 +2787,10 @@ fn handle_transport_validator_connection(
                 break;
             }
         };
+        #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+        if kind == TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA && data_dir.join("probe").exists() {
+            vote_probe::request(&data_dir,&line,&stream);
+        }
         #[cfg(test)]
         if FAILED_REPLIES.lock().unwrap().remove(&data_dir) {
             let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -2949,6 +2953,7 @@ fn handle_transport_validator_connection(
                 require_signed_proposal,
                 transport_read_ms,
                 peer.as_deref(),
+                Duration::from_millis(request_slots.request_timeout_ms),
             ) {
                 Ok(response) => {
                     {
@@ -3244,7 +3249,7 @@ fn handle_transport_validator_connection(
 
 #[allow(clippy::too_many_arguments)]
 fn record_transport_validator_rejection(
-    response_stream: &mut impl std::io::Write,
+    response_stream: &mut WriteAfterStoreRelease<impl std::io::Write, VoteStore>,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -3254,14 +3259,15 @@ fn record_transport_validator_rejection(
     event_writer: &Arc<Mutex<Option<std::fs::File>>>,
     shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
 ) -> Result<bool, String> {
-    let rejection = transport_validator_rejection(
-        data_dir,
-        topology,
-        local_status,
-        connection_index,
-        kind,
-        error,
-    )?;
+    // A failed vote already released the database for the next reader.
+    // Do not open it again just to refresh the state in a refusal.
+    let cached = kind == "block_vote_request" && response_stream.lease.is_none();
+    let kind = if cached && transport_store_busy(&error) { "connection" } else { kind };
+    let rejection = if cached {
+        cached_transport_rejection(topology, local_status, connection_index, kind, error)
+    } else {
+        transport_validator_rejection(data_dir, topology, local_status, connection_index, kind, error)?
+    };
     // A peer that reset or closed its connection does not get the line; that
     // is a closed connection, not a service error. The rejection is still
     // recorded and logged; the caller learns whether the reply went out.
@@ -4031,6 +4037,7 @@ fn handle_transport_block_vote_connection(
     local_status: &StatusReport,
     require_signed_proposal: bool,
 ) -> Result<TransportBlockVoteResponse, String> {
+    let timeout = stream.read_timeout().map_err(|e| e.to_string())?.unwrap_or(Duration::MAX);
     let read_start = Instant::now();
     with_standalone_transport_request(
         stream,
@@ -4038,9 +4045,9 @@ fn handle_transport_block_vote_connection(
         topology,
         &local_status.node_id,
         "transport block vote request read",
-        |line, peer, mut writer| {
+        |line, peer, writer| {
             handle_transport_block_vote_line(
-                &mut writer,
+                &mut WriteAfterStoreRelease { socket: writer, lease: None },
                 data_dir,
                 key_file,
                 vote_dir,
@@ -4050,6 +4057,7 @@ fn handle_transport_block_vote_connection(
                 require_signed_proposal,
                 monotonic_elapsed_ms(read_start),
                 peer,
+                timeout,
             )
         },
     )
@@ -4526,9 +4534,58 @@ fn handle_transport_block_proposal_line(
     Ok(response)
 }
 
+// Hold only the mark across validation, never the mutex or a file lock.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Voting(PathBuf, postfiat_types::ConsensusV2Round, postfiat_types::ConsensusV2Phase);
+
+static VOTING: (Mutex<BTreeSet<Arc<Voting>>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+struct InFlight(Arc<Voting>);
+
+type VoteStore = Arc<postfiat_storage::transactional::TransactionalStore>;
+
+impl Voting {
+    fn enter(self, timeout: Duration, lease: &mut Option<VoteStore>) -> Result<InFlight, String> {
+        let started = Instant::now();
+        let mut set = VOTING.0.lock().unwrap();
+        let mut reopen = false;
+        if set.contains(&self) {
+            reopen = lease.take().is_some();
+            let (next, waited) = VOTING.1.wait_timeout_while(set, timeout,
+                |set| set.contains(&self)).unwrap();
+            if waited.timed_out() { return Err("vote request timed out".into()); }
+            set = next;
+        }
+        let key = Arc::new(self);
+        set.insert(key.clone());
+        drop(set);
+        let pending = InFlight(key);
+        if reopen {
+            // A sibling publication reader retries at most every 50 ms. Give it
+            // one poll between writers, outside the mutex, only after contention.
+            std::thread::sleep(Duration::from_millis(60).min(timeout.saturating_sub(started.elapsed())));
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() { return Err("vote request timed out".into()); }
+            // The storage retry loop checks its deadline before sleeping up to 500 ms.
+            *lease = postfiat_storage::transactional::with_writer_lease_deadline(
+                remaining.saturating_sub(Duration::from_millis(500)),
+                || postfiat_node::hold_transactional_store(&pending.0.0),
+            )?;
+        }
+        Ok(pending)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        VOTING.0.lock().unwrap().remove(&self.0);
+        VOTING.1.notify_all();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_vote_line(
-    stream: &mut impl std::io::Write,
+    stream: &mut WriteAfterStoreRelease<impl std::io::Write, VoteStore>,
     data_dir: &Path,
     key_file: &Path,
     vote_dir: &Path,
@@ -4538,7 +4595,9 @@ fn handle_transport_block_vote_line(
     require_signed_proposal: bool,
     transport_read_ms: f64,
     session_peer: Option<&str>,
+    timeout: Duration,
 ) -> Result<TransportBlockVoteResponse, String> {
+    let arrived = std::time::SystemTime::now();
     let total_start = Instant::now();
     let mut timings = TransportBlockVoteHandlingTimingReport {
         schema: "postfiat-transport-block-vote-handling-timings-v1".to_string(),
@@ -4647,32 +4706,6 @@ fn handle_transport_block_vote_line(
         .consensus_v2
         .as_ref()
         .is_some_and(|request| request.phase == postfiat_types::ConsensusV2Phase::Precommit);
-    if !is_precommit {
-        let is_high_qc_reproposal = envelope.consensus_v2.as_ref().is_some_and(|request| {
-            request.proposal.valid_qc.is_some()
-                || request
-                    .timeout_certificate
-                    .as_ref()
-                    .is_some_and(|tc| tc.high_qc.is_some())
-        }) || envelope
-            .timeout_certificate_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<BlockTimeoutCertificateFile>(json).ok())
-            .and_then(|tc| tc.consensus_v2_certificate)
-            .is_some_and(|tc| tc.high_qc.is_some());
-        if !is_high_qc_reproposal {
-            let is_empty_heartbeat_batch = envelope.batch_kind == "transparent"
-                && serde_json::from_str::<postfiat_types::TransactionBatch>(&envelope.batch_json)
-                    .is_ok_and(|batch| batch.heartbeat_height.is_some() && batch.is_empty());
-            if is_empty_heartbeat_batch {
-                crate::validator_loop::check_heartbeat_prepare_vote_allowed(
-                    data_dir,
-                    envelope.block_height,
-                )?;
-            }
-        }
-    }
-
     let stage_start = Instant::now();
     check_request_vote_sets(
         data_dir,
@@ -4699,6 +4732,25 @@ fn handle_transport_block_vote_line(
         "{}.{}.{}.block_vote.json",
         envelope.block_height, envelope.view, local_status.node_id
     ));
+
+    let genesis = postfiat_storage::NodeStore::try_new_read_only(data_dir)
+        .and_then(|s| s.read_genesis()).map_err(|e| e.to_string())?;
+    let profile = genesis.validator_profile.is_some();
+    let keep = profile && envelope.consensus_v2.as_ref()
+        .is_some_and(|r| r.proposal.proposer == envelope.frame.from);
+    let mut pending = None;
+    // On errors too, release the writer before waking the next question.
+    let mut lease = stream.lease.take();
+    if let Some(request) = envelope.consensus_v2.as_ref().filter(|_| profile) {
+        if keep {
+            postfiat_node::trace_vote_time("arrived", &local_status.node_id, request.proposal.round, request.phase, arrived);
+        }
+        let key = Voting(data_dir.canonicalize().map_err(|e| e.to_string())?, request.proposal.round, request.phase);
+        #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+        let timeout = std::fs::read_to_string(data_dir.join("short-wait")).ok()
+            .map(|ms| Duration::from_millis(ms.parse().unwrap())).unwrap_or(timeout);
+        pending = Some(key.enter(timeout.saturating_sub(total_start.elapsed()), &mut lease)?);
+    }
 
     if let (Some(path), Some(json)) = (
         timeout_certificate_file.as_ref(),
@@ -4793,12 +4845,59 @@ fn handle_transport_block_vote_line(
             Ok(())
         };
     let stage_start = Instant::now();
-    let profile = postfiat_storage::NodeStore::try_new_read_only(data_dir)
-        .and_then(|s| s.read_genesis())
-        .map_err(|e| e.to_string())?
-        .validator_profile
-        .is_some();
-    let legacy_vote = if profile {
+    let replay = if let Some(request) = envelope.consensus_v2.as_ref().filter(|_| profile) {
+        let proposal = &request.proposal;
+        let (domain, committee) = postfiat_node::consensus_v2_context_for_height(data_dir, envelope.block_height).map_err(|e| e.to_string())?;
+        if let Some(bytes) = postfiat_node::kept_vote_bytes(data_dir, &domain, proposal.round, request.phase, keep)
+            .map_err(|e| e.to_string())? {
+            // Compact requests already passed check_signed_request in check_request_vote_sets.
+            if !genesis.compact_votes_at(envelope.block_height) {
+                check_signed_request(data_dir, envelope.block_height, envelope.view, request, None)?;
+            }
+            if !keep {
+                postfiat_node::trace_vote_time("arrived", &local_status.node_id, proposal.round, request.phase, arrived);
+            }
+            let block = consensus_block_proposal.as_ref().ok_or("missing block proposal")?;
+            postfiat_node::verify_signed_block_proposal(data_dir, block).map_err(|e| e.to_string())?;
+            let vote: postfiat_types::ConsensusV2Vote = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if is_precommit != request.prepare_qc.is_some() || proposal.round.view != envelope.view
+                || block.batch_kind != envelope.batch_kind || vote.validator != local_status.node_id
+                || vote.round != proposal.round || vote.phase != request.phase
+                || vote.block.as_ref() != Some(&proposal.block)
+                || serde_json::to_vec(&vote).map_err(|e| e.to_string())? != bytes {
+                return Err("stored vote does not match request".into());
+            }
+            postfiat_ordering_fast::verify_consensus_v2_vote(&domain, &committee, &vote).map_err(|e| e.to_string())?;
+            Some(vote)
+        } else { None }
+    } else { None };
+    if replay.is_none() && !is_precommit {
+        let is_high_qc_reproposal = envelope.consensus_v2.as_ref().is_some_and(|request| {
+            request.proposal.valid_qc.is_some()
+                || request
+                    .timeout_certificate
+                    .as_ref()
+                    .is_some_and(|tc| tc.high_qc.is_some())
+        }) || envelope
+            .timeout_certificate_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<BlockTimeoutCertificateFile>(json).ok())
+            .and_then(|tc| tc.consensus_v2_certificate)
+            .is_some_and(|tc| tc.high_qc.is_some());
+        if !is_high_qc_reproposal {
+            let is_empty_heartbeat_batch = envelope.batch_kind == "transparent"
+                && serde_json::from_str::<postfiat_types::TransactionBatch>(&envelope.batch_json)
+                    .is_ok_and(|batch| batch.heartbeat_height.is_some() && batch.is_empty());
+            if is_empty_heartbeat_batch {
+                crate::validator_loop::check_heartbeat_prepare_vote_allowed(
+                    data_dir,
+                    envelope.block_height,
+                )?;
+            }
+        }
+    }
+
+    let legacy_vote = if replay.is_some() { None } else if profile {
         let request = envelope
             .consensus_v2
             .as_ref()
@@ -4833,6 +4932,10 @@ fn handle_transport_block_vote_line(
             Some(target) => target,
             None => {
                 write_request_files(&mut timings)?;
+                #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+                vote_probe::note(data_dir, envelope.block_height, "execute");
+                #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+                vote_probe::before_execute(data_dir,envelope.block_height)?;
                 postfiat_node::validate_profile_vote_target(
                     data_dir,
                     &local_status.node_id,
@@ -4897,38 +5000,32 @@ fn handle_transport_block_vote_line(
         timings.block_vote_breakdown = report.timings;
         Some(report.vote)
     };
+
     timings.vote_creation_ms = monotonic_elapsed_ms(stage_start);
 
     let consensus_v2_vote = match envelope.consensus_v2.as_ref() {
         None => None,
         Some(request) => {
-            let vote = match request.phase {
-                postfiat_types::ConsensusV2Phase::Prepare => {
+            let vote = match (replay.as_ref(), request.phase) {
+                (Some(saved), _) => saved.clone(),
+                (None, postfiat_types::ConsensusV2Phase::Prepare) => {
                     if request.prepare_qc.is_some() {
                         return Err(
                             "transport consensus v2 prepare request carried prepare QC".to_string()
                         );
                     }
-                    let prepared = create_consensus_v2_prepare_vote(
+                    postfiat_node::create_consensus_v2_prepare_vote_for_collection(
                         data_dir,
                         &request.proposal,
                         request.timeout_certificate.as_ref(),
                         key_file,
-                        &local_status.node_id,
+                        &local_status.node_id, keep,
                     )
                     .map_err(|error| {
                         format!("transport consensus v2 prepare signing failed: {error}")
-                    })?;
-                    // Never release the signature until the payload is retrievable.
-                    crate::validator_loop::batch_pull::retain(
-                        data_dir,
-                        &request.proposal.block.payload_hash,
-                        &envelope.proposal_json,
-                        &envelope.batch_json,
-                    )?;
-                    prepared
+                    })?
                 }
-                postfiat_types::ConsensusV2Phase::Precommit => {
+                (None, postfiat_types::ConsensusV2Phase::Precommit) => {
                     let prepare_qc = request.prepare_qc.as_ref().ok_or_else(|| {
                         "transport consensus v2 precommit request omitted prepare QC".to_string()
                     })?;
@@ -4960,20 +5057,34 @@ fn handle_transport_block_vote_line(
                     .map_err(|error| {
                         format!("transport consensus v2 precommit proposal failed: {error}")
                     })?;
-                    create_consensus_v2_precommit_vote(
+                    postfiat_node::create_consensus_v2_precommit_vote_for_collection(
                         data_dir,
                         prepare_qc,
                         key_file,
-                        &local_status.node_id,
+                        &local_status.node_id, keep,
                     )
                     .map_err(|error| {
                         format!("transport consensus v2 precommit signing failed: {error}")
                     })?
                 }
             };
+            #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+            if replay.is_none() {vote_probe::note(data_dir, envelope.block_height, &format!("signed-{:?}", vote.phase));}
+            if !is_precommit {
+                    // Never release the signature until the payload is retrievable.
+                    crate::validator_loop::batch_pull::retain_vote(
+                        replay.is_some(),
+                        data_dir,
+                        &request.proposal.block.payload_hash,
+                        &envelope.proposal_json,
+                        &envelope.batch_json,
+                    )?;
+            }
             Some(vote)
         }
     };
+    drop(lease);
+    drop(pending);
 
     let stage_start = Instant::now();
     let response = TransportBlockVoteResponse {
@@ -5003,6 +5114,8 @@ fn handle_transport_block_vote_line(
     response.timings = Some(timings.clone());
 
     let stage_start = Instant::now();
+    #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+    vote_probe::before_reply(data_dir, &mut response);
     let response_json = serde_json::to_string(&response)
         .map_err(|error| format!("transport block vote response serialization failed: {error}"))?;
     // Populate server-side `Ok(response)` telemetry (matching `transport_write_ms`
@@ -5037,6 +5150,9 @@ fn handle_transport_block_vote_line(
     if let Some(response_timings) = response.timings.as_mut() {
         response_timings.transport_write_ms = monotonic_elapsed_ms(stage_start);
         response_timings.total_ms = transport_read_ms + monotonic_elapsed_ms(total_start);
+    }
+    if let Some(vote) = response.consensus_v2_vote.as_ref().filter(|_| keep || replay.is_some()) {
+        postfiat_node::trace_vote_time("sent", &vote.validator, vote.round, vote.phase, std::time::SystemTime::now());
     }
     Ok(response)
 }
@@ -5151,6 +5267,8 @@ fn check_signed_request(
         request.timeout_certificate.as_ref(),
     )
     .map_err(|e| e.to_string())?;
+    #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+    vote_probe::note(data_dir,block_height,"checked");
     postfiat_ordering_fast::verify_consensus_v2_proposal(
         domain,
         committee,
@@ -5176,7 +5294,19 @@ fn check_signed_request(
     Ok(())
 }
 
+// Workers outlive the collector, including a prepare still awaiting a reply
+// during precommit. Close both phases on every exit, including failures.
+struct Collecting(Arc<VoteRequest>);
+
+impl Drop for Collecting {
+    fn drop(&mut self) {
+        self.0.round.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.0.trace("stopped");
+    }
+}
+
 struct VoteRound {
+    closed: std::sync::atomic::AtomicBool,
     committee: Option<postfiat_node::ConsensusV2VoteRound>,
     data_dir: PathBuf,
     topology: NetworkTopology,
@@ -5195,6 +5325,22 @@ struct VoteRequest {
 }
 
 impl VoteRequest {
+    fn closed(&self) -> bool {
+        self.round.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn trace(&self, event: &str) {
+        if self.proposer_collects() {
+            eprintln!("vote_time event={event} unix_ms={} height={} view={} validator={}",
+                crate::validator_loop::unix_ms(), self.block_height, self.view, self.round.local_status.node_id);
+        }
+    }
+
+    fn proposer_collects(&self) -> bool {
+        self.limit != MAX_TRANSPORT_FRAME_BYTES && self.consensus_v2.as_ref()
+            .is_some_and(|v| v.proposal.proposer == self.round.local_status.node_id)
+    }
+
     fn build(
         round: Arc<VoteRound>,
         kind: Option<String>,
@@ -5240,6 +5386,12 @@ impl VoteRequest {
                 "transport block vote request batch kind `{batch_kind}` is not supported"
             ));
         }
+        // Malformed-QC tests must reach the receiving validator.
+        #[cfg(test)]
+        let validate_outbound = !round.data_dir.join("test-invalid-vote-request").exists();
+        #[cfg(not(test))]
+        let validate_outbound = true;
+        if validate_outbound {
         check_vote_sets_in_round(
             &round.data_dir,
             block_height,
@@ -5248,6 +5400,7 @@ impl VoteRequest {
             consensus_v2.as_ref(),
             round.committee.as_ref(),
         )?;
+        }
         let mut timeout_certificate_json = timeout_certificate_json;
         if let (Some(json), Some(request)) = (&timeout_certificate_json, &mut consensus_v2) {
             let file: BlockTimeoutCertificateFile =
@@ -5379,6 +5532,7 @@ pub(super) fn transport_block_vote_request(
     timings.status_ms = monotonic_elapsed_ms(stage_start);
 
     let round = Arc::new(VoteRound {
+        closed: Default::default(),
         committee: options
             .consensus_v2
             .as_ref()
@@ -5414,20 +5568,24 @@ pub(super) fn transport_block_vote_request(
         &options.vote_file,
         options.timeout_ms,
         options.deadline,
+        false,
         total_start,
         timings,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_vote_request(
     request: &VoteRequest,
     to: String,
     vote_file: &Path,
     timeout_ms: u64,
     deadline: Option<Instant>,
+    _fresh: bool,
     total_start: Instant,
     mut timings: TransportBlockVoteRequestTimingReport,
 ) -> Result<TransportBlockVoteRequestReport, String> {
+    if request.closed() { return Err(PEER_VOTE_PHASE_FINISHED.into()); }
     let round = &request.round;
     let topology = &round.topology;
     let local_status = &round.local_status;
@@ -5465,17 +5623,17 @@ fn send_vote_request(
     #[cfg(feature = "new-devnet-accounts")]
     let exchange = || {
         if profile {
-            profile_transport_exchange(
+            profile_transport_exchange_aged(
                 &round.data_dir,
                 topology,
                 &local_status.node_id,
                 &to,
                 &peer_address,
                 &envelope_json,
-                timeout_ms,
+                (timeout_ms, timeout_ms),
                 deadline,
                 limit,
-                timeout_ms,
+                if _fresh { Duration::ZERO } else { Duration::from_millis(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS) },
             )
         } else {
             exchange()
@@ -5487,10 +5645,28 @@ fn send_vote_request(
     timings.transport_read_ms = transport_read_ms;
 
     let stage_start = Instant::now();
+    if request.closed() && request.consensus_v2.as_ref()
+        .is_some_and(|v| v.phase == postfiat_types::ConsensusV2Phase::Precommit)
+    {
+        return Err(PEER_VOTE_PHASE_FINISHED.into());
+    }
     let mut response = parse_transport_block_vote_response(&line)?;
     timings.response_json_serde_ms = monotonic_elapsed_ms(stage_start);
 
     let stage_start = Instant::now();
+    // Record a signed conflict even if the ordinary target check below
+    // rejects the second block or the other connection already won.
+    if !request.closed() && request.proposer_collects() {
+        #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+        vote_probe::note(&request.round.data_dir, request.block_height, "observe-conflicts");
+        if let (Some(vote), Some(expected), Some(committee)) =
+            (&response.consensus_v2_vote, &request.consensus_v2, &round.committee)
+        {
+            if vote.validator == to && vote.round == expected.proposal.round && vote.phase == expected.phase {
+                committee.record_reply(vote, true).map_err(|e| e.to_string())?;
+            }
+        }
+    }
     validate_transport_block_vote_response(
         profile,
         &response,
@@ -6578,6 +6754,54 @@ fn transport_block_vote_request_exchange(
 
 #[allow(clippy::too_many_arguments)]
 fn transport_block_vote_request_with_retries(
+    request: &Arc<VoteRequest>,
+    to: String,
+    vote_file: &Path,
+    timeout_ms: u64,
+    send_retries: usize,
+    retry_backoff_ms: u64,
+    phase: Option<&PeerVotePhase>,
+) -> Result<TransportBlockVoteRequestReport, String> {
+    let Some(mut active) = phase.filter(|_| request.proposer_collects()).cloned() else {
+        return vote_attempts(request, to, vote_file, timeout_ms, send_retries, retry_backoff_ms, phase);
+    };
+    #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+    vote_probe::note(&request.round.data_dir, request.block_height, "second-lane");
+    // Keep the ordinary retry budget on one lane. The extra connection may
+    // finish first, but a refusal there cannot cancel the original request.
+    let (tx, rx) = mpsc::channel();
+    let (original, target, path) = (request.clone(), to.clone(), vote_file.to_owned());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    active.answered = Some(done.clone());
+    let first = tx.clone();
+    let deadline = active.deadline;
+    transport_client_thread().spawn(move || {
+        let _ = first.send(vote_attempts(&original, target, &path, timeout_ms, send_retries, retry_backoff_ms, Some(&active)));
+    }).map_err(|e| e.to_string())?;
+    if let Ok(reply) = rx.recv_timeout(Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()))) {
+        return reply;
+    }
+    if !request.closed() && !phase.unwrap().finished() && Instant::now() < deadline {
+        let (extra, path) = (request.clone(), vote_file.to_owned());
+        let _ = transport_client_thread().spawn(move || {
+            let _ = tx.send(send_vote_request(&extra, to, &path, timeout_ms, Some(deadline), true, Instant::now(), empty_vote_timings()));
+        });
+    } else {
+        drop(tx);
+    }
+    let mut last = Err("vote phase deadline elapsed".into());
+    while let Ok(reply) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        last = reply;
+        if last.is_ok() {
+            done.store(true, std::sync::atomic::Ordering::Release);
+            break;
+        }
+    }
+    last
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vote_attempts(
     request: &VoteRequest,
     to: String,
     vote_file: &Path,
@@ -6622,7 +6846,7 @@ fn transport_block_vote_request_with_retries(
     loop {
         attempt += 1;
         if let Some(phase) = phase {
-            if phase.finished() {
+            if request.closed() || phase.finished() {
                 return Err(format!(
                     "{PEER_VOTE_PHASE_FINISHED}; vote request to `{to}` stopped after {} attempts",
                     attempt - 1
@@ -6637,12 +6861,17 @@ fn transport_block_vote_request_with_retries(
                 ));
             }
         }
+        #[cfg(all(test, debug_assertions, target_os="linux", feature="new-devnet-accounts"))]
+        if request.round.data_dir.join("twins").exists() && to == format!("validator-{}", (request.block_height+1)%6) {
+            return vote_probe::concurrent(request,&to,vote_file,timeout_ms);
+        }
         match send_vote_request(
             request,
             to.clone(),
             vote_file,
             timeout_ms,
             phase.map(|phase| phase.deadline),
+            false,
             Instant::now(),
             empty_vote_timings(),
         ) {
@@ -6662,6 +6891,7 @@ fn transport_block_vote_request_with_retries(
                 // until its deadline, outside the retry budget, unless the
                 // refusal is permanent; an all-votes round, which has no
                 // phase deadline, takes a refusal as final.
+                if request.closed() { return Err(error); }
                 let retry = vote_attempt_retry(&error, phase.is_some());
                 let final_refusal = retry.final_refusal;
                 if retry.budgeted {
@@ -6779,6 +7009,7 @@ const PEER_VOTE_PHASE_FINISHED: &str = "vote phase finished";
 /// Shared bound of the vote requests of one early-quorum phase.
 #[derive(Clone)]
 pub(super) struct PeerVotePhase {
+    answered: Option<Arc<std::sync::atomic::AtomicBool>>,
     deadline: Instant,
     finished: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -6786,6 +7017,7 @@ pub(super) struct PeerVotePhase {
 impl PeerVotePhase {
     fn start(deadline_ms: u64) -> Self {
         Self {
+            answered: None,
             deadline: Instant::now() + Duration::from_millis(deadline_ms),
             finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -6803,7 +7035,7 @@ impl PeerVotePhase {
     }
 
     fn finished(&self) -> bool {
-        self.finished.load(std::sync::atomic::Ordering::SeqCst)
+        self.answered.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) || self.finished.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -6960,6 +7192,7 @@ fn collect_consensus_v2_precommit_votes(
         &mut empty_vote_timings(),
     )?);
     let local_data_dir = options.data_dir.clone();
+    let keep = precommit.proposer_collects();
     let local_prepare_qc = prepare_qc.clone();
     let local_key_file = options.key_file.clone();
     let local_validator_id = local_status.node_id.clone();
@@ -6970,12 +7203,16 @@ fn collect_consensus_v2_precommit_votes(
             local_prepare_qc.round.view,
             Some(&local_validator_id),
         );
-        create_consensus_v2_precommit_vote(
+        if keep {
+            postfiat_node::trace_vote_time("arrived",&local_validator_id,local_prepare_qc.round,postfiat_types::ConsensusV2Phase::Precommit,std::time::SystemTime::now());
+        }
+        postfiat_node::create_consensus_v2_precommit_vote_for_collection(
             &local_data_dir,
             &local_prepare_qc,
             &local_key_file,
-            &local_validator_id,
+            &local_validator_id, keep,
         )
+        .inspect(|v| if keep {postfiat_node::trace_vote_time("sent",&v.validator,v.round,v.phase,std::time::SystemTime::now());})
         .map_err(|error| format!("local consensus v2 precommit failed: {error}"))
     });
     let join_local_vote =
@@ -8048,6 +8285,7 @@ pub(super) fn transport_peer_certified_batch_round(
         )?;
     }
     let vote_round = Arc::new(VoteRound {
+        closed: Default::default(),
         committee,
         data_dir: options.data_dir.clone(),
         topology: topology.clone(),
@@ -8079,6 +8317,8 @@ pub(super) fn transport_peer_certified_batch_round(
     let local_consensus_v2_proposal = consensus_v2_proposal.clone();
     let local_consensus_v2_timeout_certificate = consensus_v2_timeout_certificate.clone();
     let local_vote_block_height = proposal.block_height;
+    let keep = prepare_request.proposer_collects();
+    let collecting = keep.then(|| Collecting(prepare_request.clone()));
     let local_vote_output_file = local_vote_file.clone();
     let profile = genesis.validator_profile.is_some();
     let local_vote_handle = std::thread::spawn(move || {
@@ -8108,14 +8348,17 @@ pub(super) fn transport_peer_certified_batch_round(
                 })?,
             )
         };
+        if let Some(p) = local_consensus_v2_proposal.as_ref().filter(|_|keep) {
+            postfiat_node::trace_vote_time("arrived",&local_vote_validator_id,p.round,postfiat_types::ConsensusV2Phase::Prepare,std::time::SystemTime::now());
+        }
         let consensus_v2_vote = match local_consensus_v2_proposal.as_ref() {
             Some(proposal) => Some(
-                create_consensus_v2_prepare_vote(
+                postfiat_node::create_consensus_v2_prepare_vote_for_collection(
                     &local_vote_data_dir,
                     proposal,
                     local_consensus_v2_timeout_certificate.as_ref(),
                     &local_vote_key_file,
-                    &local_vote_validator_id,
+                    &local_vote_validator_id, keep,
                 )
                 .map_err(|error| {
                     format!("peer certified batch round local v2 prepare failed: {error}")
@@ -8123,6 +8366,9 @@ pub(super) fn transport_peer_certified_batch_round(
             ),
             None => None,
         };
+        if let Some(v) = consensus_v2_vote.as_ref().filter(|_|keep) {
+            postfiat_node::trace_vote_time("sent",&v.validator,v.round,v.phase,std::time::SystemTime::now());
+        }
         Ok::<_, String>((
             local_vote,
             consensus_v2_vote,
@@ -8471,6 +8717,7 @@ pub(super) fn transport_peer_certified_batch_round(
             &local_status,
             receipt_path_marks.as_mut(),
         )?;
+        drop(collecting);
         consensus_v2_precommit_votes_ms = monotonic_elapsed_ms(stage_start);
         let stage_start = Instant::now();
         let precommit_qc = committee
