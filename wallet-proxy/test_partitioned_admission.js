@@ -138,10 +138,17 @@ async function main() {
     }
 }
 
+// Admission counts per clock minute. Do not let a rate test run across the change of the minute.
+async function stayInsideMinute(neededMs) {
+    const left = 60_000 - Date.now() % 60_000;
+    if (left < neededMs) await new Promise(resolve => setTimeout(resolve, left + 50));
+}
+
 async function testRate() {
     const fixture = await startProxyFixture({
         env: { ...env, WALLET_PROXY_ANONYMOUS_RATE: '5', WALLET_PROXY_WS_MESSAGES_PER_MINUTE: '3' },
     });
+    await stayInsideMinute(5_000); // the connection counts as well
     const ws = await connect(fixture.url);
     try {
         assert.equal((await rpc(ws, 'status')).ok, true);
