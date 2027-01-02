@@ -112,8 +112,39 @@ def method_checks(method: str, result: Any, args: argparse.Namespace) -> dict[st
     return checks
 
 
+# Payment memos are public chain data whose text the payer chooses freely, so a
+# memo such as "srv 10.0.0.1" or "secret santa" is not sensitive material from
+# this report. Leave memo payloads out of the scan; the rest of the report is
+# still checked (#839).
+PUBLIC_MEMO_KEYS = frozenset({"memos"})
+
+
+def is_public_memo_list(value: Any) -> bool:
+    # Transaction memos are always a list of memo objects (or null). A field that
+    # only shares the name, such as a "memos" string on an endpoint, is still
+    # scanned.
+    return value is None or (
+        isinstance(value, list) and all(isinstance(memo, dict) for memo in value)
+    )
+
+
+def without_public_memos(value: Any) -> Any:
+    # Memo object key names come from the node (memo_type, memo_data and their
+    # *_text readings), not from the payer, so the whole memo list is skipped:
+    # neither its text nor its key names are scanned.
+    if isinstance(value, dict):
+        return {
+            key: without_public_memos(child)
+            for key, child in value.items()
+            if not (key in PUBLIC_MEMO_KEYS and is_public_memo_list(child))
+        }
+    if isinstance(value, list):
+        return [without_public_memos(child) for child in value]
+    return value
+
+
 def report_has_sensitive_text(report: dict[str, Any]) -> bool:
-    text = json.dumps(report, sort_keys=True)
+    text = json.dumps(without_public_memos(report), sort_keys=True)
     if NONLOCAL_IPV4_RE.search(text):
         return True
     if SENSITIVE_RE.search(text):
