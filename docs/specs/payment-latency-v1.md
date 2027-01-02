@@ -159,12 +159,12 @@ A slower result is a failed release check. When a measurement selects a faster s
 
 | Layout | Payment | Best median | Source |
 |---|---|---:|---|
-| Six validators, New Jersey proxy, client on the proxy host | Normal (L1) | 2.96 s (five samples) | §1, December 16 |
-| Same | FastPay (APPLY) | 0.29 s (five samples) | §1, December 16 |
+| Six validators, New Jersey proxy, client on the proxy host | Normal (L1) | 1.44 s (52 samples) | [December 28](../handoffs/2026-12-28___goodalexander__release_17_1_live_payment_speed_floor_and_the_overnight_test.md) |
+| Same | FastPay (APPLY) | 0.44 s (52 samples) | [December 28](../handoffs/2026-12-28___goodalexander__release_17_1_live_payment_speed_floor_and_the_overnight_test.md) |
 | 25 validators, one per machine, three continents | Normal (L1) | 4.45 s (50 samples) | [December 22](../status/payment-speed-25-validators-20261222.md) |
 | 25 validators on six hosts, client beside the proxy | FastPay (APPLY) | 1.36 s (ten samples) | [December 18](../status/payment-performance-gate-20261218.md) |
 
-The five-sample rows are provisional floors. Replace each with the first 50-payment run on the same layout.
+The December 28 rows replace the five-sample floors of December 16.
 
 | Process | Required setting |
 |---|---|
@@ -177,7 +177,7 @@ Enable `POSTFIAT_VALIDATOR_TX_SHARE=session` only after every active validator a
 
 | Rules | Code or evidence | Named test and pass condition |
 |---|---|---|
-| R4 | running process environments, `benchmarks/feature-payments/run` | release_speed_floor (to be written; until then the operator runs both series and keeps the output) compares 50 normal and 50 FastPay payments with the R4 table and fails above 120% of the best median |
+| R4 | running process environments, `benchmarks/feature-payments/run`, `benchmarks/feature-payments/release-speed-floor.mjs` | release_speed_floor compares 50 normal and 50 FastPay payments with the R4 table and fails above 120% of the best median |
 | C1–C3, W3 | `benchmarks/feature-payments/run.test.mjs`, `wallet-proxy/rpc-routing.js` | durable_certificate_clock separates CERT, APPLY and accepted L1 |
 | C4, P1–P2, W7 | placement manifest and retained per-hop trace | fixed_placement_matrix accounts for ≥90% of each median |
 | W1 | `wallet-proxy/fastpay-rpc-v2-client.js` | order_not_cached sends exactly one full retry |
