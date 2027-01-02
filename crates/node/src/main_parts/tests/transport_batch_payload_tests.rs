@@ -6,6 +6,7 @@ mod transport_batch_payload_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    include!("kept_votes.rs");
     static CONSENSUS_V2_TRANSPORT_TEST_LOCK: Mutex<()> = Mutex::new(());
     /// Observed after the STO-07 fix: each serving validator opens its
     /// database once at service start, once per connection's first status and

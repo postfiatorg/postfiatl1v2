@@ -3014,7 +3014,7 @@ mod schema_read_tests {
 /// A validator session over rounds: the production dialer pool and set-up, the
 /// production listener wait, and a listener that echoes sealed requests.
 #[cfg(all(test, unix, feature = "new-devnet-accounts"))]
-mod validator_session_fixture {
+pub(crate) mod validator_session_fixture {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -3051,7 +3051,7 @@ mod validator_session_fixture {
     }
 
     /// A common genesis and faucet, with each validator's own vote and link keys.
-    pub(super) fn init_profile_validators(root: &Path, genesis: &mut postfiat_types::Genesis) {
+    pub(crate) fn init_profile_validators(root: &Path, genesis: &mut postfiat_types::Genesis) {
         use postfiat_types::root_accounts;
         genesis.root_account_hash = Some(root_accounts::ChainHash::Sha3_384);
         let (_, members) = registrations::register(genesis).unwrap();
@@ -5869,5 +5869,202 @@ mod validator_session_mldsa_tests {
         assert_eq!(line["setting"], "v2-only");
         assert_eq!(line["sends"], transport_session::HELLO_V2);
         assert_eq!(line["accepts_v1"], false);
+    }
+}
+
+#[cfg(all(test,debug_assertions,target_os="linux",feature="new-devnet-accounts"))]
+pub(crate) mod vote_probe {
+    use super::*;
+    use postfiat_types::ConsensusV2Vote as Vote;
+    use std::fs;
+
+    pub(super) fn note(dir: &Path, h: u64, label: &str) {
+        if dir.join("probe").exists() {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("{h}-{label}")))
+                .unwrap()
+                .write_all(b"x")
+                .unwrap();
+        }
+    }
+
+    thread_local! {
+        static DROP_REPLY: std::cell::RefCell<Option<TcpStream>> = const {std::cell::RefCell::new(None)};
+    }
+
+    pub(super) fn request(dir: &Path, line: &str, stream: &TcpStream) {
+        let envelope: TransportBlockVoteRequestEnvelope = serde_json::from_str(line).unwrap();
+        let req = envelope.consensus_v2.unwrap();
+        let h = envelope.block_height;
+        let flag = dir.join(format!("{h}-{:?}", req.phase));
+        note(dir, h, &format!("ask-{:?}", req.phase));
+        DROP_REPLY.with(|slot| {
+            slot.replace(
+                (fs::read_to_string(flag).is_ok_and(|s| s == "drop"))
+                    .then(|| stream.try_clone().unwrap()),
+            );
+        });
+    }
+
+    pub(super) fn before_execute(dir:&Path,h:u64)->Result<(),String>{
+        let flag=dir.join(format!("{h}-Prepare"));
+        match fs::read_to_string(&flag).as_deref(){
+            Ok("late-refusal")=>{
+                std::thread::sleep(Duration::from_secs(4));
+                return Err("test late refusal".into());
+            }
+            Ok("eleven")=>{
+                let first = fs::File::create_new(flag.with_extension("entered")).is_ok();
+                std::thread::sleep(Duration::from_secs(11));
+                if first {return Err("test first execution failure".into());}
+            }
+            Ok("execute14")=>std::thread::sleep(Duration::from_secs(14)),
+            Ok("execute23")=>std::thread::sleep(Duration::from_secs(23)),
+            Ok("fail-first") if fs::File::create_new(flag.with_extension("entered")).is_ok()=>{
+                let until=Instant::now()+Duration::from_secs(15);
+                while !flag.with_extension("release").exists() && Instant::now()<until {std::thread::sleep(Duration::from_millis(10));}
+                return Err("test first execution failure".into());
+            }
+            _=>{}
+        }
+        Ok(())
+    }
+
+    pub(super) fn before_reply(dir: &Path, reply: &mut TransportBlockVoteResponse) {
+        if !dir.join("probe").exists() {
+            return;
+        }
+        let Some(v) = reply.consensus_v2_vote.as_mut() else {
+            return;
+        };
+        let flag = dir.join(format!("{}-{:?}", v.round.height, v.phase));
+        let Ok(action) = fs::read_to_string(&flag) else {
+            return;
+        };
+        let first = fs::File::create_new(flag.with_extension("answered")).is_ok();
+        let delay = match (action.as_str(), first) {
+            ("drop", true) => {
+                DROP_REPLY.with(|slot| {
+                    slot.take()
+                        .unwrap()
+                        .shutdown(std::net::Shutdown::Write)
+                        .unwrap()
+                });
+                0
+            }
+            ("late-prepare", _) => 4,
+            ("silent", true) => 22,
+            ("omit", _) => 55,
+            ("slow", true) => 14,
+            ("slow", false) => 16,
+            ("gate",_)=>9,
+            ("double" | "conflict" | "late", true) => 6,
+            ("reverse"|"nil",false)=>2,
+            ("reverse"|"nil",true)=>{
+                *v=variant(dir,v,if action=="nil" {"nil"}else{"block"});
+                fs::write(flag.with_extension("conflict"),serde_json::to_vec(v).unwrap()).unwrap();
+                6
+            },
+            ("conflict"|"late", false) => {
+                *v = variant(dir, v, "block");
+                fs::write(
+                    flag.with_extension("conflict"),
+                    serde_json::to_vec(v).unwrap(),
+                )
+                .unwrap();
+                if action=="late" {5} else {2}
+            }
+            ("double", false) => 2,
+            _ => 0,
+        };
+        std::thread::sleep(Duration::from_secs(delay));
+    }
+
+    // Synthetic signed test vectors. No consensus authorization or note is modified.
+    pub(crate) fn variant(dir: &Path, original: &Vote, field: &str) -> Vote {
+        use postfiat_ordering_fast as order;
+        let mut v = original.clone();
+        let (_, mut committee) = postfiat_node::live_consensus_v2_context(dir).unwrap();
+        match field {
+            "nil" => {},
+            "chain" => v.domain.chain_id.push('x'),
+            "group" => {
+                committee.committee_root = "ab".repeat(48);
+                v.domain
+                    .committee_root
+                    .clone_from(&committee.committee_root);
+            }
+            "epoch" => v.domain.committee_epoch += 1,
+            "attempt" => v.round.view += 1,
+            "block" => v.block.as_mut().unwrap().state_root = "ab".repeat(48),
+            "phase" => {
+                v.phase = match v.phase {
+                    postfiat_types::ConsensusV2Phase::Prepare => {
+                        postfiat_types::ConsensusV2Phase::Precommit
+                    }
+                    _ => postfiat_types::ConsensusV2Phase::Prepare,
+                }
+            }
+            _ => panic!("unknown field"),
+        }
+        let b = v.block.take().unwrap();
+        v.block = Some(
+            order::consensus_v2_block_ref(
+                &v.domain,
+                b.height,
+                b.parent_block_id,
+                b.payload_hash,
+                b.state_root,
+            )
+            .unwrap(),
+        );
+        if field=="nil" {v.block=None;}
+        let signer = postfiat_node::validator_signer_for(&dir.join(VALIDATOR_KEYS_FILE)).unwrap();
+        v.signature.signature_hex = postfiat_crypto_provider::bytes_to_hex(
+            &signer
+                .sign(
+                    &v.validator,
+                    order::CONSENSUS_V2_VOTE_CONTEXT,
+                    &order::consensus_v2_vote_signing_bytes(&v).unwrap(),
+                )
+                .unwrap(),
+        );
+        order::verify_consensus_v2_vote(&v.domain, &committee, &v).unwrap();
+        v
+    }
+
+    pub(super) fn concurrent(
+        request: &VoteRequest,
+        to: &str,
+        path: &Path,
+        timeout: u64,
+    ) -> Result<TransportBlockVoteRequestReport, String> {
+        let start = std::sync::Barrier::new(2);
+        let ask = || {
+            start.wait();
+            send_vote_request(
+                request,
+                to.to_owned(),
+                path,
+                timeout,
+                None,
+                true,
+                Instant::now(),
+                empty_vote_timings(),
+            )
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(&ask);
+            let first = ask()?;
+            let second = other.join().unwrap()?;
+            assert_eq!(
+                first.response.consensus_v2_vote,
+                second.response.consensus_v2_vote
+            );
+            Ok(first)
+        })
     }
 }
