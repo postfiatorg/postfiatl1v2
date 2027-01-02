@@ -663,6 +663,29 @@ fn validate_context(context: &ReserveProofContextV1) -> Result<(), String> {
     Ok(())
 }
 
+/// The Aave and Hyperliquid verifiers value a leg in USD at 1e8 and match that
+/// figure against the observation's gross assets and liabilities. Those amounts
+/// are then summed at the context's valuation scale, so any other scale would
+/// count the leg in the wrong unit.
+#[cfg(feature = "a666-public-adapters-v2")]
+const USD_E8_VALUATION_SCALE_V1: u64 = 100_000_000;
+
+#[cfg(feature = "a666-public-adapters-v2")]
+fn require_usd_e8_valuation_scale(
+    context: &ReserveProofContextV1,
+    source_id: &str,
+    leg: &str,
+) -> Result<(), String> {
+    if context.valuation_scale != USD_E8_VALUATION_SCALE_V1 {
+        return Err(format!(
+            "source {source_id} {leg} values are USD at scale {USD_E8_VALUATION_SCALE_V1}; \
+             the context valuation_scale is {}",
+            context.valuation_scale
+        ));
+    }
+    Ok(())
+}
+
 fn verify_evidence(
     context: &ReserveProofContextV1,
     entry: &SourceManifestEntryV1,
@@ -762,6 +785,7 @@ fn verify_evidence(
                     entry.source_id
                 ));
             }
+            require_usd_e8_valuation_scale(context, &entry.source_id, "Hyperliquid receipt")?;
             verify_hyperliquid_receipt_proof_v1(
                 proof,
                 &HyperliquidReceiptVerifyContextV1 {
@@ -845,6 +869,7 @@ fn verify_evidence(
                     entry.source_id
                 ));
             }
+            require_usd_e8_valuation_scale(context, &entry.source_id, "Aave proof")?;
             verify_aave_v3_proof_v1(
                 proof,
                 &AaveV3VerifyContextV1 {
